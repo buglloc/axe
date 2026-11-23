@@ -428,7 +428,11 @@
       buildFeatures = ["rustls"];
       outputs = ["out"];
       postInstall = "";
-      doInstallCheck = false;
+      doInstallCheck = packageSet.stdenv.buildPlatform.canExecute packageSet.stdenv.hostPlatform;
+      postInstallCheck = ''
+        # Offline mode still builds the TLS client; --help would miss a missing provider.
+        PATH=/nonexistent "$out/bin/xh" --ignore-stdin --offline https://example.test/ > /dev/null
+      '';
       nativeInstallCheckInputs = [];
     });
 

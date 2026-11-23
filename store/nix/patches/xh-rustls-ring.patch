@@ -1,7 +1,7 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -99,7 +99,7 @@
+@@ -99,6 +99,6 @@
  [features]
  default = ["online-tests", "rustls", "network-interface"]
  native-tls = ["reqwest/native-tls"]
@@ -9,3 +9,14 @@ diff --git a/Cargo.toml b/Cargo.toml
 +rustls = ["reqwest/rustls-no-provider", "dep:rustls", "rustls/ring"]
  http3 = ["reqwest/http3"]
  http-message-signatures = ["dep:httpsig-hyper", "dep:sha2"]
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -155,4 +155,7 @@ fn run(args: Cli) -> Result<ExitCode> {
+     #[cfg(feature = "rustls")]
+     if !args.native_tls {
++        rustls::crypto::ring::default_provider()
++            .install_default()
++            .map_err(|_| anyhow!("a rustls crypto provider is already installed"))?;
+         client = client.use_rustls_tls();
+     }

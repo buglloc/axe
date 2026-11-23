@@ -86,4 +86,5 @@ The bundled roots are the Mozilla set plus any CA bundle the edition adds.
 | Tool | Change |
 | --- | --- |
 | `naabu` | Packet-capture runtime dependencies are removed so it builds as a static Linux binary. |
+| `xh` | Uses the `ring` crypto provider for rustls instead of AWS-LC. |
 | `capsh` | Started from an AXE shell, runs that shell instead of `/bin/sh`, so the host needs no shell of its own. |
