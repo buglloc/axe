@@ -1533,7 +1533,10 @@ fn shell_large_here_string_has_all_bytes_and_final_newline() {
             "--noprofile",
             "-c",
             r#"
-            printf -v payload '%*s' 2097152 ''
+            payload=x
+            for ((i = 0; i < 21; ++i)); do
+                payload=$payload$payload
+            done
             wc -c <<< "$payload"
             "#,
         ]),
