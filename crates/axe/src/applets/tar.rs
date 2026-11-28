@@ -9,7 +9,6 @@ use std::os::unix::ffi::OsStringExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-#[cfg(not(unix))]
 use std::time::{Duration, UNIX_EPOCH};
 
 use bzip2::Compression as Bzip2Compression;
@@ -576,6 +575,7 @@ impl Options {
                 &path,
                 self.strip_components,
                 self.overwrite,
+                self.preserve_mtime,
             ) {
                 report_extraction_error(&path, &entry, &error);
                 failed = true;
@@ -1438,39 +1438,114 @@ fn finalize_directory<R: Read>(
         )));
     }
     let destination = validate_inside(root, destination)?;
-    let timestamp = preserve_mtime.then(|| entry.header().mtime()).transpose()?;
+    let timestamp = if preserve_mtime {
+        Some(match pax_mtime(entry)? {
+            Some(timestamp) => timestamp,
+            None => Mtime {
+                seconds: i64::try_from(entry.header().mtime()?)
+                    .map_err(|_| invalid("directory modification time is out of range"))?,
+                nanos: 0,
+            },
+        })
+    } else {
+        None
+    };
     entry.unpack(&destination)?;
     if let Some(timestamp) = timestamp {
-        set_directory_mtime(&destination, timestamp)?;
+        timestamp.set_path(&destination)?;
     }
     Ok(())
 }
 
-#[cfg(unix)]
-fn set_directory_mtime(path: &Path, seconds: u64) -> io::Result<()> {
-    use nix::fcntl::AT_FDCWD;
-    use nix::sys::stat::{UtimensatFlags, utimensat};
-    use nix::sys::time::TimeSpec;
-
-    let seconds = seconds
-        .try_into()
-        .map_err(|_| invalid("directory modification time is out of range"))?;
-    utimensat(
-        AT_FDCWD,
-        path,
-        &TimeSpec::UTIME_OMIT,
-        &TimeSpec::new(seconds, 0),
-        UtimensatFlags::NoFollowSymlink,
-    )
-    .map_err(io::Error::from)
+struct Mtime {
+    seconds: i64,
+    nanos: u32,
 }
 
-#[cfg(not(unix))]
-fn set_directory_mtime(path: &Path, seconds: u64) -> io::Result<()> {
-    let time = UNIX_EPOCH
-        .checked_add(Duration::from_secs(seconds))
-        .ok_or_else(|| invalid("directory modification time is out of range"))?;
-    File::open(path)?.set_times(fs::FileTimes::new().set_modified(time))
+impl Mtime {
+    fn set_file(self, file: &File) -> io::Result<()> {
+        let time = if self.seconds < 0 {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_secs(self.seconds.unsigned_abs()))
+                .and_then(|time| time.checked_add(Duration::from_nanos(self.nanos.into())))
+        } else {
+            UNIX_EPOCH.checked_add(Duration::new(self.seconds as u64, self.nanos))
+        }
+        .ok_or_else(|| invalid("modification time is out of range"))?;
+        file.set_times(fs::FileTimes::new().set_modified(time))
+    }
+
+    #[cfg(unix)]
+    fn set_path(self, path: &Path) -> io::Result<()> {
+        use nix::fcntl::AT_FDCWD;
+        use nix::sys::stat::{UtimensatFlags, utimensat};
+        use nix::sys::time::TimeSpec;
+
+        let seconds = self.seconds as libc::time_t;
+        if i128::from(seconds) != i128::from(self.seconds) {
+            return Err(invalid("modification time is out of range"));
+        }
+        utimensat(
+            AT_FDCWD,
+            path,
+            &TimeSpec::UTIME_OMIT,
+            &TimeSpec::new(seconds, self.nanos as _),
+            UtimensatFlags::NoFollowSymlink,
+        )
+        .map_err(io::Error::from)
+    }
+
+    #[cfg(not(unix))]
+    fn set_path(self, path: &Path) -> io::Result<()> {
+        self.set_file(&File::open(path)?)
+    }
+}
+
+fn pax_mtime<R: Read>(entry: &mut tar::Entry<'_, R>) -> io::Result<Option<Mtime>> {
+    // Global extension headers are yielded as entries, not attached to a member.
+    if entry.header().entry_type().is_pax_global_extensions() {
+        return Ok(None);
+    }
+    let mut timestamp = None;
+    if let Some(extensions) = entry.pax_extensions()? {
+        for extension in extensions.flatten() {
+            if extension.key_bytes() == b"mtime" {
+                timestamp = Some(parse_pax_mtime(extension.value_bytes())?);
+            }
+        }
+    }
+    Ok(timestamp)
+}
+
+fn parse_pax_mtime(value: &[u8]) -> io::Result<Mtime> {
+    const NANOS_PER_SECOND: i128 = 1_000_000_000;
+    let bad = || invalid("invalid PAX mtime");
+    let value = std::str::from_utf8(value).map_err(|_| bad())?;
+    let negative = value.starts_with('-');
+    let value = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (seconds, fraction) = match value.split_once('.') {
+        Some((_, "")) => return Err(bad()),
+        Some(parts) => parts,
+        None => (value, ""),
+    };
+    if !seconds.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let seconds = i128::from(seconds.parse::<u64>().map_err(|_| bad())?);
+    let mut nanos = 0;
+    let mut place = NANOS_PER_SECOND / 10;
+    for digit in fraction.bytes() {
+        if !digit.is_ascii_digit() {
+            return Err(bad());
+        }
+        nanos += i128::from(digit - b'0') * place;
+        place /= 10;
+    }
+    let total = (seconds * NANOS_PER_SECOND + nanos) * if negative { -1 } else { 1 };
+    Ok(Mtime {
+        seconds: i64::try_from(total.div_euclid(NANOS_PER_SECOND)).map_err(|_| bad())?,
+        nanos: total.rem_euclid(NANOS_PER_SECOND) as u32,
+    })
 }
 
 fn report_extraction_error<R: Read>(path: &Path, entry: &tar::Entry<'_, R>, error: &io::Error) {
@@ -1500,6 +1575,7 @@ fn unpack_entry<R: Read>(
     path: &Path,
     strip: usize,
     overwrite: bool,
+    preserve_mtime: bool,
 ) -> io::Result<()> {
     if entry.header().entry_type().is_hard_link() {
         let destination = extraction_destination(root, path)?;
@@ -1528,11 +1604,29 @@ fn unpack_entry<R: Read>(
                 Err(error)
             }
         })?;
-    } else if strip == 0 {
-        entry.unpack_in(root)?;
     } else {
-        let destination = extraction_destination(root, path)?;
-        entry.unpack(destination)?;
+        let timestamp = if preserve_mtime {
+            pax_mtime(entry)?
+        } else {
+            None
+        };
+        if let Some(timestamp) = timestamp {
+            let destination = extraction_destination(root, path)?;
+            entry.set_preserve_mtime(false);
+            match entry.unpack(&destination)? {
+                tar::Unpacked::File(file) => timestamp.set_file(&file)?,
+                #[cfg(unix)]
+                _ if entry.header().entry_type().is_symlink() => {
+                    timestamp.set_path(&destination)?;
+                }
+                _ => {}
+            }
+        } else if strip == 0 {
+            entry.unpack_in(root)?;
+        } else {
+            let destination = extraction_destination(root, path)?;
+            entry.unpack(destination)?;
+        }
     }
     Ok(())
 }

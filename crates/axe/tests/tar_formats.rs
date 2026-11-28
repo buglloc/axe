@@ -341,6 +341,74 @@ fn pax_preserves_negative_and_fractional_mtime() {
 }
 
 #[test]
+fn pax_mtime_roundtrips_through_axe_for_files_directories_and_symlinks() {
+    use nix::fcntl::AT_FDCWD;
+    use nix::sys::stat::{UtimensatFlags, utimensat};
+    use nix::sys::time::TimeSpec;
+
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/file"), b"payload").unwrap();
+    fs::hard_link(root.join("dir/file"), root.join("dir/hard")).unwrap();
+    symlink("file", root.join("dir/symlink")).unwrap();
+    let directory_time = UNIX_EPOCH - Duration::from_nanos(123_456_789);
+    let file_time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    let link_time = UNIX_EPOCH + Duration::new(5, 10);
+    set_mtime(&root.join("dir/file"), file_time);
+    set_mtime(&root.join("dir"), directory_time);
+    utimensat(
+        AT_FDCWD,
+        root.join("dir/symlink").as_path(),
+        &TimeSpec::UTIME_OMIT,
+        &TimeSpec::new(5, 10),
+        UtimensatFlags::NoFollowSymlink,
+    )
+    .unwrap();
+    success(axe(
+        root,
+        &[
+            "cf".as_ref(),
+            "archive.tar".as_ref(),
+            "--format=pax".as_ref(),
+            "dir".as_ref(),
+        ],
+    ));
+    for (mode, name) in [("xf", "restored"), ("xmf", "fresh")] {
+        fs::create_dir(root.join(name)).unwrap();
+        success(axe(
+            root,
+            &[
+                mode.as_ref(),
+                "archive.tar".as_ref(),
+                "-C".as_ref(),
+                name.as_ref(),
+            ],
+        ));
+        let restored = root.join(name).join("dir");
+        assert_eq!(fs::read(restored.join("file")).unwrap(), b"payload");
+        assert_eq!(
+            fs::read_link(restored.join("symlink")).unwrap(),
+            Path::new("file")
+        );
+        let file = fs::metadata(restored.join("file")).unwrap();
+        let hard = fs::metadata(restored.join("hard")).unwrap();
+        assert_eq!(file.ino(), hard.ino());
+        for (metadata, expected) in [
+            (fs::metadata(&restored).unwrap(), directory_time),
+            (file, file_time),
+            (hard, file_time),
+            (
+                fs::symlink_metadata(restored.join("symlink")).unwrap(),
+                link_time,
+            ),
+        ] {
+            assert_eq!(metadata.modified().unwrap() == expected, mode == "xf");
+        }
+    }
+}
+
+#[test]
 fn portable_formats_keep_directory_lists_excludes_compression_and_dereference() {
     let scratch = Scratch::new();
     fs::create_dir(scratch.path().join("first")).unwrap();
