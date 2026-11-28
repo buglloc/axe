@@ -537,6 +537,49 @@ fn sigterm_emits_abort_record_without_success_terminal() {
     assert_eq!(diagnostics[0]["details"]["signal"], Signal::SIGTERM as i32);
 }
 
+#[test]
+fn process_list_self_only_limit_reports_other_visible_processes_as_truncated() {
+    let output = vzik()
+        .args(["process", "list", "--max-items", "1"])
+        .output()
+        .expect("list only the collector");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let records = json_lines(&output.stdout);
+    let data: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == "data")
+        .collect();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[0]["data"]["is_self"], true);
+    let end = &records[records.len() - 2];
+    assert_eq!(end["type"], "capability_end");
+    assert_eq!(end["outcome"], "partial");
+    assert_eq!(end["coverage"]["truncated"], true);
+    assert_eq!(end["limits_hit"], serde_json::json!(["max_items"]));
+    let terminal = records.last().expect("stream end");
+    assert_eq!(terminal["type"], "stream_end");
+    assert_eq!(terminal["collection_outcome"], "degraded");
+    assert_eq!(terminal["truncated"], true);
+
+    let scratch = CaptureScratch::new();
+    let path = scratch.0.join("process.jsonl");
+    fs::write(&path, &output.stdout).expect("save process list");
+    let summary = vzik()
+        .arg("summarize")
+        .arg(&path)
+        .output()
+        .expect("summarize process list");
+    assert!(summary.status.success());
+    let summary: Value = serde_json::from_slice(&summary.stdout).expect("summary JSON");
+    assert_eq!(summary["stream"]["collection_outcome"], "degraded");
+    assert_eq!(summary["stream"]["truncated"], true);
+}
+
 struct ProcessInspectChild {
     child: std::process::Child,
     stdout: BufReader<std::process::ChildStdout>,

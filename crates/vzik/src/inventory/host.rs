@@ -241,17 +241,17 @@ fn process_list<W: Write>(
         else {
             continue;
         };
-        if pid == 0 || pid == self_pid || capacity == 0 {
+        if pid == 0 || pid == self_pid {
             continue;
         }
         if lowest.len() < capacity {
             lowest.push(pid);
-        } else if lowest.peek().is_some_and(|largest| pid < *largest) {
-            lowest.pop();
-            lowest.push(pid);
-            coverage.truncated = true;
         } else {
             coverage.truncated = true;
+            if lowest.peek().is_some_and(|largest| pid < *largest) {
+                lowest.pop();
+                lowest.push(pid);
+            }
         }
     }
 
