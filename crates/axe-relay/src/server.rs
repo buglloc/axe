@@ -344,7 +344,16 @@ impl Relay {
         deadline: Instant,
     ) -> io::Result<()> {
         let response = RegistrationResponse::rejected(message);
-        let _ = tokio::time::timeout_at(deadline, control.respond(&response)).await;
+        let _ = tokio::time::timeout_at(deadline, async {
+            control.respond(&response).await?;
+            if let Control::Quic { connection, .. } = control {
+                // The peer closes after reading the response. A packet ACK alone
+                // does not prevent a server close from discarding unread data.
+                connection.closed().await;
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await;
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             message.to_owned(),
@@ -799,6 +808,51 @@ mod tests {
         .expect("accept did not recover");
         assert_eq!(accepted_peer, next.local_addr().unwrap());
         assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn quic_registration_delivers_rejection_before_connection_close() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut harness = ForwardingHarness::new(Transport::Quic).await;
+            let client = harness.client.as_ref().unwrap();
+            let Credentials::Quic(config) = &client.credentials else {
+                unreachable!("QUIC client carries a QUIC config");
+            };
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(config.clone());
+            let connection = endpoint
+                .connect(client.relay.parse().unwrap(), "axe-relay")
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            let request = RegistrationRequest {
+                version: PROTOCOL_VERSION,
+                token: None,
+                client_id: "".into(),
+            };
+            write_cbor_frame(&mut send, &request).await.unwrap();
+            send.finish().unwrap();
+
+            let error = read_cbor_frame::<RegistrationResponse>(&mut recv)
+                .await
+                .unwrap()
+                .into_public_address("test relay")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("invalid registration"));
+            assert_eq!(recv.read(&mut [0]).await.unwrap(), None);
+            assert!(connection.close_reason().is_none());
+            connection.close(quinn::VarInt::from_u32(0), b"rejection received");
+
+            let stop = harness.start_client().await;
+            harness.clients(1).await;
+            stop.send(()).unwrap();
+            harness.clients(0).await;
+            harness.tasks.shutdown().await;
+        })
+        .await
+        .expect("QUIC rejection/registration stalled");
     }
 
     #[tokio::test]
