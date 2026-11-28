@@ -1198,7 +1198,7 @@ fn filesystem_privilege_surfaces_preserve_the_actual_capability_xattr() {
     value[4..8].copy_from_slice(&(1_u32 << CAP_NET_BIND_SERVICE).to_le_bytes());
     match lsetxattr(&path, attribute, &value, XattrFlags::CREATE) {
         Ok(()) => {}
-        Err(Errno::PERM | Errno::ACCES | Errno::NOTSUP) => {
+        Err(Errno::PERM | Errno::ACCESS | Errno::NOTSUP) => {
             eprintln!("security.capability unavailable on the fixture filesystem");
             return;
         }
