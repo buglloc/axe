@@ -304,10 +304,6 @@ pub enum ErrorKind {
     #[error("operation requires command-string mode")]
     NotExecutingCommandString,
 
-    /// Too much data was provided to an operation.
-    #[error("too much data")]
-    TooMuchData,
-
     /// Cannot convert open file to native file descriptor.
     #[error("cannot convert open file to native file descriptor")]
     CannotConvertToNativeFd,

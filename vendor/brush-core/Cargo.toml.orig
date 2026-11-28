@@ -79,6 +79,9 @@ terminal_size = "0.4.4"
 terminfo = "0.9.0"
 uzers = "0.12.2"
 
+[dependencies.tempfile]
+version = "3.27.0"
+
 [target.wasm32-unknown-unknown.dependencies]
 getrandom = { version = "0.4.2", features = ["wasm_js"] }
 jiff = { version = "0.2.43", features = ["js"] }
@@ -87,5 +90,4 @@ uuid = { version = "1", features = ["js"] }
 [dev-dependencies]
 anyhow = "1.0.102"
 pretty_assertions = { version = "1.4.1", features = ["unstable"] }
-tempfile = "3.27.0"
 tokio = { version = "1.52.3", features = ["time"] }

@@ -1398,6 +1398,28 @@ fn shell_exposes_internal_background_jobs_as_waitable_job_specs() {
 }
 
 #[test]
+fn shell_large_here_string_has_all_bytes_and_final_newline() {
+    let scratch = Scratch::new("shell-here-string");
+    let output = run_with_input_before_deadline(
+        offline_axe(&scratch).args([
+            "--no-config",
+            "--norc",
+            "--noprofile",
+            "-c",
+            r#"
+            printf -v payload '%*s' 2097152 ''
+            wc -c <<< "$payload"
+            "#,
+        ]),
+        b"",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "2097153");
+}
+
+#[test]
 fn xargs_replace_processes_one_logical_line_per_command() {
     let output = run_with_input(
         Command::new(env!("CARGO_BIN_EXE_axe"))

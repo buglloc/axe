@@ -139,6 +139,9 @@ version = "0.28.0"
 [dependencies.strum_macros]
 version = "0.28.0"
 
+[dependencies.tempfile]
+version = "3.27.0"
+
 [dependencies.thiserror]
 version = "2.0.18"
 
@@ -151,9 +154,6 @@ version = "1.0.102"
 [dev-dependencies.pretty_assertions]
 version = "1.4.1"
 features = ["unstable"]
-
-[dev-dependencies.tempfile]
-version = "3.27.0"
 
 [dev-dependencies.tokio]
 version = "1.52.3"

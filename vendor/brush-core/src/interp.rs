@@ -2,7 +2,7 @@ use brush_parser::ast::{self, CommandPrefixOrSuffixItem};
 use itertools::Itertools;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Seek as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -2120,24 +2120,10 @@ fn setup_process_substitution(
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {
-    let (reader, mut writer) = sys::pipes::pipe()?;
-
-    let bytes = contents.as_bytes();
-
-    // ast-grep-ignore: platform-cfg-outside-sys
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::fd::AsFd as _;
-
-        let len = i32::try_from(bytes.len())
-            .map_err(|_err| error::Error::from(error::ErrorKind::TooMuchData))?;
-        nix::fcntl::fcntl(reader.as_fd(), nix::fcntl::FcntlArg::F_SETPIPE_SZ(len))?;
-    }
-
-    writer.write_all(bytes)?;
-    drop(writer);
-
-    Ok(reader.into())
+    let mut file = tempfile::tempfile()?;
+    file.write_all(contents.as_bytes())?;
+    file.rewind()?;
+    Ok(file.into())
 }
 
 // Sizes depend on the platform's types, so they're only checked where they were measured.
