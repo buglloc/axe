@@ -2116,7 +2116,7 @@ fn spawn_process_substitution<SE: extensions::ShellExtensions>(
     let spawner = shell.task_spawner().clone();
     let task = spawner.spawn_blocking(async move {
         let result = subshell_cmd.list.execute(&mut subshell, &child_params).await;
-        subshell.end_subshell(result, || child_params.try_stderr(&subshell));
+        let _ = subshell.end_subshell(result, || child_params.try_stderr(&subshell));
     });
 
     Ok((target_file, task))
