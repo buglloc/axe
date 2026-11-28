@@ -11,6 +11,7 @@ use crate::cli::{Execution, GlobalLimits, Invocation};
 
 const TERMINAL_BYTE_RESERVE: u64 = 64 << 10;
 const TERMINAL_RECORD_RESERVE: u64 = 16;
+pub(crate) const OUTPUT_ACQUISITION_LIMIT: &str = "max_output_bytes_or_records";
 pub(crate) const SCHEMA_VERSION: u64 = 5;
 pub(crate) const COLLECTION_SCHEMA: &str = "raskop/vzik-collection";
 pub(crate) const ERROR_SCHEMA: &str = "raskop/vzik-error";
@@ -240,6 +241,33 @@ pub(crate) fn execute_controlled(
     execution: Execution,
     interruption: Option<&AtomicUsize>,
 ) -> Result<CollectionCompletion, ProtocolError> {
+    execute_with(writer, execution, interruption, |invocation, sink, context| {
+        #[cfg(target_os = "linux")]
+        {
+            crate::inventory::run(invocation, sink, context)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match (&invocation.capability, &invocation.request) {
+                (crate::cli::CapabilityId::Overview, crate::cli::Request::Overview { details }) => {
+                    crate::overview::run(sink, context, *details)
+                }
+                _ => Ok(CapabilityReport::unsupported()),
+            }
+        }
+    })
+}
+
+pub(crate) fn execute_with<W: Write>(
+    writer: &mut W,
+    execution: Execution,
+    interruption: Option<&AtomicUsize>,
+    mut collect: impl FnMut(
+        &Invocation,
+        &mut RecordSink<'_, W>,
+        ExecutionContext<'_>,
+    ) -> Result<CapabilityReport, ProtocolError>,
+) -> Result<CollectionCompletion, ProtocolError> {
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(execution.limits.deadline_seconds))
         .ok_or_else(|| ProtocolError::Internal("deadline overflow".into()))?;
@@ -286,6 +314,7 @@ pub(crate) fn execute_controlled(
             context,
             &mut degraded,
             &mut stream_truncated,
+            &mut collect,
         ) {
             Ok(CapabilityRun::Continue) => next_unstarted = index + 1,
             Ok(CapabilityRun::StopAfter) => {
@@ -347,6 +376,11 @@ fn run_capability<W: Write>(
     context: ExecutionContext<'_>,
     degraded: &mut bool,
     stream_truncated: &mut bool,
+    collect: &mut impl FnMut(
+        &Invocation,
+        &mut RecordSink<'_, W>,
+        ExecutionContext<'_>,
+    ) -> Result<CapabilityReport, ProtocolError>,
 ) -> Result<CapabilityRun, ProtocolError> {
     let start = json!({
         "type":"capability_start",
@@ -362,23 +396,24 @@ fn run_capability<W: Write>(
         Err(error) => return Err(error),
     }
 
-    #[cfg(target_os = "linux")]
-    let report = crate::inventory::run(invocation, sink, context)?;
-    #[cfg(not(target_os = "linux"))]
-    let report = match (&invocation.capability, &invocation.request) {
-        (crate::cli::CapabilityId::Overview, crate::cli::Request::Overview { details }) => {
-            crate::overview::run(sink, context, *details)?
-        }
-        _ => CapabilityReport::unsupported(),
-    };
+    let mut report = collect(invocation, sink, context)?;
     check_deadline(context)?;
+    if sink.diagnostic_limited {
+        report.coverage.truncated = true;
+        if report.outcome == Outcome::Complete {
+            report.outcome = Outcome::Partial;
+        }
+        if !report.limits_hit.contains(&OUTPUT_ACQUISITION_LIMIT) {
+            report.limits_hit.push(OUTPUT_ACQUISITION_LIMIT);
+        }
+    }
     if report.outcome != Outcome::Complete {
         *degraded = true;
     }
 
     *stream_truncated |= report.coverage.truncated;
 
-    let global_limit_reached = report.limits_hit.contains(&"max_output_bytes_or_records");
+    let global_limit_reached = report.limits_hit.contains(&OUTPUT_ACQUISITION_LIMIT);
     for limit in &report.limits_hit {
         sink.diagnostic_reserved(
             invocation.capability.id(),
@@ -441,6 +476,7 @@ pub struct RecordSink<'a, W> {
     limits: GlobalLimits,
     seq: u64,
     bytes: u64,
+    diagnostic_limited: bool,
 }
 
 impl<'a, W: Write> RecordSink<'a, W> {
@@ -450,6 +486,7 @@ impl<'a, W: Write> RecordSink<'a, W> {
             limits,
             seq: 0,
             bytes: 0,
+            diagnostic_limited: false,
         }
     }
 
@@ -498,11 +535,20 @@ impl<'a, W: Write> RecordSink<'a, W> {
         message: &str,
         count: u64,
     ) -> Result<(), ProtocolError> {
-        self.emit(
+        if self.diagnostic_limited {
+            return Ok(());
+        }
+        match self.emit(
             diagnostic_record(capability, kind, code, provider, source, message, count),
             Priority::Data,
-        )
-    }
+        ) {
+            // Let the collector return its coverage even when the diagnosis cannot fit.
+            Err(error) if error.is_acquisition_limit() => {
+                self.diagnostic_limited = true;
+                Ok(())
+            }
+            result => result,
+        }
 
     fn diagnostic_reserved(
         &mut self,

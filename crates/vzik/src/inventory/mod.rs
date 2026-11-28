@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use crate::cli::{CapabilityId, Invocation, Request};
 use crate::protocol::{
-    CapabilityReport, Coverage, ExecutionContext, Outcome, ProtocolError, RecordSink, linux_bytes,
+    CapabilityReport, Coverage, ExecutionContext, OUTPUT_ACQUISITION_LIMIT, Outcome, ProtocolError,
+    RecordSink, linux_bytes,
 };
 
 const NAMESPACES: [&str; 7] = ["cgroup", "ipc", "mnt", "net", "pid", "user", "uts"];
@@ -243,7 +244,7 @@ pub(super) fn finish(
 }
 
 pub(super) fn output_limit(coverage: Coverage) -> CapabilityReport {
-    finish(coverage, true, Some("max_output_bytes_or_records"))
+    finish(coverage, true, Some(OUTPUT_ACQUISITION_LIMIT))
 }
 
 pub(super) fn unavailable<W: Write>(

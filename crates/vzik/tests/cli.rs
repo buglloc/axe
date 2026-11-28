@@ -810,6 +810,54 @@ fn process_inspect_missing_pid_returns_a_valid_unavailable_stream() {
     );
 }
 
+#[test]
+fn source_failure_at_record_budget_preserves_coverage_and_closes_the_stream() {
+    use std::os::unix::net::UnixListener;
+
+    let scratch = CaptureScratch::new();
+    let root = scratch.0.join("tree");
+    fs::create_dir_all(root.join("a/too-long-for-the-probe")).expect("nested directory");
+    let sockets: Vec<_> = (0..14)
+        .map(|index| UnixListener::bind(root.join(format!("s{index:02}"))).expect("bind socket"))
+        .collect();
+
+    // The root and sockets fit PATH_MAX; the nested entry does not, even as root.
+    let probe = format!("{}tree", "./".repeat(2042));
+    let bundle = scratch.0.join("bounded");
+    let output = vzik()
+        .current_dir(&scratch.0)
+        .args([
+            "capture",
+            "filesystem",
+            "unix-sockets",
+            &probe,
+            "--max-records",
+            "32",
+        ])
+        .arg("--output-dir")
+        .arg(&bundle)
+        .output()
+        .expect("capture bounded filesystem inventory");
+    assert_eq!(output.status.code(), Some(3), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+
+    let receipt = verify_bundle(&bundle, &output.stdout, "degraded");
+    let capability = &receipt["capture"]["capabilities"][0];
+    assert_eq!(capability["outcome"], "partial");
+    assert_eq!(capability["coverage"]["observed"], sockets.len() as u64);
+    assert_eq!(capability["coverage"]["skipped"], 1);
+    assert_eq!(capability["coverage"]["truncated"], true);
+    assert_eq!(
+        capability["limits_hit"],
+        serde_json::json!(["max_output_bytes_or_records"])
+    );
+    assert_eq!(receipt["capture"]["stream_truncated"], true);
+    assert_eq!(
+        receipt["capture"]["diagnostics"]["by_code"]["limit_reached"],
+        1
+    );
+}
+
 struct CaptureScratch(std::path::PathBuf);
 
 impl CaptureScratch {
