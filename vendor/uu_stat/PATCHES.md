@@ -1,14 +1,14 @@
 # uu_stat patches
 
-Source: the `uu_stat` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_stat` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/stat`).
 
 - Keep filenames and symlink targets as `OsStr`/`OsString` through format
   expansion, preserving invalid bytes instead of using lossy UTF-8 strings.
-- Add GNU's `shell-escape` quoting style and use locale-aware quoting for
-  `locale`, `shell`, and `shell-escape-always`, including symlink targets.
-- Accept `QUOTING_STYLE=literal` and emit raw filename and symlink-target bytes.
+- Keep ASCII single-quote delimiters for `QUOTING_STYLE=locale`, even in UTF-8.
+- Preserve `QUOTING_STYLE=literal` bytes through output, including the symlink
+  target; selecting the style uses the shared uucore parser.
 - Keep a standalone manifest without upstream workspace lint/benchmark wiring;
   AXE owns dependency resolution.
 

@@ -766,8 +766,8 @@ fn sort_temporary_write_failures_return_fatal_status_instead_of_truncated_succes
                 return Err(std::io::Error::last_os_error());
             }
             let limit = libc::rlimit {
-                rlim_cur: 512,
-                rlim_max: 512,
+                rlim_cur: 1,
+                rlim_max: 1,
             };
             if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
                 return Err(std::io::Error::last_os_error());

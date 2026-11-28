@@ -202,6 +202,20 @@ fn pidof_matches_the_full_argv_path_without_matching_an_unrelated_same_basename(
 }
 
 #[test]
+fn positional_pidwait_diagnostics_name_the_applet() {
+    let output = Command::new(AXE)
+        .args(["pidwait", "["])
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", "/nonexistent")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stderr.starts_with(b"pidwait:"), "{output:?}");
+}
+
+#[test]
 fn skill_signal_zero_probes_an_owned_process_without_terminating_it() {
     let mut fixture = ProcessFixture::new();
     let pid = fixture.pid();

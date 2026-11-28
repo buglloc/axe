@@ -107,6 +107,27 @@ fn byte_width(bytes: &[u8]) -> usize {
     width
 }
 
+/// Returns the width after the character at `idx` and the bytes it uses, with tabs
+/// advancing to the next multiple of `tabwidth`.
+fn advance_indent(width: usize, bytes: &[u8], idx: usize, tabwidth: usize) -> (usize, usize) {
+    if bytes[idx] == b'\t' {
+        return ((width / tabwidth + 1) * tabwidth, 1);
+    }
+    let info = decode_char_info(bytes, idx);
+    (width + info.width, info.consumed)
+}
+
+fn indent_width(bytes: &[u8], tabwidth: usize) -> usize {
+    let mut width = 0;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let consumed;
+        (width, consumed) = advance_indent(width, bytes, idx, tabwidth);
+        idx += consumed;
+    }
+    width
+}
+
 /// Control whitespace ends a word but is retained at the start of the next word.
 fn is_fmt_whitespace(c: char) -> bool {
     c.is_ascii_whitespace() || c == '\x0b'
@@ -121,25 +142,17 @@ fn is_fmt_whitespace_byte(b: u8) -> bool {
 #[derive(Debug)]
 pub enum Line {
     FormatLine(FileLine),
-    NoFormatLine(Vec<u8>, bool),
+    NoFormatLine(NoFormatLine),
 }
 
-impl Line {
-    /// when we know that it's a [`Line::FormatLine`], as in the [`ParagraphStream`] iterator
-    fn get_formatline(self) -> FileLine {
-        match self {
-            Self::FormatLine(fl) => fl,
-            Self::NoFormatLine(..) => panic!("Found NoFormatLine when expecting FormatLine"),
-        }
-    }
-
-    /// when we know that it's a [`Line::NoFormatLine`], as in the [`ParagraphStream`] iterator
-    fn get_noformatline(self) -> (Vec<u8>, bool) {
-        match self {
-            Self::NoFormatLine(s, b) => (s, b),
-            Self::FormatLine(..) => panic!("Found FormatLine when expecting NoFormatLine"),
-        }
-    }
+/// A line that is copied as it is
+#[derive(Debug)]
+pub struct NoFormatLine {
+    pub line: Vec<u8>,
+    /// Whether the line is entirely blank
+    blank: bool,
+    /// Whether the line ends with a newline in the output
+    pub newline: bool,
 }
 
 /// Each line's prefix has to be considered to know whether to merge it with
@@ -227,15 +240,9 @@ impl FileLines<'_> {
                 break;
             }
 
-            if byte == b'\t' {
-                indent_len = (indent_len / self.opts.tabwidth + 1) * self.opts.tabwidth;
-                idx += 1;
-                continue;
-            }
-
-            let info = decode_char_info(bytes, idx);
-            indent_len += info.width;
-            idx += info.consumed;
+            let consumed;
+            (indent_len, consumed) = advance_indent(indent_len, bytes, idx, self.opts.tabwidth);
+            idx += consumed;
         }
         if indent_end == bytes.len() {
             indent_end = idx;
@@ -245,68 +252,74 @@ impl FileLines<'_> {
 }
 
 impl Iterator for FileLines<'_> {
-    type Item = Line;
+    type Item = Result<Line, std::io::Error>;
 
-    fn next(&mut self) -> Option<Line> {
+    fn next(&mut self) -> Option<Self::Item> {
         let mut buf = Vec::new();
-        self.reader
-            .read_until(b'\n', &mut buf)
-            .ok()
-            .filter(|n| *n > 0)?;
-        let terminated = buf.ends_with(b"\n");
-        let content_len = buf.len() - usize::from(terminated);
-        let n = &buf[..content_len];
 
-        // if this line is entirely whitespace,
-        // emit a blank line
-        // Err(true) indicates that this was a linebreak,
-        // which is important to know when detecting mail headers
+        match self.reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(e) => return Some(Err(e)),
+        }
+
+        let has_newline = buf.ends_with(b"\n");
+        if has_newline {
+            buf.pop();
+        }
+        let n = buf;
+
+        // Empty or whitespace-only line.
         if n.iter().all(|&b| is_fmt_whitespace_byte(b)) {
-            buf.clear();
-            if terminated {
-                buf.push(b'\n');
-            }
-            return Some(Line::NoFormatLine(buf, true));
+            return Some(Ok(Line::NoFormatLine(NoFormatLine {
+                line: Vec::new(),
+                blank: true,
+                newline: has_newline,
+            })));
         }
 
         let (pmatch, poffset) = self.match_prefix(&n[..]);
 
-        // if this line does not match the prefix,
-        // emit the line unprocessed and iterate again
+        // Lines without the requested prefix pass through.
         if !pmatch {
-            return Some(Line::NoFormatLine(buf, false));
+            return Some(Ok(Line::NoFormatLine(NoFormatLine {
+                line: n,
+                blank: false,
+                newline: has_newline,
+            })));
         }
 
-        // if the line matches the prefix, but is blank after,
-        // don't allow lines to be combined through it (that is,
-        // treat it like a blank line, except that since it's
-        // not truly blank we will not allow mail headers on the
-        // following line)
+        // Lines containing only a prefix and whitespace.
         if n[poffset + self.opts.prefix.as_ref().map_or(0, String::len)..]
             .iter()
             .all(|&b| is_fmt_whitespace_byte(b))
         {
-            return Some(Line::NoFormatLine(buf, false));
+            return Some(Ok(Line::NoFormatLine(NoFormatLine {
+                line: n,
+                blank: false,
+                newline: has_newline,
+            })));
         }
 
-        // skip if this line matches the anti_prefix
-        // (NOTE definition of match_anti_prefix is TRUE if we should process)
+        // Lines excluded by the anti-prefix pass through.
         if !self.match_anti_prefix(&n[..]) {
-            return Some(Line::NoFormatLine(buf, false));
+            return Some(Ok(Line::NoFormatLine(NoFormatLine {
+                line: n,
+                blank: false,
+                newline: has_newline,
+            })));
         }
 
-        // figure out the indent, prefix, and prefixindent ending points
         let prefix_end = poffset + self.opts.prefix.as_ref().map_or(0, String::len);
-        let (indent_end, prefix_len, indent_len) = self.compute_indent(&n[..], prefix_end);
-        buf.truncate(content_len);
 
-        Some(Line::FormatLine(FileLine {
-            line: buf,
+        let (indent_end, prefix_len, indent_len) = self.compute_indent(&n[..], prefix_end);
+        Some(Ok(Line::FormatLine(FileLine {
+            line: n,
             indent_end,
             prefix_indent_end: poffset,
             indent_len,
             prefix_len,
-        }))
+        })))
     }
 }
 
@@ -388,29 +401,47 @@ impl ParagraphStream<'_> {
     }
 }
 
+pub enum ParagraphStreamError {
+    /// A line that should be passed through unformatted
+    NoFormatLine { line: NoFormatLine, tabs: bool },
+    /// An IO error encountered while reading
+    IoError(std::io::Error),
+}
+
 impl Iterator for ParagraphStream<'_> {
-    type Item = Result<Paragraph, (Vec<u8>, bool)>;
+    type Item = Result<Paragraph, ParagraphStreamError>;
 
     #[allow(clippy::cognitive_complexity)]
     fn next(&mut self) -> Option<Self::Item> {
-        // return a NoFormatLine in an Err; it should immediately be output
-        let noformat = match self.lines.peek()? {
-            Line::FormatLine(_) => false,
-            Line::NoFormatLine(_, _) => true,
-        };
+        // Return unformatted lines directly, but propagate read errors.
+        match self.lines.peek()? {
+            Err(_) => {
+                // peek() confirmed the next item is a read error.
+                let Some(Err(e)) = self.lines.next() else {
+                    unreachable!("peeked read error must still be available");
+                };
+                return Some(Err(ParagraphStreamError::IoError(e)));
+            }
+            Ok(Line::FormatLine(_)) => {}
+            Ok(Line::NoFormatLine(_)) => {
+                let Some(Ok(Line::NoFormatLine(nfl))) = self.lines.next() else {
+                    unreachable!("peeked unformatted line must still be available");
+                };
 
-        // found a NoFormatLine, immediately dump it out
-        if noformat {
-            let (s, nm) = self.lines.next().unwrap().get_noformatline();
-            self.next_mail = nm;
-            self.tabs |= s
-                .iter()
-                .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
-                .any(|&byte| byte == b'\t');
-            return Some(Err((s, self.tabs)));
+                self.next_mail = nfl.blank;
+                self.tabs |= nfl
+                    .line
+                    .iter()
+                    .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+                    .any(|&byte| byte == b'\t');
+                return Some(Err(ParagraphStreamError::NoFormatLine {
+                    line: nfl,
+                    tabs: self.tabs,
+                }));
+            }
         }
 
-        // found a FormatLine, now build a paragraph
+        // Found a FormatLine; build a paragraph.
         let mut init_str = Vec::new();
         let mut init_end = 0;
         let mut init_len = 0;
@@ -422,18 +453,14 @@ impl Iterator for ParagraphStream<'_> {
         let mut p_lines = Vec::new();
 
         let mut in_mail = false;
-        let mut second_done = false; // for when we use crown or tagged mode
-        while let Some(Line::FormatLine(fl)) = self.lines.peek() {
-            // peek ahead
-            // need to explicitly force fl out of scope before we can call self.lines.next()
+        let mut second_done = false; // for crown or tagged mode
+
+        while let Some(Ok(Line::FormatLine(fl))) = self.lines.peek() {
             if p_lines.is_empty() {
-                // first time through the loop, get things set up
-                // detect mail header
+                // First time through the loop: set up the paragraph.
                 if self.opts.mail && self.next_mail && ParagraphStream::is_mail_header(fl) {
                     in_mail = true;
-                    // there can't be any indent or prefixindent because otherwise is_mail_header
-                    // would fail since there cannot be any whitespace before the colon in a
-                    // valid header field
+                    // Mail headers have no indent or prefix indent.
                     indent_str.extend_from_slice(b"  ");
                     indent_len = 2;
                 } else {
@@ -445,53 +472,47 @@ impl Iterator for ParagraphStream<'_> {
                         second_done = true;
                     }
 
-                    // these will be overwritten in the 2nd line of crown or tagged mode, but
-                    // we are not guaranteed to get to the 2nd line, e.g., if the next line
-                    // is a NoFormatLine or None. Thus, we set sane defaults the 1st time around
+                    // Initialize indentation from the first line.
                     indent_str.extend_from_slice(&fl.line[..fl.indent_end]);
                     indent_len = fl.indent_len;
                     indent_end = fl.indent_end;
 
-                    // save these to check for matching lines
                     prefix_len = fl.prefix_len;
                     prefix_indent_end = fl.prefix_indent_end;
 
+                    // Until a second line supplies the indent, use the previous
+                    // tagged indent unless it matches this paragraph's first line.
                     if self.opts.tagged {
                         if self.tagged_indent == init_len {
                             self.tagged_indent = if init_len == 0 { 3 } else { 0 };
                         }
-                        let prefix_end = fl.prefix_indent_end
-                            + self.opts.prefix.as_ref().map_or(0, String::len);
+                        let prefix_end = indent_str
+                            .iter()
+                            .rposition(|&byte| !is_fmt_whitespace_byte(byte))
+                            .map_or(0, |idx| idx + 1);
                         indent_str.truncate(prefix_end);
-                        indent_str.resize(
-                            prefix_end + self.tagged_indent.saturating_sub(fl.prefix_len),
-                            b' ',
-                        );
-                        indent_len = self.tagged_indent;
+                        let prefix_width = indent_width(&indent_str, self.opts.tabwidth);
+                        indent_len = prefix_width.max(self.tagged_indent);
+                        indent_str.resize(prefix_end + indent_len - prefix_width, b' ');
                     }
                 }
             } else if in_mail {
-                // lines following mail headers must begin with spaces
+                // Lines following mail headers must begin with spaces.
                 if fl.indent_end == 0 || (self.opts.prefix.is_some() && fl.prefix_indent_end == 0) {
-                    break; // this line does not begin with spaces
+                    break;
                 }
             } else if !second_done {
-                // now we have enough info to handle crown margin and tagged mode
-
-                // in both crown and tagged modes we require that prefix_len is the same
+                // In crown and tagged modes, prefix information must match.
                 if prefix_len != fl.prefix_len || prefix_indent_end != fl.prefix_indent_end {
                     break;
                 }
 
                 // in tagged mode, indent has to be *different* on following lines
-                if self.opts.tagged
-                    && init_len == fl.indent_len
-                    && indent_end == fl.indent_end
-                {
+                if self.opts.tagged && init_len == fl.indent_len && init_end == fl.indent_end {
                     break;
                 }
 
-                // this is part of the same paragraph, get the indent info from this line
+                // Use the second line's indentation.
                 indent_str.clear();
                 indent_str.extend_from_slice(&fl.line[..fl.indent_end]);
                 indent_len = fl.indent_len;
@@ -502,7 +523,7 @@ impl Iterator for ParagraphStream<'_> {
 
                 second_done = true;
             } else {
-                // detect mismatch
+                // A mismatch indicates the start of another paragraph.
                 if indent_end != fl.indent_end
                     || prefix_indent_end != fl.prefix_indent_end
                     || indent_len != fl.indent_len
@@ -512,20 +533,23 @@ impl Iterator for ParagraphStream<'_> {
                 }
             }
 
-            p_lines.push(self.lines.next().unwrap().get_formatline().line);
+            // peek() confirmed that this is a formatted line.
+            let Some(Ok(Line::FormatLine(fl))) = self.lines.next() else {
+                unreachable!("peeked formatted line must still be available");
+            };
 
-            // when we're in split-only mode, we never join lines, so stop here
+            p_lines.push(fl.line);
+
+            // In split-only mode, never join lines.
             if self.opts.split_only {
                 break;
             }
         }
 
-        // if this was a mail header, then the next line can be detected as one. Otherwise, it cannot.
-        // NOTE next_mail is true at ParagraphStream instantiation, and is set to true after a blank
-        // NoFormatLine.
+        // Allow another mail header only after a mail header paragraph.
         self.next_mail = in_mail;
         self.tabs |= p_lines.iter().any(|line| line.contains(&b'\t'));
-        if let Some(Line::FormatLine(line)) = self.lines.peek() {
+        if let Some(Ok(Line::FormatLine(line))) = self.lines.peek() {
             self.tabs |= line.line[..line.indent_end].contains(&b'\t');
         }
 

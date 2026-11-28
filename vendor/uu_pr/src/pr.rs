@@ -3,19 +3,16 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-//
-
-// spell-checker:ignore (ToDO) adFfmprt, kmerge
+// spell-checker:ignore (ToDO) adFfmprt, kmerge Ffabm
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use itertools::Itertools;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::metadata;
 use std::io::{self, Read, Write, stderr, stdin, stdout};
 use std::num::IntErrorKind;
 use std::path::PathBuf;
 use std::time::SystemTime;
-use thiserror::Error;
 
 use uucore::display::Quotable;
 use uucore::error::{UResult, strip_errno};
@@ -66,7 +63,7 @@ mod options {
 struct OutputOptions {
     /// Line numbering mode
     number: Option<NumberingMode>,
-    header: String,
+    header: OsString,
     double_space: bool,
     line_separator: String,
     content_line_separator: String,
@@ -101,8 +98,27 @@ struct FileLine {
 }
 
 impl FileLine {
-    fn from_buf(file_id: usize, page_number: usize, line_number: usize, buf: &[u8]) -> Self {
-        Self {
+    fn from_buf(
+        file_id: usize,
+        page_number: usize,
+        line_number: usize,
+        buf: &[u8],
+        options: &OutputOptions,
+    ) -> Result<Self, PrError> {
+        // Check the expanded byte length without materializing the expanded line.
+        if let Some(tabs) = &options.expand_tabs
+            && buf.len().saturating_mul((tabs.width as usize).max(8)) > MAX_INT_VALUE
+        {
+            let mut expanded = 0;
+            for &byte in buf {
+                expanded += input_tab_width(expanded, byte, Some(tabs)).unwrap_or(1);
+                if expanded > MAX_INT_VALUE {
+                    return Err(PrError::IntegerOverflow);
+                }
+            }
+        }
+
+        Ok(Self {
             file_id,
             page_number,
             line_number,
@@ -110,7 +126,7 @@ impl FileLine {
             terminated: true,
             form_feed: false,
             has_record: true,
-        }
+        })
     }
 }
 
@@ -206,7 +222,7 @@ fn printable_bytes() -> [bool; 256] {
     printable
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 enum PrError {
     #[error("pr: {msg}")]
     EncounteredErrors { msg: String },
@@ -219,6 +235,9 @@ enum PrError {
 
     #[error("pr: {path}: {}", strip_errno(error))]
     ReadPath { path: PathBuf, error: io::Error },
+
+    #[error("pr: {}", translate!("pr-error-integer-overflow"))]
+    IntegerOverflow,
 }
 
 pub fn uu_app() -> Command {
@@ -242,12 +261,14 @@ pub fn uu_app() -> Command {
                 .short('h')
                 .long(options::HEADER)
                 .help(translate!("pr-help-header"))
+                .allow_hyphen_values(true)
                 .value_name("STRING"),
         )
         .arg(
             Arg::new(options::DATE_FORMAT)
                 .short('D')
                 .long(options::DATE_FORMAT)
+                .allow_hyphen_values(true)
                 .value_name("FORMAT")
                 .help(translate!("pr-help-date-format")),
         )
@@ -263,9 +284,9 @@ pub fn uu_app() -> Command {
                 .short('n')
                 .long(options::NUMBER_LINES)
                 .help(translate!("pr-help-number-lines"))
-                .allow_hyphen_values(true)
-                // GNU pr makes -n optional (defaults to width 5, tab).
                 .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("5")
                 .value_name("[char][width]"),
         )
         .arg(
@@ -273,6 +294,7 @@ pub fn uu_app() -> Command {
                 .short('N')
                 .long(options::FIRST_LINE_NUMBER)
                 .help(translate!("pr-help-first-line-number"))
+                .allow_hyphen_values(true)
                 .value_name("NUMBER"),
         )
         .arg(
@@ -294,6 +316,7 @@ pub fn uu_app() -> Command {
                 .short('l')
                 .long(options::PAGE_LENGTH)
                 .help(translate!("pr-help-page-length"))
+                .allow_hyphen_values(true)
                 .value_name("PAGE_LENGTH"),
         )
         .arg(
@@ -316,6 +339,7 @@ pub fn uu_app() -> Command {
                 .short('w')
                 .long(options::COLUMN_WIDTH)
                 .help(translate!("pr-help-column-width"))
+                .allow_hyphen_values(true)
                 .value_name("width"),
         )
         .arg(
@@ -323,6 +347,7 @@ pub fn uu_app() -> Command {
                 .short('W')
                 .long(options::PAGE_WIDTH)
                 .help(translate!("pr-help-page-width"))
+                .allow_hyphen_values(true)
                 .value_name("width"),
         )
         .arg(
@@ -352,6 +377,7 @@ pub fn uu_app() -> Command {
                 .help(translate!("pr-help-column-char-separator"))
                 .value_name("char")
                 .num_args(0..=1)
+                .require_equals(true)
                 .default_missing_value(""),
         )
         .arg(
@@ -361,6 +387,7 @@ pub fn uu_app() -> Command {
                 .help(translate!("pr-help-column-string-separator"))
                 .value_name("string")
                 .num_args(0..=1)
+                .require_equals(true)
                 .default_missing_value(""),
         )
         .arg(
@@ -375,6 +402,7 @@ pub fn uu_app() -> Command {
                 .short('o')
                 .long(options::INDENT)
                 .help(translate!("pr-help-indent"))
+                .allow_hyphen_values(true)
                 .value_name("margin"),
         )
         .arg(
@@ -408,13 +436,16 @@ pub fn uu_app() -> Command {
             Arg::new(options::FILES)
                 .action(ArgAction::Append)
                 .default_value(FILE_STDIN)
-                .value_hint(clap::ValueHint::FilePath),
+                .value_hint(clap::ValueHint::FilePath)
+                .value_parser(clap::value_parser!(OsString)),
         )
         .arg(
             Arg::new(options::EXPAND_TABS)
                 .long(options::EXPAND_TABS)
                 .short('e')
-                .num_args(1)
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("\t8")
                 .value_name("[CHAR][WIDTH]")
                 .help(translate!("pr-help-expand-tabs")),
         )
@@ -422,17 +453,18 @@ pub fn uu_app() -> Command {
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let args = args.collect_ignore();
+    let mut command = uu_app();
+    // Settle what the options leave to clap's defaults, such as how many
+    // values each takes, before the arguments are read against them.
+    command.build();
+    let (opt_args, operands) = recreate_arguments(args, &command);
 
-    let opt_args = recreate_arguments(&args);
-
-    let command = uu_app();
     let matches = uucore::clap_localization::handle_clap_result(command, opt_args)?;
 
     #[allow(clippy::unwrap_used, reason = "default value is set by clap")]
     let files = matches
-        .get_many::<String>(options::FILES)
-        .map(|v| v.map(String::as_str).collect::<Vec<_>>())
+        .get_many::<OsString>(options::FILES)
+        .map(|v| v.map(OsString::as_os_str).collect::<Vec<_>>())
         .unwrap();
 
     let file_groups: Vec<_> = if matches.get_flag(options::MERGE) {
@@ -440,8 +472,6 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     } else {
         files.into_iter().map(|i| vec![i]).collect()
     };
-
-    let operands = parse_column_page_operands(&args);
 
     for file_group in file_groups {
         let result_options = build_options(&matches, &file_group, &operands);
@@ -466,90 +496,103 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     Ok(())
 }
 
-/// Rewrite arguments before clap parsing, preserving legacy numeric operands.
-fn recreate_arguments(args: &[String]) -> Vec<String> {
-    let mut arguments = args.to_owned();
-    let mut required_value = false;
-    for argument in arguments.iter_mut().skip(1) {
-        if required_value {
-            required_value = false;
+/// Keep GNU's optional values attached and take legacy numeric operands out of clap's input.
+fn recreate_arguments(
+    mut args: impl uucore::Args,
+    cmd: &Command,
+) -> (Vec<OsString>, ColumnPageOperands) {
+    let mut operands = ColumnPageOperands::default();
+    let mut clap_args = Vec::with_capacity(args.size_hint().0);
+    clap_args.extend(args.next());
+    let mut pending_value: Option<&Arg> = None;
+
+    for mut arg in args.by_ref() {
+        if pending_value
+            .take()
+            .is_some_and(|opt| arg != "--" || opt.is_allow_hyphen_values_set())
+        {
+            clap_args.push(arg);
             continue;
         }
-        if argument.as_str() == "--" {
+        if arg == "--" {
+            clap_args.push(arg);
             break;
         }
-        if let Some(long) = argument.strip_prefix("--") {
-            if !long.contains('=') {
-                let default = match long {
-                    options::EXPAND_TABS => Some("\t8"),
-                    options::NUMBER_LINES => Some("5"),
-                    options::COLUMN_CHAR_SEPARATOR | options::COLUMN_STRING_SEPARATOR => Some(""),
-                    _ => None,
-                };
-                if let Some(default) = default {
-                    argument.push('=');
-                    argument.push_str(default);
-                } else {
-                    required_value = [
-                        options::PAGES,
-                        options::HEADER,
-                        options::DATE_FORMAT,
-                        options::FIRST_LINE_NUMBER,
-                        options::PAGE_LENGTH,
-                        options::COLUMN_WIDTH,
-                        options::PAGE_WIDTH,
-                        options::COLUMNS,
-                        options::INDENT,
-                    ]
-                    .iter()
-                    .any(|name| name.starts_with(long));
-                }
+        if let Some(text) = arg.to_str() {
+            // Keep the first whole-token operand of each kind, but never take a
+            // required option's value even if it looks like one (`-l -1`, `-w +5`).
+            if let Some(digits) = as_column_operand(text) {
+                operands.column.get_or_insert_with(|| digits.to_string());
+                continue;
             }
-        } else if argument.starts_with('-') {
-            let value_option = argument.char_indices().skip(1).find(|(_, option)| {
-                matches!(
-                    *option,
-                    'e' | 'n' | 's' | 'S' | 'h' | 'D' | 'N' | 'l' | 'w' | 'W' | 'o'
-                )
-            });
-            if let Some((index, option)) = value_option {
-                let value_start = index + option.len_utf8();
-                let default = match option {
-                    'e' => Some("\t8"),
-                    'n' => Some("5"),
-                    's' | 'S' => Some(""),
-                    _ => None,
-                };
-                if let Some(default) = default {
-                    // An explicit '=' keeps optional values attached, including a literal '='.
-                    if value_start == argument.len() {
-                        argument.push('=');
-                        argument.push_str(default);
-                    } else {
-                        argument.insert(value_start, '=');
-                    }
-                } else {
-                    required_value = value_start == argument.len();
+            if let Some(spec) = as_page_operand(text) {
+                operands.page.get_or_insert_with(|| spec.to_string());
+                continue;
+            }
+
+            if let Some((opt, value_start)) = value_option(cmd, text) {
+                if opt.is_require_equals_set() && value_start < text.len() {
+                    // clap consumes one '=', even when the short option's value itself
+                    // starts with '=' (for example '-e=4' uses '=' as the tab character).
+                    let mut attached = OsString::with_capacity(text.len() + 1);
+                    attached.push(&text[..value_start]);
+                    attached.push("=");
+                    attached.push(&text[value_start..]);
+                    arg = attached;
+                } else if !opt.is_require_equals_set()
+                    && value_start == text.len()
+                    && opt.get_num_args().is_some_and(|n| n.min_values() >= 1)
+                {
+                    pending_value = Some(opt);
                 }
             }
         }
+        clap_args.push(arg);
+    }
+    clap_args.extend(args);
+    (clap_args, operands)
+}
+
+/// Find the value-taking option and the start of any attached short value.
+fn value_option<'a>(cmd: &'a Command, arg: &str) -> Option<(&'a Arg, usize)> {
+    if let Some(name) = arg.strip_prefix("--") {
+        // A bare long name can be an unambiguous prefix, as in clap.
+        if name.is_empty() || name.contains('=') {
+            return None;
+        }
+        let named = |opt: &&Arg| {
+            opt.get_long() == Some(name)
+                || opt.get_all_aliases().is_some_and(|aliases| aliases.contains(&name))
+        };
+        let prefixed = |opt: &&Arg| {
+            opt.get_long().is_some_and(|long| long.starts_with(name))
+                || opt
+                    .get_all_aliases()
+                    .is_some_and(|aliases| aliases.iter().any(|long| long.starts_with(name)))
+        };
+        let opt = cmd.get_arguments().find(named).or_else(|| {
+            let mut opts = cmd.get_arguments().filter(prefixed);
+            opts.next().filter(|_| opts.next().is_none())
+        })?;
+        return opt.get_action().takes_values().then_some((opt, arg.len()));
     }
 
-    // Remove only whole-token legacy operands before clap parsing.
-    let mut past_terminator = false;
-    arguments
-        .into_iter()
-        .filter(|arg| {
-            if past_terminator {
-                return true;
-            }
-            if arg == "--" {
-                past_terminator = true;
-                return true;
-            }
-            as_column_operand(arg).is_none() && as_page_operand(arg).is_none()
-        })
-        .collect()
+    // In a short cluster, the first value-taking option owns the rest (`-se` is `-s e`).
+    for (index, flag) in arg.strip_prefix('-')?.char_indices() {
+        let opt = cmd
+            .get_arguments()
+            .find(|opt| opt.get_short() == Some(flag))
+            .or_else(|| {
+                cmd.get_arguments().find(|opt| {
+                    opt.get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.contains(&flag))
+                })
+            })?;
+        if opt.get_action().takes_values() {
+            return Some((opt, 1 + index + flag.len_utf8()));
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -558,43 +601,70 @@ struct ColumnPageOperands {
     page: Option<String>,
 }
 
-/// Extract legacy `-COLUMN` and `+FIRST[:LAST]` operands before `--`.
-fn parse_column_page_operands(args: &[String]) -> ColumnPageOperands {
-    let mut operands = ColumnPageOperands::default();
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if operands.column.is_none()
-            && let Some(digits) = as_column_operand(arg)
-        {
-            operands.column = Some(digits.to_string());
-            continue;
-        }
-        if operands.page.is_none()
-            && let Some(spec) = as_page_operand(arg)
-        {
-            operands.page = Some(spec.to_string());
-        }
-    }
-    operands
-}
-
 /// Return the digits from a whole-token `-COLUMN` operand.
 fn as_column_operand(arg: &str) -> Option<&str> {
     arg.strip_prefix('-')
         .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Return the range from a whole-token `+FIRST[:LAST]` operand.
+/// Return the spec from a whole-token `+FIRST[:LAST]` operand.
+///
+/// GNU takes a spec that is not a page range for a file name, and
+/// everything else that starts with `+` for a page operand, valid or not.
 fn as_page_operand(arg: &str) -> Option<&str> {
-    let spec = arg.strip_prefix('+')?;
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let valid = match spec.split_once(':') {
-        Some((first, last)) => is_digits(first) && is_digits(last),
-        None => is_digits(spec),
+    arg.strip_prefix('+')
+        .filter(|spec| !matches!(parse_page_spec(spec), Err(PageSpecError::NotARange)))
+}
+
+/// Why a `FIRST[:LAST]` page spec gives no page range. The first three are
+/// errors in a number; a spec that is not a range is a file name as a `+`
+/// operand and an error as `--pages`.
+enum PageSpecError {
+    NotANumber,
+    InvalidSuffix,
+    TooLarge,
+    NotARange,
+}
+
+/// Read `FIRST[:LAST]` the way GNU does: a number is the digits up to the
+/// end or to what follows them, and a page range starts at 1 and does not
+/// go backwards.
+fn parse_page_spec(spec: &str) -> Result<(usize, Option<usize>), PageSpecError> {
+    use PageSpecError::{InvalidSuffix, NotANumber, NotARange, TooLarge};
+    fn number(part: &str) -> Result<(usize, &str), PageSpecError> {
+        let digits_end = part
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(part.len());
+        let (digits, rest) = part.split_at(digits_end);
+        if digits.is_empty() {
+            return Err(NotANumber);
+        }
+        match digits.parse::<usize>() {
+            Ok(n) => Ok((n, rest)),
+            Err(_) if rest.is_empty() => Err(TooLarge),
+            Err(_) => Err(InvalidSuffix),
+        }
+    }
+    let (first, rest) = number(spec)?;
+    if first == 0 {
+        return Err(NotARange);
+    }
+    let Some(rest) = rest.strip_prefix(':') else {
+        return if rest.is_empty() {
+            Ok((first, None))
+        } else {
+            Err(NotARange)
+        };
     };
-    valid.then_some(spec)
+    let (last, rest) = number(rest)?;
+    if !rest.is_empty() {
+        Err(InvalidSuffix)
+    } else if last < first {
+        Err(NotARange)
+    } else {
+        Ok((first, Some(last)))
+    }
 }
 
 fn print_error(matches: &ArgMatches, err: &PrError) {
@@ -604,34 +674,89 @@ fn print_error(matches: &ArgMatches, err: &PrError) {
 }
 
 fn value_too_large(option_message: &str, raw: &str) -> String {
-    format!(
-        "{option_message}: {}: Value too large for defined data type",
-        raw.quote()
-    )
+    translate!("pr-error-value-too-large", "message" => option_message, "value" => raw.quote())
+}
+
+fn out_of_range(option_message: &str, raw: &str) -> String {
+    translate!("pr-error-value-out-of-range", "message" => option_message, "value" => raw.quote())
+}
+
+/// Whether `raw` is a `-` followed by digits.
+fn is_negative_number(raw: &str) -> bool {
+    raw.strip_prefix('-')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parse the value of a numeric option, reported as GNU does: a value that
+/// is not a number is quoted after `option_message`, one that does not fit
+/// gets the errno text. A leading `+` is accepted.
+fn parse_number(raw: &str, option_message: &str) -> Result<usize, PrError> {
+    match raw.strip_prefix('+').unwrap_or(raw).parse::<usize>() {
+        Ok(n @ ..=MAX_INT_VALUE) => Ok(n),
+        Ok(_) => Err(PrError::EncounteredErrors {
+            msg: value_too_large(option_message, raw),
+        }),
+        Err(e) if *e.kind() == IntErrorKind::PosOverflow => Err(PrError::EncounteredErrors {
+            msg: value_too_large(option_message, raw),
+        }),
+        Err(_) => Err(PrError::EncounteredErrors {
+            msg: translate!("pr-error-invalid-value", "message" => option_message, "value" => raw.quote()),
+        }),
+    }
+}
+
+/// Like [`parse_number`], for an option that wants a number from 1 up:
+/// zero and negative numbers are numbers out of range.
+fn parse_positive(raw: &str, option_message: &str) -> Result<usize, PrError> {
+    match parse_number(raw, option_message) {
+        Ok(0) => Err(PrError::EncounteredErrors {
+            msg: out_of_range(option_message, raw),
+        }),
+        Err(_) if is_negative_number(raw) => Err(PrError::EncounteredErrors {
+            msg: out_of_range(option_message, raw),
+        }),
+        result => result,
+    }
 }
 
 fn parse_usize(
     matches: &ArgMatches,
     opt: &str,
-    too_large_error_message: &str,
+    option_message: &str,
 ) -> Option<Result<usize, PrError>> {
-    matches.get_one::<String>(opt).map(|i| {
-        let raw = i.as_str();
-        match raw.parse::<usize>() {
-            Ok(n @ ..=MAX_INT_VALUE) => Ok(n),
-            Ok(_) => Err(PrError::EncounteredErrors {
-                msg: value_too_large(too_large_error_message, raw),
-            }),
-            Err(e) if *e.kind() == IntErrorKind::PosOverflow => Err(PrError::EncounteredErrors {
-                msg: value_too_large(too_large_error_message, raw),
-            }),
-            Err(_) => {
-                let option = format!("-{opt}");
-                Err(PrError::EncounteredErrors {
-                    msg: format!("invalid -{option} argument {}", raw.quote()),
-                })
+    matches
+        .get_one::<String>(opt)
+        .map(|raw| parse_number(raw, option_message))
+}
+
+fn parse_positive_option(
+    matches: &ArgMatches,
+    opt: &str,
+    option_message: &str,
+) -> Option<Result<usize, PrError>> {
+    matches
+        .get_one::<String>(opt)
+        .map(|raw| parse_positive(raw, option_message))
+}
+
+/// Parse `FIRST[:LAST]` from `--pages` or a `+` operand, named by `option`
+/// in the messages, as GNU reports it.
+fn parse_page_range(spec: &str, option: &str) -> Result<(usize, Option<usize>), PrError> {
+    parse_page_spec(spec).map_err(|err| PrError::EncounteredErrors {
+        msg: match err {
+            PageSpecError::NotANumber => {
+                translate!("pr-error-invalid-pages-argument", "option" => option, "spec" => spec.quote())
             }
-        }
+            PageSpecError::InvalidSuffix => {
+                translate!("pr-error-invalid-pages-suffix", "option" => option, "spec" => spec.quote())
+            }
+            PageSpecError::TooLarge => {
+                translate!("pr-error-pages-argument-too-large", "option" => option, "spec" => spec.quote())
+            }
+            PageSpecError::NotARange => {
+                translate!("pr-error-invalid-pages-range", "range" => spec.quote())
+            }
+        },
     })
 }
 
@@ -657,14 +782,14 @@ fn get_date_format(matches: &ArgMatches) -> String {
 #[allow(clippy::cognitive_complexity)]
 fn build_options(
     matches: &ArgMatches,
-    paths: &[&str],
+    paths: &[&OsStr],
     operands: &ColumnPageOperands,
 ) -> Result<OutputOptions, PrError> {
     let form_feed_used = matches.get_flag(options::FORM_FEED);
 
     let is_merge_mode = matches.get_flag(options::MERGE);
 
-    if is_merge_mode && matches.contains_id(options::COLUMNS) {
+    if is_merge_mode && (matches.contains_id(options::COLUMNS) || operands.column.is_some()) {
         return Err(PrError::EncounteredErrors {
             msg: translate!("pr-error-column-merge-conflict"),
         });
@@ -682,23 +807,22 @@ fn build_options(
         None
     };
 
-    let header = matches
-        .get_one::<String>(options::HEADER)
-        .map_or(
+    let header = matches.get_one::<String>(options::HEADER).map_or_else(
+        || {
             if is_merge_mode || paths[0] == FILE_STDIN {
-                ""
+                OsString::new()
             } else {
-                paths[0]
-            },
-            |s| s.as_str(),
-        )
-        .to_string();
+                paths[0].to_os_string()
+            }
+        },
+        OsString::from,
+    );
 
     let default_first_number = NumberingMode::default().first_number;
     let first_number = parse_usize(
         matches,
         options::FIRST_LINE_NUMBER,
-        "'-N NUMBER' invalid starting line number",
+        &translate!("pr-error-invalid-first-line-number"),
     )
     .unwrap_or(Ok(default_first_number))?;
 
@@ -708,7 +832,7 @@ fn build_options(
             let invalid = |arg: &str| PrError::EncounteredErrors {
                 msg: format!(
                     "{}\n{}",
-                    translate!("pr-error-invalid-number-argument", "arg" => arg),
+                    translate!("pr-error-invalid-number-argument", "arg" => arg.quote()),
                     translate!("pr-try-help-message")
                 ),
             };
@@ -764,14 +888,7 @@ fn build_options(
                 first_number,
             })
         })
-        .transpose()?
-        .or_else(|| {
-            if matches.contains_id(options::NUMBER_LINES) {
-                Some(NumberingMode::default())
-            } else {
-                None
-            }
-        });
+        .transpose()?;
 
     let mut expand_tabs = matches
         .get_one::<String>(options::EXPAND_TABS)
@@ -782,7 +899,7 @@ fn build_options(
                     let invalid = |arg: &str| PrError::EncounteredErrors {
                         msg: format!(
                             "{}\n{}",
-                            translate!("pr-error-invalid-expand-tab-argument", "arg" => arg),
+                            translate!("pr-error-invalid-expand-tab-argument", "arg" => arg.quote()),
                             translate!("pr-try-help-message")
                         ),
                     };
@@ -801,8 +918,6 @@ fn build_options(
                         let width: i32 = s[1..].parse().map_err(|_e| invalid(&s[1..]))?;
                         if width <= 0 {
                             return Err(invalid(&s[1..]));
-                        } else if s.starts_with('-') {
-                            return Err(invalid(s));
                         }
                         Ok(ExpandTabsOptions {
                             input_char: c,
@@ -829,7 +944,7 @@ fn build_options(
     let line_separator = "\n".to_string();
 
     let last_modified_time = {
-        let time = if is_merge_mode || paths[0].eq(FILE_STDIN) {
+        let time = if is_merge_mode || paths[0] == FILE_STDIN {
             Some(SystemTime::now())
         } else {
             metadata(paths.first().unwrap())
@@ -851,78 +966,15 @@ fn build_options(
     };
 
     // +page option is less priority than --pages
-    let plus_page = operands.page.as_deref();
-    let res = plus_page.map(|unparsed_num| {
-        let x: Vec<_> = unparsed_num.split(':').collect();
-        x[0].to_string()
-            .parse::<usize>()
-            .map_err(|_e| PrError::EncounteredErrors {
-                msg: format!("invalid {} argument {}", "+", unparsed_num.quote()),
-            })
-    });
-    let start_page_in_plus_option = match res {
-        Some(res) => res?,
-        None => 1,
+    let plus_range = operands
+        .page
+        .as_deref()
+        .map(|spec| parse_page_range(spec, "+"))
+        .transpose()?;
+    let (start_page, end_page) = match matches.get_one::<String>(options::PAGES) {
+        Some(spec) => parse_page_range(spec, "--pages")?,
+        None => plus_range.unwrap_or((1, None)),
     };
-
-    let res = plus_page.filter(|i| i.contains(':')).map(|unparsed_num| {
-        let x: Vec<_> = unparsed_num.split(':').collect();
-        x[1].to_string()
-            .parse::<usize>()
-            .map_err(|_e| PrError::EncounteredErrors {
-                msg: format!("invalid {} argument {}", "+", unparsed_num.quote()),
-            })
-    });
-    let end_page_in_plus_option = match res {
-        Some(res) => Some(res?),
-        None => None,
-    };
-
-    let invalid_pages_map = |i: String| {
-        let unparsed_value = matches.get_one::<String>(options::PAGES).unwrap();
-        let parsed_value = i.parse::<usize>().map_err(|_e| PrError::EncounteredErrors {
-            msg: format!("invalid --pages argument {}", unparsed_value.quote()),
-        });
-
-        match parsed_value {
-            Ok(0) => Err(PrError::EncounteredErrors {
-                msg: "invalid --pages argument '0'".to_string(),
-            }),
-            Ok(res) => Ok(res),
-            Err(e) => Err(e),
-        }
-    };
-
-    let res = matches
-        .get_one::<String>(options::PAGES)
-        .map(|i| {
-            let x: Vec<_> = i.split(':').collect();
-            x[0].to_string()
-        })
-        .map(invalid_pages_map);
-    let start_page = match res {
-        Some(res) => res?,
-        None => start_page_in_plus_option,
-    };
-
-    let res = matches
-        .get_one::<String>(options::PAGES)
-        .filter(|i| i.contains(':'))
-        .map(|i| {
-            let x: Vec<_> = i.split(':').collect();
-            x[1].to_string()
-        })
-        .map(invalid_pages_map);
-    let end_page = match res {
-        Some(res) => Some(res?),
-        None => end_page_in_plus_option,
-    };
-
-    if let Some(end_page) = end_page.filter(|end| start_page > *end) {
-        return Err(PrError::EncounteredErrors {
-            msg: translate!("pr-error-invalid-pages-range", "start" => start_page, "end" => end_page),
-        });
-    }
 
     let default_lines_per_page = if form_feed_used {
         LINES_PER_PAGE_FOR_FORM_FEED
@@ -930,18 +982,12 @@ fn build_options(
         LINES_PER_PAGE
     };
 
-    let page_length = parse_usize(
+    let page_length = parse_positive_option(
         matches,
         options::PAGE_LENGTH,
-        "'-l PAGE_LENGTH' invalid number of lines",
+        &translate!("pr-error-invalid-page-length"),
     )
     .unwrap_or(Ok(default_lines_per_page))?;
-
-    if page_length == 0 {
-        return Err(PrError::EncounteredErrors {
-            msg: "invalid --length argument '0'".to_string(),
-        });
-    }
 
     // `pr --help` states the rule twice: a page length of 10 or less implies
     // `-t`. At exactly 10 the old `<` left the header and trailer in place and
@@ -970,93 +1016,58 @@ fn build_options(
     let column_char_separator = matches.get_one::<String>(options::COLUMN_CHAR_SEPARATOR);
     let column_string_separator = matches.get_one::<String>(options::COLUMN_STRING_SEPARATOR);
 
-    let requested_width = parse_usize(
+    let requested_width = parse_positive_option(
         matches,
         options::COLUMN_WIDTH,
-        "'-w PAGE_WIDTH' invalid number of characters",
+        &translate!("pr-error-invalid-column-width"),
     )
     .transpose()?;
     let column_width = requested_width.unwrap_or(DEFAULT_COLUMN_WIDTH);
 
-    if column_width == 0 {
-        return Err(PrError::EncounteredErrors {
-            msg: "invalid --width argument '0'".to_string(),
-        });
-    }
-
-    let page_width = parse_usize(
+    let page_width = parse_positive_option(
         matches,
         options::PAGE_WIDTH,
-        "'-W PAGE_WIDTH' invalid number of characters",
+        &translate!("pr-error-invalid-page-width"),
     )
     .transpose()?;
 
-    if page_width == Some(0) {
-        return Err(PrError::EncounteredErrors {
-            msg: "invalid --page-width argument '0'".to_string(),
-        });
-    }
-
-    let res = operands
-        .column
-        .as_deref()
-        .map(|unparsed_num| match unparsed_num.parse::<usize>() {
-            Ok(n @ ..=MAX_INT_VALUE) => Ok(n),
-            Ok(_) => Err(PrError::EncounteredErrors {
-                msg: value_too_large("invalid number of columns", unparsed_num),
-            }),
-            Err(e) if *e.kind() == IntErrorKind::PosOverflow => Err(PrError::EncounteredErrors {
-                msg: value_too_large("invalid number of columns", unparsed_num),
-            }),
-            Err(_) => Err(PrError::EncounteredErrors {
-                msg: format!("invalid {} argument {}", "-", unparsed_num.quote()),
-            }),
-        });
-    let start_column_option = match res {
-        Some(Ok(0)) => {
-            return Err(PrError::EncounteredErrors {
-                msg: "invalid --columns argument '0'".to_string(),
-            });
-        }
-        Some(res) => Some(res?),
-        None => None,
-    };
-
     // --columns has more priority than -column
-
-    let column_option_value =
-        match parse_usize(matches, options::COLUMNS, "invalid number of columns") {
-            Some(Ok(0)) => {
-                return Err(PrError::EncounteredErrors {
-                    msg: "invalid --columns argument '0'".to_string(),
-                });
-            }
-            Some(res) => Some(res?),
-            None => start_column_option,
-        };
+    let column_option_value = match matches.get_one::<String>(options::COLUMNS) {
+        Some(raw) => Some(parse_positive(
+            raw,
+            &translate!("pr-error-invalid-number-of-columns"),
+        )?),
+        None => operands
+            .column
+            .as_deref()
+            .map(|digits| parse_positive(digits, &translate!("pr-error-invalid-number-of-columns")))
+            .transpose()?,
+    };
 
     let column_mode_options = column_option_value.map(|columns| ColumnModeOptions {
         columns,
         across_mode,
     });
 
+    // Store the count. Spaces are streamed at print time to avoid huge allocations.
     let offset_spaces = match matches.get_one::<String>(options::INDENT) {
         None => 0,
-        // Parse as i32 to match GNU pr's behavior
-        // Store the count. Spaces are streamed at print time to avoid huge allocations.
-        Some(raw) => match raw.parse::<i32>() {
-            Ok(n @ 0..) => n as usize,
-            Err(e) if *e.kind() == IntErrorKind::PosOverflow => {
-                return Err(PrError::EncounteredErrors {
-                    msg: value_too_large("'-o MARGIN' invalid line offset", raw),
-                });
+        Some(raw) => {
+            let option_message = translate!("pr-error-invalid-line-offset");
+            match parse_number(raw, &option_message) {
+                // A negative margin is reported like one that does not fit;
+                // a negative zero is zero.
+                Err(_) if is_negative_number(raw) => {
+                    if raw.parse::<i64>() != Ok(0) {
+                        return Err(PrError::EncounteredErrors {
+                            msg: value_too_large(&option_message, raw),
+                        });
+                    }
+                    0
+                }
+                result => result?,
             }
-            _ => {
-                return Err(PrError::EncounteredErrors {
-                    msg: format!("'-o MARGIN' invalid line offset: {}", raw.quote()),
-                });
-            }
-        },
+        }
     };
 
     let columns_to_print =
@@ -1148,7 +1159,7 @@ fn build_options(
 /// Read the entire contents of the given path into memory.
 ///
 /// If `name` is `"-"`, then read from stdin.
-fn read_to_end(name: &str) -> Result<Vec<u8>, PrError> {
+fn read_to_end(name: &OsStr) -> Result<Vec<u8>, PrError> {
     if name == "-" {
         let mut f = stdin();
         let mut buf = vec![];
@@ -1160,14 +1171,27 @@ fn read_to_end(name: &str) -> Result<Vec<u8>, PrError> {
     }
 }
 
-fn pr(name: &str, options: &OutputOptions) -> Result<i32, PrError> {
+fn input_tab_width(
+    position: usize,
+    byte: u8,
+    expand: Option<&ExpandTabsOptions>,
+) -> Option<usize> {
+    let stop = match expand {
+        Some(tabs) if byte == tabs.input_char as u8 => tabs.width as usize,
+        _ if byte == b'\t' => 8,
+        _ => return None,
+    };
+    Some(stop - position % stop)
+}
+
+fn pr(name: &OsStr, options: &OutputOptions) -> Result<i32, PrError> {
     // Read the entire contents of the file into a buffer.
     //
     // TODO Read incrementally.
     let buf = read_to_end(name)?;
 
     let mut writer = stdout().lock();
-    let (pages, page_count) = get_pages(options, 0, &buf);
+    let (pages, page_count) = get_pages(options, 0, &buf)?;
     if options.start_page > page_count {
         show_error!(
             "{}",
@@ -1190,15 +1214,17 @@ fn pr(name: &str, options: &OutputOptions) -> Result<i32, PrError> {
     Ok(0)
 }
 
+/// A page of lines, along with its page number.
+type NumberedPage = (usize, Vec<FileLine>);
+
 /// Group lines of a file into pages.
 ///
 /// Returns a list of the form `(page_num, lines)` and the total page count.
-///
 fn get_pages(
     options: &OutputOptions,
     file_id: usize,
     buf: &[u8],
-) -> (Vec<(usize, Vec<FileLine>)>, usize) {
+) -> Result<(Vec<NumberedPage>, usize), PrError> {
     let start_page = options.start_page;
     let end_page = options.end_page;
     let lines_needed_per_page = lines_to_read_for_page(options);
@@ -1231,13 +1257,13 @@ fn get_pages(
             // character as the last line of the page.
             if i > prev {
                 let mut file_line =
-                    FileLine::from_buf(file_id, page_num, line_num, &buf[prev..i]);
+                    FileLine::from_buf(file_id, page_num, line_num, &buf[prev..i], options)?;
                 file_line.terminated = false;
                 page.push(file_line);
                 line_num += 1;
             }
             if page.is_empty() {
-                let mut marker = FileLine::from_buf(file_id, page_num, line_num, b"");
+                let mut marker = FileLine::from_buf(file_id, page_num, line_num, b"", options)?;
                 marker.has_record = false;
                 page.push(marker);
             }
@@ -1264,7 +1290,8 @@ fn get_pages(
                 // If the file has the pattern `\f\n`, don't treat the
                 // `\n` as its own line; instead ignore the empty line.
             } else {
-                let file_line = FileLine::from_buf(file_id, page_num, line_num, &buf[prev..i]);
+                let file_line =
+                    FileLine::from_buf(file_id, page_num, line_num, &buf[prev..i], options)?;
                 page.push(file_line);
                 line_num += 1;
             }
@@ -1286,7 +1313,8 @@ fn get_pages(
 
     // Consider all trailing bytes as the last line.
     if prev < buf.len() {
-        let mut file_line = FileLine::from_buf(file_id, page_num, line_num, &buf[prev..]);
+        let mut file_line =
+            FileLine::from_buf(file_id, page_num, line_num, &buf[prev..], options)?;
         file_line.terminated = false;
         page.push(file_line);
     }
@@ -1296,7 +1324,7 @@ fn get_pages(
         pages.push((page_num, std::mem::take(&mut page)));
     }
 
-    (pages, page_num + 1)
+    Ok((pages, page_num + 1))
 }
 
 /// Key used to group lines together according to their file and page number.
@@ -1340,7 +1368,7 @@ fn group_lines(num_files: usize, lines: Vec<FileLine>) -> Vec<(usize, Vec<FileLi
 /// Each group can then be merged into columns of a single page.
 fn get_file_line_groups(
     options: &OutputOptions,
-    paths: &[&str],
+    paths: &[&OsStr],
 ) -> Result<Vec<(usize, Vec<FileLine>)>, PrError> {
     let num_files = paths.len();
     let mut all_lines = vec![];
@@ -1352,7 +1380,7 @@ fn get_file_line_groups(
 
         // Split the text into pages and collect each line for
         // subsequent grouping.
-        let (pages, _) = get_pages(options, file_id, &buf);
+        let (pages, _) = get_pages(options, file_id, &buf)?;
         for (_, mut page) in pages {
             all_lines.append(&mut page);
         }
@@ -1363,7 +1391,7 @@ fn get_file_line_groups(
     Ok(group_lines(num_files, all_lines))
 }
 
-fn mpr(paths: &[&str], options: &OutputOptions) -> Result<i32, PrError> {
+fn mpr(paths: &[&OsStr], options: &OutputOptions) -> Result<i32, PrError> {
     let file_line_groups = get_file_line_groups(options, paths)?;
 
     if file_line_groups.is_empty() {
@@ -1405,7 +1433,7 @@ fn write_page(
     let trailer_content = trailer_content(options);
 
     for x in header {
-        writer.write_all(x.as_bytes())?;
+        writer.write_all(&x)?;
         writer.write_all(line_separator)?;
     }
 
@@ -1565,9 +1593,10 @@ fn write_columns(
         to_table(content_lines_per_page, columns, lines)
     };
 
+    let no_trailer = options.form_feed_used || !options.display_header_and_trailer;
     for row in table {
         let Some(last_filled) = row.iter().rposition(Option::is_some) else {
-            if options.form_feed_used || !options.display_header_and_trailer {
+            if no_trailer {
                 break;
             }
             writer.write_all(line_separator)?;
@@ -1607,6 +1636,7 @@ fn write_columns(
                     output.pad_to(before_separator)?;
                 }
                 output.bytes(options.col_sep_for_printing.as_bytes())?;
+                // Empty cells and the terminal column still occupy their place in the row.
                 if number.is_some()
                     || index + 1 == columns
                     || cell.is_none_or(|line| line.line_content.is_empty())
@@ -1631,7 +1661,7 @@ fn write_columns(
                 write_content(&mut output, &line.line_content, options, input_position)?;
             }
         }
-        // Pending spaces at the right edge are not column content.
+        // A form feed or EOF can end a record without an input newline to double.
         if options.double_space
             && row
                 .iter()
@@ -1739,13 +1769,9 @@ fn write_content(
     options: &OutputOptions,
     mut position: usize,
 ) -> io::Result<()> {
+    let expand = options.expand_tabs.as_ref();
     for &byte in content {
-        let expand = options.expand_tabs.as_ref();
-        if byte == b'\t' || expand.is_some_and(|tabs| byte == tabs.input_char as u8) {
-            let tab_width = expand
-                .filter(|tabs| byte == tabs.input_char as u8)
-                .map_or(8, |tabs| tabs.width as usize);
-            let width = tab_width - position % tab_width;
+        if let Some(width) = input_tab_width(position, byte, expand) {
             if options
                 .column_width
                 .is_some_and(|limit| position + width > limit)
@@ -1806,7 +1832,7 @@ fn write_content(
 
 /// Returns a five line header content if displaying header is not disabled by
 /// using `NO_HEADER_TRAILER_OPTION` option.
-fn header_content(options: &OutputOptions, page: usize) -> Vec<String> {
+fn header_content(options: &OutputOptions, page: usize) -> Vec<Vec<u8>> {
     if !options.display_header_and_trailer {
         return Vec::new();
     }
@@ -1823,7 +1849,7 @@ fn header_content(options: &OutputOptions, page: usize) -> Vec<String> {
     let total_width = options.line_width.unwrap_or(DEFAULT_COLUMN_WIDTH);
 
     let date_len = date_part.chars().count();
-    let filename_len = filename.chars().count();
+    let filename_len = filename.to_string_lossy().chars().count();
     let page_len = page_part.chars().count();
 
     let header_line = if date_len + filename_len + page_len + 2 < total_width {
@@ -1832,25 +1858,26 @@ fn header_content(options: &OutputOptions, page: usize) -> Vec<String> {
         let padding_before_filename = (space_for_filename - filename_len) / 2;
         let padding_after_filename = space_for_filename - filename_len - padding_before_filename;
 
-        let mut line = String::with_capacity(total_width);
-        line.push_str(date_part);
-        line.extend(std::iter::repeat_n(' ', padding_before_filename));
-        line.push_str(filename);
-        line.extend(std::iter::repeat_n(' ', padding_after_filename));
-        line.push_str(&page_part);
+        let mut line = Vec::with_capacity(total_width);
+        line.extend_from_slice(date_part.as_bytes());
+        line.extend(std::iter::repeat_n(b' ', padding_before_filename));
+        line.extend_from_slice(filename.as_encoded_bytes());
+        line.extend(std::iter::repeat_n(b' ', padding_after_filename));
+        line.extend_from_slice(page_part.as_bytes());
         line
     } else {
         // If content is too long, just use single spaces
-        format!("{date_part} {filename} {page_part}")
+        [
+            date_part.as_bytes(),
+            b" ",
+            filename.as_encoded_bytes(),
+            b" ",
+            page_part.as_bytes(),
+        ]
+        .concat()
     };
 
-    vec![
-        String::new(),
-        String::new(),
-        header_line,
-        String::new(),
-        String::new(),
-    ]
+    vec![Vec::new(), Vec::new(), header_line, Vec::new(), Vec::new()]
 }
 
 /// Returns five empty lines as trailer content if displaying trailer

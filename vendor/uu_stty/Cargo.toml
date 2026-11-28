@@ -1,9 +1,9 @@
-# Vendored from uutils coreutils 0.12.0; upstream provenance is in .cargo_vcs_info.json.
+# Vendored from uutils coreutils 0.13.0; upstream provenance is in .cargo_vcs_info.json.
 [package]
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.89"
 name = "uu_stty"
-version = "0.12.0"
+version = "0.13.0"
 build = "build.rs"
 autolib = false
 autobins = false
@@ -37,7 +37,7 @@ required-features = ["uucore/default"]
 [build-dependencies.cfg_aliases]
 version = "0.2.2"
 
-[target."cfg(unix)".dependencies.clap]
+[target.'cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))'.dependencies.clap]
 version = "4.5"
 features = [
     "wrap_help",
@@ -45,10 +45,10 @@ features = [
     "color",
 ]
 
-[target."cfg(unix)".dependencies.fluent]
+[target.'cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))'.dependencies.fluent]
 version = "0.17.0"
 
-[target."cfg(unix)".dependencies.nix]
+[target.'cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))'.dependencies.nix]
 version = "0.31.3"
 features = [
     "ioctl",
@@ -56,7 +56,14 @@ features = [
 ]
 default-features = false
 
-[target."cfg(unix)".dependencies.uucore]
-version = "0.12.0"
-features = ["parser"]
+[target.'cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))'.dependencies.rustix]
+version = "1.1.4"
+features = [
+    "fs",
+    "termios",
+]
+default-features = false
 
+[target.'cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))'.dependencies.uucore]
+version = "0.13.0"
+features = ["parser"]

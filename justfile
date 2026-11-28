@@ -289,8 +289,7 @@ vendor-test:
 
     # These path dependencies have test-only dependency graphs that Cargo will
     # not test as non-members of this workspace with the shipped lockfile.
-    # Keep every skip explicit and retain the reason in the crate PATCHES.md
-    # where this hygiene slice owns that document.
+    # Keep every skip explicit and document its reason in the crate's PATCHES.md.
     skip_reason() {
         case "$1" in
             brush-builtins|brush-core|brush-shell)
@@ -305,7 +304,7 @@ vendor-test:
             uu_df)
                 printf '%s' 'upstream tests reference the omitted tempfile dev-dependency in the standalone manifest'
                 ;;
-            uu_more|uu_tail|uu_cp|uu_mv|uu_comm|uu_wc|uu_uniq|uu_join|uu_paste|uu_rm|jaq-core|jaq-std|uucore)
+            uu_more|uu_tail|uu_cp|uu_mv|uu_wc|uu_uniq|uu_join|uu_paste|uu_rm|uu_env|jaq-core|jaq-std|uucore)
                 printf '%s' 'requires dev-dependencies but is not a workspace member; Cargo refuses its vendored test targets under the shipped lockfile'
                 ;;
             *)

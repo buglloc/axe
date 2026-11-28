@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-// spell-checker:ignore clocal erange tcgetattr tcsetattr tcsanow tiocgwinsz tiocswinsz cfgetospeed cfsetospeed ushort vmin vtime cflag lflag ispeed ospeed
+// spell-checker:ignore clocal erange tcgetattr tcsetattr tcsanow tiocgwinsz tiocswinsz cfgetospeed cfsetospeed ushort vmin vtime cflag lflag ispeed ospeed openpty
 // spell-checker:ignore parenb parodd cmspar hupcl cstopb cread clocal crtscts CSIZE
 // spell-checker:ignore ignbrk brkint ignpar parmrk inpck istrip inlcr igncr icrnl ixoff ixon iuclc ixany imaxbel iutf
 // spell-checker:ignore opost olcuc ocrnl onlcr onocr onlret ofdel nldly crdly tabdly bsdly vtdly ffdly ofill
@@ -12,32 +12,30 @@
 // spell-checker:ignore sigquit sigtstp
 // spell-checker:ignore cbreak decctlq evenp litout oddp tcsadrain exta extb NCCS cfsetispeed
 // spell-checker:ignore notaflag notacombo notabaud
-// spell-checker:ignore baudrate TCGETS
+// spell-checker:ignore baudrate TCGETS Winsize tcgetwinsize tcsetwinsize
 
-#![cfg(unix)]
+#![cfg(all(unix, not(any(target_os = "aix", target_os = "dragonfly"))))]
 
 mod flags;
 
 use crate::flags::AllFlags;
 use crate::flags::COMBINATION_SETTINGS;
 use clap::{Arg, ArgAction, ArgMatches, Command};
-use nix::libc::{O_NONBLOCK, TIOCGWINSZ, TIOCSWINSZ, c_ushort};
-
+#[cfg(linux_termios2)]
+use nix::ioctl_read_bad;
 #[cfg(linux_termios2)]
 use nix::libc::{TCGETS2, TCSETS2, TCSETSF2, TCSETSW2, termios2};
-
 use nix::sys::termios::{
     ControlFlags, InputFlags, LocalFlags, OutputFlags, SetArg, SpecialCharacterIndices as S,
     Termios,
 };
-use nix::{ioctl_read_bad, ioctl_write_ptr_bad};
+use rustix::termios::{Winsize, tcgetwinsize, tcsetwinsize};
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, Stdin, stdin, stdout};
 use std::num::IntErrorKind;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
 use uucore::error::{FromIo, UError, UResult, USimpleError, UUsageError};
 use uucore::format_usage;
 use uucore::parser::num_parser::ExtendedParser;
@@ -50,18 +48,22 @@ use flags::{CONTROL_CHARS, CONTROL_FLAGS, INPUT_FLAGS, LOCAL_FLAGS, OUTPUT_FLAGS
 const ASCII_DEL: u8 = 127;
 
 // Sane defaults for control characters.
-const SANE_CONTROL_CHARS: [(S, u8); 12] = [
-    (S::VINTR, 3),     // ^C
-    (S::VQUIT, 28),    // ^\
-    (S::VERASE, 127),  // DEL
-    (S::VKILL, 21),    // ^U
-    (S::VEOF, 4),      // ^D
-    (S::VSTART, 17),   // ^Q
-    (S::VSTOP, 19),    // ^S
-    (S::VSUSP, 26),    // ^Z
+const SANE_CONTROL_CHARS: &[(S, u8)] = &[
+    (S::VINTR, 3),    // ^C
+    (S::VQUIT, 28),   // ^\
+    (S::VERASE, 127), // DEL
+    (S::VKILL, 21),   // ^U
+    (S::VEOF, 4),     // ^D
+    (S::VSTART, 17),  // ^Q
+    (S::VSTOP, 19),   // ^S
+    (S::VSUSP, 26),   // ^Z
+    #[cfg(not(target_os = "haiku"))]
     (S::VREPRINT, 18), // ^R
-    (S::VWERASE, 23),  // ^W
-    (S::VLNEXT, 22),   // ^V
+    #[cfg(not(target_os = "haiku"))]
+    (S::VWERASE, 23), // ^W
+    #[cfg(not(target_os = "haiku"))]
+    (S::VLNEXT, 22), // ^V
+    #[cfg(not(target_os = "haiku"))]
     (S::VDISCARD, 15), // ^O
 ];
 
@@ -105,6 +107,16 @@ impl<T> Flag<T> {
     pub const fn sane(mut self) -> Self {
         self.sane = true;
         self
+    }
+
+    fn apply(&self, termios: &mut Termios, enabled: bool)
+    where
+        T: TermiosFlag,
+    {
+        if enabled && let Some(group) = self.group {
+            group.apply(termios, false);
+        }
+        self.flag.apply(termios, enabled);
     }
 }
 
@@ -178,12 +190,19 @@ enum PrintSetting {
     Speed,
 }
 
+struct SavedState {
+    flags: [u32; 4],
+    control_chars: [u8; nix::libc::NCCS],
+    #[cfg(linux_termios2)]
+    speeds: Option<(u32, u32)>,
+}
+
 enum ArgOptions<'a> {
     Flags(AllFlags<'a>),
     Mapping((S, u8)),
     Special(SpecialSetting),
     Print(PrintSetting),
-    SavedState(Vec<u32>),
+    SavedState(SavedState),
 }
 
 impl<'a> From<AllFlags<'a>> for ArgOptions<'a> {
@@ -226,7 +245,7 @@ impl<'a> Options<'a> {
                 Device::File(
                     std::fs::OpenOptions::new()
                         .read(true)
-                        .custom_flags(O_NONBLOCK)
+                        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
                         .open(f)?,
                 ),
                 f.clone(),
@@ -247,30 +266,6 @@ impl<'a> Options<'a> {
         })
     }
 }
-
-// Needs to be repr(C) because we pass it to the ioctl calls.
-#[repr(C)]
-#[derive(Default, Debug)]
-pub struct TermSize {
-    rows: c_ushort,
-    columns: c_ushort,
-    x: c_ushort,
-    y: c_ushort,
-}
-
-ioctl_read_bad!(
-    /// Get terminal window size
-    tiocgwinsz,
-    TIOCGWINSZ,
-    TermSize
-);
-
-ioctl_write_ptr_bad!(
-    /// Set terminal window size
-    tiocswinsz,
-    TIOCSWINSZ,
-    TermSize
-);
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
@@ -303,80 +298,42 @@ fn stty(opts: &Options) -> UResult<()> {
         let mut args_iter = args.iter();
         while let Some(&arg) = args_iter.next() {
             match arg {
-                "ispeed" => match args_iter.next() {
-                    Some(speed) => {
-                        if let Some(baud_flag) = string_to_baud(speed, flags::BaudType::Input) {
-                            valid_args.push(ArgOptions::Flags(baud_flag));
-                        } else {
-                            return invalid_speed(arg, speed);
-                        }
-                    }
-                    None => {
-                        return missing_arg(arg);
-                    }
-                },
-                "ospeed" => match args_iter.next() {
-                    Some(speed) => {
-                        if let Some(baud_flag) = string_to_baud(speed, flags::BaudType::Output) {
-                            valid_args.push(ArgOptions::Flags(baud_flag));
-                        } else {
-                            return invalid_speed(arg, speed);
-                        }
-                    }
-                    None => {
-                        return missing_arg(arg);
-                    }
-                },
-                "line" => match args_iter.next() {
-                    Some(line) => match parse_u8_or_err(line) {
-                        Ok(n) => valid_args.push(ArgOptions::Special(SpecialSetting::Line(n))),
-                        Err(e) => return Err(USimpleError::new(1, e)),
-                    },
-                    None => {
-                        return missing_arg(arg);
-                    }
-                },
-                "min" => match args_iter.next() {
-                    Some(min) => match parse_u8_or_err(min) {
-                        Ok(n) => {
-                            valid_args.push(ArgOptions::Mapping((S::VMIN, n)));
-                        }
-                        Err(e) => return Err(USimpleError::new(1, e)),
-                    },
-                    None => {
-                        return missing_arg(arg);
-                    }
-                },
-                "time" => match args_iter.next() {
-                    Some(time) => match parse_u8_or_err(time) {
-                        Ok(n) => valid_args.push(ArgOptions::Mapping((S::VTIME, n))),
-                        Err(e) => return Err(USimpleError::new(1, e)),
-                    },
-                    None => {
-                        return missing_arg(arg);
-                    }
-                },
+                "ispeed" => {
+                    let speed = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let baud_flag = string_to_baud(speed, flags::BaudType::Input)
+                        .ok_or_else(|| invalid_speed(arg, speed))?;
+                    valid_args.push(ArgOptions::Flags(baud_flag));
+                }
+                "ospeed" => {
+                    let speed = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let baud_flag = string_to_baud(speed, flags::BaudType::Output)
+                        .ok_or_else(|| invalid_speed(arg, speed))?;
+                    valid_args.push(ArgOptions::Flags(baud_flag));
+                }
+                "line" => {
+                    let line = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let n = line.parse::<u8>().map_err(|e| create_parse_err(&e, line))?;
+                    valid_args.push(ArgOptions::Special(SpecialSetting::Line(n)));
+                }
+                "min" => {
+                    let min = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let n = min.parse::<u8>().map_err(|e| create_parse_err(&e, min))?;
+                    valid_args.push(ArgOptions::Mapping((S::VMIN, n)));
+                }
+                "time" => {
+                    let time = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let n = time.parse::<u8>().map_err(|e| create_parse_err(&e, time))?;
+                    valid_args.push(ArgOptions::Mapping((S::VTIME, n)));
+                }
                 "rows" => {
-                    if let Some(rows) = args_iter.next() {
-                        if let Some(n) = parse_rows_cols(rows) {
-                            valid_args.push(ArgOptions::Special(SpecialSetting::Rows(n)));
-                        } else {
-                            return invalid_integer_arg(rows);
-                        }
-                    } else {
-                        return missing_arg(arg);
-                    }
+                    let rows = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let n = parse_rows_cols(rows).ok_or_else(|| invalid_integer_arg(rows))?;
+                    valid_args.push(ArgOptions::Special(SpecialSetting::Rows(n)));
                 }
                 "columns" | "cols" => {
-                    if let Some(cols) = args_iter.next() {
-                        if let Some(n) = parse_rows_cols(cols) {
-                            valid_args.push(ArgOptions::Special(SpecialSetting::Cols(n)));
-                        } else {
-                            return invalid_integer_arg(cols);
-                        }
-                    } else {
-                        return missing_arg(arg);
-                    }
+                    let cols = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                    let n = parse_rows_cols(cols).ok_or_else(|| invalid_integer_arg(cols))?;
+                    valid_args.push(ArgOptions::Special(SpecialSetting::Cols(n)));
                 }
                 "drain" => {
                     set_arg = SetArg::TCSADRAIN;
@@ -397,28 +354,25 @@ fn stty(opts: &Options) -> UResult<()> {
                     }
                     // control char
                     else if let Some(char_index) = cc_to_index(arg) {
-                        if let Some(mapping) = args_iter.next() {
-                            let cc_mapping = string_to_control_char(mapping).map_err(|e| {
-                                let message = match e {
-                                    ControlCharMappingError::IntOutOfRange(val) => {
-                                        translate!(
-                                            "stty-error-invalid-integer-argument-value-too-large",
-                                            "value" => format!("'{val}'")
-                                        )
-                                    }
-                                    ControlCharMappingError::MultipleChars(val) => {
-                                        translate!(
-                                            "stty-error-invalid-integer-argument",
-                                            "value" => format!("'{val}'")
-                                        )
-                                    }
-                                };
-                                UUsageError::new(1, message)
-                            })?;
-                            valid_args.push(ArgOptions::Mapping((char_index, cc_mapping)));
-                        } else {
-                            return missing_arg(arg);
-                        }
+                        let mapping = args_iter.next().ok_or_else(|| missing_arg(arg))?;
+                        let cc_mapping = string_to_control_char(mapping).map_err(|e| {
+                            let message = match e {
+                                ControlCharMappingError::IntOutOfRange(val) => {
+                                    translate!(
+                                        "stty-error-invalid-integer-argument-value-too-large",
+                                        "value" => format!("'{val}'")
+                                    )
+                                }
+                                ControlCharMappingError::MultipleChars(val) => {
+                                    translate!(
+                                        "stty-error-invalid-integer-argument",
+                                        "value" => format!("'{val}'")
+                                    )
+                                }
+                            };
+                            UUsageError::new(1, message)
+                        })?;
+                        valid_args.push(ArgOptions::Mapping((char_index, cc_mapping)));
                     // baud rate
                     } else if let Some(baud_flag) = string_to_baud(arg, flags::BaudType::Both) {
                         valid_args.push(ArgOptions::Flags(baud_flag));
@@ -434,14 +388,13 @@ fn stty(opts: &Options) -> UResult<()> {
                             AllFlags::OutputFlags((flag, remove)) => check_flag_group(flag, remove),
                         };
                         if remove_group {
-                            return invalid_arg(arg);
+                            return Err(invalid_arg(arg));
                         }
                         valid_args.push(flag.into());
                     // combination setting
-                    } else if let Some(combo) = string_to_combo(arg) {
-                        valid_args.append(&mut combo_to_flags(combo));
                     } else {
-                        return invalid_arg(arg);
+                        let combo = string_to_combo(arg).ok_or_else(|| invalid_arg(arg))?;
+                        valid_args.append(&mut combo_to_flags(combo));
                     }
                 }
             }
@@ -456,10 +409,10 @@ fn stty(opts: &Options) -> UResult<()> {
                 ArgOptions::Mapping(mapping) => apply_char_mapping(&mut settings.termios, mapping),
                 ArgOptions::Flags(flag) => apply_setting(&mut settings, flag)?,
                 ArgOptions::Special(setting) => {
-                    apply_special_setting(&mut settings.termios, setting, opts.file.as_raw_fd())?;
+                    apply_special_setting(&mut settings.termios, setting, &opts.file)?;
                 }
                 ArgOptions::Print(setting) => {
-                    print_special_setting(setting, &settings, opts.file.as_raw_fd())?;
+                    print_special_setting(setting, &settings, &opts.file)?;
                 }
                 ArgOptions::SavedState(state) => {
                     apply_saved_state(&mut settings, state);
@@ -585,63 +538,62 @@ fn speed_to_baud(speed: u32) -> nix::libc::tcflag_t {
 }
 
 // The GNU implementation adds the --help message when the args are incorrectly formatted
-fn missing_arg<T>(arg: &str) -> Result<T, Box<dyn UError>> {
-    Err(UUsageError::new(
+fn missing_arg(arg: &str) -> Box<dyn UError> {
+    UUsageError::new(
         1,
         translate!(
             "stty-error-missing-argument",
             "arg" => *arg
         ),
-    ))
+    )
 }
 
-fn invalid_arg<T>(arg: &str) -> Result<T, Box<dyn UError>> {
-    Err(UUsageError::new(
+fn invalid_arg(arg: &str) -> Box<dyn UError> {
+    UUsageError::new(
         1,
         translate!(
             "stty-error-invalid-argument",
             "arg" => *arg
         ),
-    ))
+    )
 }
 
-fn invalid_integer_arg<T>(arg: &str) -> Result<T, Box<dyn UError>> {
-    Err(UUsageError::new(
+fn invalid_integer_arg(arg: &str) -> Box<dyn UError> {
+    UUsageError::new(
         1,
         translate!(
             "stty-error-invalid-integer-argument",
             "value" => format!("'{arg}'")
         ),
-    ))
+    )
 }
 
-fn invalid_speed<T>(arg: &str, speed: &str) -> Result<T, Box<dyn UError>> {
-    Err(UUsageError::new(
+fn invalid_speed(arg: &str, speed: &str) -> Box<dyn UError> {
+    UUsageError::new(
         1,
         translate!(
             "stty-error-invalid-speed",
             "arg" => arg,
             "speed" => speed,
         ),
-    ))
+    )
 }
 
 /// GNU uses different error messages if values overflow or underflow a u8,
-/// this function returns the appropriate error message in the case of overflow or underflow, or u8 on success
-fn parse_u8_or_err(arg: &str) -> Result<u8, String> {
-    arg.parse::<u8>().map_err(|e| {
-        if let IntErrorKind::PosOverflow = e.kind() {
-            translate!("stty-error-invalid-integer-argument-value-too-large", "value" => format!("'{arg}'"))
-        } else {
-            translate!("stty-error-invalid-integer-argument", "value" => format!("'{arg}'"))
-        }
-    })
+/// this function returns the appropriate error message in the case of overflow or underflow
+fn create_parse_err(e: &std::num::ParseIntError, arg: &str) -> Box<dyn UError> {
+    let msg = if *e.kind() == IntErrorKind::PosOverflow {
+        translate!("stty-error-invalid-integer-argument-value-too-large", "value" => format!("'{arg}'"))
+    } else {
+        translate!("stty-error-invalid-integer-argument", "value" => format!("'{arg}'"))
+    };
+    USimpleError::new(1, msg)
 }
 
 /// Parse an integer with hex (0x/0X) and octal (0) prefix support, wrapping to u16.
 ///
 /// GNU stty uses an unsigned 32-bit integer for row/col sizes, then wraps to 16 bits.
-/// Returns `None` if parsing fails or value exceeds u32::MAX.
+/// Returns [`None`] if parsing fails or value exceeds [`u32::MAX`].
 fn parse_rows_cols(arg: &str) -> Option<u16> {
     u64::extended_parse(arg)
         .ok()
@@ -658,34 +610,36 @@ fn parse_rows_cols(arg: &str) -> Option<u16> {
 /// - All parts must be non-empty valid hex values
 /// - Control characters must fit in u8 (0-255)
 /// - Returns `None` if format is invalid
-fn parse_saved_state(arg: &str) -> Option<Vec<u32>> {
-    let parts: Vec<&str> = arg.split(':').collect();
-    let expected_parts = 4 + nix::libc::NCCS;
+fn parse_saved_state(arg: &str) -> Option<SavedState> {
+    let mut parts = arg.split(':');
+    let mut flags = [0; 4];
+    for flag in &mut flags {
+        *flag = u32::from_str_radix(parts.next()?, 16).ok()?;
+    }
+
+    let mut control_chars = [0; nix::libc::NCCS];
+    for cc in &mut control_chars {
+        *cc = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
 
     #[cfg(linux_termios2)]
-    let valid_length = parts.len() == expected_parts || parts.len() == expected_parts + 2;
-    #[cfg(not(linux_termios2))]
-    let valid_length = parts.len() == expected_parts;
-    if !valid_length {
+    let speeds = match parts.next() {
+        None => None,
+        Some(input) => Some((
+            u32::from_str_radix(input, 16).ok()?,
+            u32::from_str_radix(parts.next()?, 16).ok()?,
+        )),
+    };
+    if parts.next().is_some() {
         return None;
     }
 
-    let mut values = Vec::with_capacity(parts.len());
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            return None; // GNU rejects empty hex values
-        }
-        let val = u32::from_str_radix(part, 16).ok()?;
-
-        // Only the control character fields, not optional speeds, must fit in u8.
-        if (4..expected_parts).contains(&i) && val > 255 {
-            return None;
-        }
-
-        values.push(val);
-    }
-
-    Some(values)
+    Some(SavedState {
+        flags,
+        control_chars,
+        #[cfg(linux_termios2)]
+        speeds,
+    })
 }
 
 fn check_flag_group<T>(flag: &Flag<T>, remove: bool) -> bool {
@@ -695,45 +649,43 @@ fn check_flag_group<T>(flag: &Flag<T>, remove: bool) -> bool {
 fn print_special_setting(
     setting: &PrintSetting,
     settings: &TerminalSettings,
-    fd: i32,
-) -> nix::Result<()> {
-    #[cfg(not(linux_termios2))]
-    let termios = &settings.termios;
+    fd: impl AsFd,
+) -> io::Result<()> {
     match setting {
         PrintSetting::Size => {
-            let mut size = TermSize::default();
-            unsafe { tiocgwinsz(fd, &raw mut size)? };
-            println!("{} {}", size.rows, size.columns);
+            let size = tcgetwinsize(fd)?;
+            println!("{} {}", size.ws_row, size.ws_col);
         }
         PrintSetting::Speed => {
             #[cfg(linux_termios2)]
-            let (input, output) = (
-                settings.input_speed().to_string(),
-                settings.output_speed.to_string(),
-            );
-            #[cfg(bsd)]
-            let (input, output) = (
-                nix::sys::termios::cfgetispeed(termios).to_string(),
-                nix::sys::termios::cfgetospeed(termios).to_string(),
-            );
-            #[cfg(all(not(bsd), not(linux_termios2)))]
+            let (input, output) = (Some(settings.input_speed()), Some(settings.output_speed));
+            #[cfg(not(linux_termios2))]
             let (input, output) = {
-                let display = |speed| {
+                let mut raw: nix::libc::termios = settings.termios.clone().into();
+                raw.c_cflag = settings.termios.control_flags.bits();
+                // SAFETY: raw is an initialized libc termios valid for both speed lookups.
+                let (input, output) = unsafe {
+                    (nix::libc::cfgetispeed(&raw), nix::libc::cfgetospeed(&raw))
+                };
+                #[cfg(bsd)]
+                let decode = |speed| Some(speed as u32);
+                #[cfg(not(bsd))]
+                let decode = |speed| {
                     BAUD_RATES
                         .iter()
-                        .find(|(_, rate)| *rate == speed)
-                        .map(|(text, _)| (*text).to_owned())
-                        .unwrap_or_else(|| "unknown".to_owned())
+                        .find(|(_, rate)| *rate as nix::libc::speed_t == speed)
+                        .and_then(|(text, _)| text.parse::<u32>().ok())
                 };
-                (
-                    display(nix::sys::termios::cfgetispeed(termios)),
-                    display(nix::sys::termios::cfgetospeed(termios)),
-                )
+                (decode(input), decode(output))
             };
-            if input == output || input == "0" {
-                println!("{output}");
-            } else {
-                println!("{input} {output}");
+            match (input, output) {
+                (Some(input), Some(output)) if input != 0 && input != output => {
+                    println!("{input} {output}");
+                }
+                (Some(0) | None, None) => println!("unknown"),
+                (Some(input), None) => println!("{input} unknown"),
+                (None, Some(output)) => println!("unknown {output}"),
+                (_, Some(output)) => println!("{output}"),
             }
         }
     }
@@ -749,11 +701,11 @@ struct WrappedPrinter {
 
 impl WrappedPrinter {
     /// Creates a new printer with the specified terminal width.
-    /// If term_size is None (typically when output is piped), falls back to
+    /// If `term_size` is None (typically when output is piped), falls back to
     /// the COLUMNS environment variable or a default width of 80 columns.
-    fn new(term_size: Option<&TermSize>) -> Self {
+    fn new(term_size: Option<&Winsize>) -> Self {
         let columns = if let Some(term_size) = term_size {
-            term_size.columns
+            term_size.ws_col
         } else {
             const DEFAULT_TERM_WIDTH: u16 = 80;
 
@@ -796,87 +748,32 @@ impl WrappedPrinter {
     }
 }
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "needed for some platform-specific code"
-)]
 fn print_terminal_size(
-    settings: &TerminalSettings,
+    speed: u32,
+    line: Option<u8>,
     opts: &Options,
-    window_size: Option<&TermSize>,
-    term_size: Option<&TermSize>,
-) -> nix::Result<()> {
-    let termios = &settings.termios;
-    #[cfg(linux_termios2)]
-    let speed = settings.output_speed;
-    #[cfg(not(linux_termios2))]
-    let speed = nix::sys::termios::cfgetospeed(termios);
-
+    window_size: Option<&Winsize>,
+    term_size: Option<&Winsize>,
+) {
     let mut printer = WrappedPrinter::new(window_size);
-
-    // Linux termios2 and BSD use numeric baud rates directly.
-    #[cfg(any(
-        bsd,
-        all(
-            any(target_os = "linux", target_os = "android"),
-            linux_termios2
-        )
-    ))]
     printer.print(&translate!("stty-output-speed", "speed" => speed));
-
-    // Linux PowerPC targets currently use nix's BaudRate representation.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(linux_termios2)
-    ))]
-    {
-        let speed_str = BAUD_RATES
-            .iter()
-            .find(|(_, rate)| *rate == speed)
-            .map(|(text, _)| *text)
-            .unwrap_or("unknown");
-        printer.print(&translate!("stty-output-speed", "speed" => speed_str));
-    }
-
-    // Other platforms need to use the baud rate enum, so printing the right value
-    // becomes slightly more complicated.
-    #[cfg(all(
-        not(any(target_os = "linux", target_os = "android")),
-        not(bsd)
-    ))]
-    for (text, baud_rate) in BAUD_RATES {
-        if *baud_rate == speed {
-            printer.print(&translate!("stty-output-speed", "speed" => (*text)));
-            break;
-        }
-    }
-
     if opts.all {
         let term_size = term_size.as_ref().expect("terminal size should be set");
         printer.print(
-            &translate!("stty-output-rows-columns", "rows" => term_size.rows, "columns" => term_size.columns),
+            &translate!("stty-output-rows-columns", "rows" => term_size.ws_row, "columns" => term_size.ws_col),
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "redox"))]
-    {
-        // For some reason the normal nix Termios struct does not expose the line,
-        // so we get the underlying libc::termios struct to get that information.
-        let libc_termios: nix::libc::termios = termios.clone().into();
-        let line = libc_termios.c_line;
+    if let Some(line) = line {
         printer.print(&translate!("stty-output-line", "line" => line));
     }
     printer.flush();
-    Ok(())
 }
 
 fn cc_to_index(option: &str) -> Option<S> {
-    for cc in CONTROL_CHARS {
-        if option == cc.0 {
-            return Some(cc.1);
-        }
-    }
-    None
+    CONTROL_CHARS
+        .iter()
+        .find_map(|cc| (cc.0 == option).then_some(cc.1))
 }
 
 fn string_to_combo(arg: &str) -> Option<&str> {
@@ -948,33 +845,20 @@ fn string_to_baud(arg: &str, baud_type: flags::BaudType) -> Option<AllFlags<'_>>
     let normalized = arg.trim().trim_start_matches('+');
     let normalized = normalized.strip_suffix('.').unwrap_or(normalized);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // Linux termios2 exposes arbitrary rates through BOTHER.  Keep the
-        // historical aliases used by GNU stty in addition to numeric rates.
-        let value = match normalized {
-            "exta" => 19_200,
-            "extb" => 38_400,
-            _ => parse_baud_with_rounding(normalized)?,
-        };
-        return Some(AllFlags::Baud(value, baud_type));
-    }
-
-    #[cfg(bsd)]
-    return match normalized {
-        "exta" => Some(AllFlags::Baud(19_200, baud_type)),
-        "extb" => Some(AllFlags::Baud(38_400, baud_type)),
-        _ => parse_baud_with_rounding(normalized).map(|value| AllFlags::Baud(value, baud_type)),
+    let value = match normalized {
+        "exta" => 19_200,
+        "extb" => 38_400,
+        _ => parse_baud_with_rounding(normalized)?,
     };
 
-    #[cfg(all(not(bsd), not(any(target_os = "linux", target_os = "android"))))]
-    {
-        let value = parse_baud_with_rounding(normalized)?;
-        BAUD_RATES
-            .iter()
-            .find(|(text, _)| text.parse::<u32>().ok() == Some(value))
-            .map(|(_, baud_rate)| AllFlags::Baud(*baud_rate, baud_type))
-    }
+    #[cfg(any(bsd, linux_termios2))]
+    return Some(AllFlags::Baud(value, baud_type));
+
+    #[cfg(not(any(bsd, linux_termios2)))]
+    BAUD_RATES
+        .iter()
+        .find(|(text, _)| text.parse::<u32>().ok() == Some(value))
+        .map(|(_, baud_rate)| AllFlags::Baud(*baud_rate, baud_type))
 }
 
 /// return `Some(flag)` if the input is a valid flag, `None` if not
@@ -982,38 +866,26 @@ fn string_to_flag(option: &str) -> Option<AllFlags<'_>> {
     let remove = option.starts_with('-');
     let name = option.trim_start_matches('-');
 
-    for cflag in CONTROL_FLAGS {
-        if name == cflag.name {
-            return Some(AllFlags::ControlFlags((cflag, remove)));
-        }
+    if let Some(cflag) = CONTROL_FLAGS.iter().find(|f| f.name == name) {
+        return Some(AllFlags::ControlFlags((cflag, remove)));
     }
-    for iflag in INPUT_FLAGS {
-        if name == iflag.name {
-            return Some(AllFlags::InputFlags((iflag, remove)));
-        }
+    if let Some(iflag) = INPUT_FLAGS.iter().find(|f| f.name == name) {
+        return Some(AllFlags::InputFlags((iflag, remove)));
     }
-    for lflag in LOCAL_FLAGS {
-        if name == lflag.name {
-            return Some(AllFlags::LocalFlags((lflag, remove)));
-        }
+    if let Some(lflag) = LOCAL_FLAGS.iter().find(|f| f.name == name) {
+        return Some(AllFlags::LocalFlags((lflag, remove)));
     }
-    for oflag in OUTPUT_FLAGS {
-        if name == oflag.name {
-            return Some(AllFlags::OutputFlags((oflag, remove)));
-        }
+    if let Some(oflag) = OUTPUT_FLAGS.iter().find(|f| f.name == name) {
+        return Some(AllFlags::OutputFlags((oflag, remove)));
     }
     None
 }
 
 fn control_char_to_string(cc: nix::libc::cc_t) -> nix::Result<String> {
-    if cc == 0 {
-        return Ok(translate!("stty-output-undef"));
-    }
-
-    let (meta_prefix, code) = if cc >= 0x80 {
-        ("M-", cc - 0x80)
-    } else {
-        ("", cc)
+    let (meta_prefix, code) = match cc {
+        0 => return Ok(translate!("stty-output-undef")),
+        0x80.. => ("M-", cc - 0x80),
+        _ => ("", cc),
     };
 
     // Determine the '^'-prefix if applicable and character based on the code
@@ -1034,7 +906,7 @@ fn control_char_to_string(cc: nix::libc::cc_t) -> nix::Result<String> {
 fn print_control_chars(
     termios: &Termios,
     opts: &Options,
-    term_size: Option<&TermSize>,
+    term_size: Option<&Winsize>,
 ) -> nix::Result<()> {
     if !opts.all {
         // Print only control chars that differ from sane defaults
@@ -1093,33 +965,45 @@ fn print_in_save_format(settings: &TerminalSettings) {
     println!();
 }
 
-/// Gets terminal size using the tiocgwinsz ioctl system call.
-/// This queries the kernel for the current terminal window dimensions.
-fn get_terminal_size(fd: RawFd) -> nix::Result<TermSize> {
-    let mut term_size = TermSize::default();
-    unsafe { tiocgwinsz(fd, &raw mut term_size) }.map(|_| term_size)
-}
-
-fn print_settings(settings: &TerminalSettings, opts: &Options) -> nix::Result<()> {
+fn print_settings(settings: &TerminalSettings, opts: &Options) -> io::Result<()> {
     let termios = &settings.termios;
     if opts.save {
         print_in_save_format(settings);
     } else {
-        let device_fd = opts.file.as_raw_fd();
         let term_size = if opts.all {
-            Some(get_terminal_size(device_fd)?)
+            Some(tcgetwinsize(&opts.file)?)
         } else {
-            get_terminal_size(device_fd).ok()
+            tcgetwinsize(&opts.file).ok()
         };
 
-        let stdout_fd = stdout().as_raw_fd();
-        let window_size = if device_fd == stdout_fd {
+        let stdout = stdout();
+        let window_size = if stdout.as_raw_fd() == opts.file.as_raw_fd() {
             &term_size
         } else {
-            &get_terminal_size(stdout_fd).ok()
+            &tcgetwinsize(stdout).ok()
         };
 
-        print_terminal_size(settings, opts, window_size.as_ref(), term_size.as_ref())?;
+        #[cfg(linux_termios2)]
+        let (speed, line) = (settings.output_speed, Some(termios.line_discipline));
+        #[cfg(not(linux_termios2))]
+        let (speed, line) = {
+            // Read numeric speeds without nix's BaudRate conversion.
+            let native = rustix::termios::tcgetattr(&opts.file)?;
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            let line = Some(termios.line_discipline);
+            #[cfg(any(target_os = "fuchsia", target_os = "haiku", target_os = "redox"))]
+            let line = Some(native.line_discipline);
+            #[cfg(not(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "haiku",
+                target_os = "linux",
+                target_os = "redox"
+            )))]
+            let line = None;
+            (native.output_speed(), line)
+        };
+        print_terminal_size(speed, line, opts, window_size.as_ref(), term_size.as_ref());
         print_control_chars(termios, opts, window_size.as_ref())?;
         print_flags(termios, opts, CONTROL_FLAGS, window_size.as_ref());
         print_flags(termios, opts, INPUT_FLAGS, window_size.as_ref());
@@ -1133,20 +1017,17 @@ fn print_flags<T: TermiosFlag>(
     termios: &Termios,
     opts: &Options,
     flags: &[Flag<T>],
-    term_size: Option<&TermSize>,
+    term_size: Option<&Winsize>,
 ) {
     let mut printer = WrappedPrinter::new(term_size);
     for &Flag {
         name,
         flag,
-        show,
         sane,
         group,
-    } in flags
+        ..
+    } in flags.iter().filter(|f| f.show)
     {
-        if !show {
-            continue;
-        }
         let val = flag.is_in(termios, group);
         if group.is_some() {
             if val && (!sane || opts.all) {
@@ -1168,16 +1049,16 @@ fn apply_setting(settings: &mut TerminalSettings, setting: &AllFlags) -> nix::Re
     match setting {
         AllFlags::Baud(_, _) => apply_baud_rate_flag(settings, setting)?,
         AllFlags::ControlFlags((setting, disable)) => {
-            setting.flag.apply(&mut settings.termios, !disable);
+            setting.apply(&mut settings.termios, !disable);
         }
         AllFlags::InputFlags((setting, disable)) => {
-            setting.flag.apply(&mut settings.termios, !disable);
+            setting.apply(&mut settings.termios, !disable);
         }
         AllFlags::LocalFlags((setting, disable)) => {
-            setting.flag.apply(&mut settings.termios, !disable);
+            setting.apply(&mut settings.termios, !disable);
         }
         AllFlags::OutputFlags((setting, disable)) => {
-            setting.flag.apply(&mut settings.termios, !disable);
+            setting.apply(&mut settings.termios, !disable);
         }
     }
     Ok(())
@@ -1217,35 +1098,18 @@ fn apply_char_mapping(termios: &mut Termios, mapping: &(S, u8)) {
     termios.control_chars[mapping.0 as usize] = mapping.1;
 }
 
-/// Apply a saved terminal state to the current termios.
-///
-/// The state array contains:
-/// - `state[0]`: input flags
-/// - `state[1]`: output flags
-/// - `state[2]`: control flags
-/// - `state[3]`: local flags
-/// - `state[4..4 + NCCS]`: control characters
-/// - Optional final Linux fields: numeric input and output speeds
-///
-/// If state has fewer than 4 elements, no changes are applied. This is a defensive
-/// check that should never trigger since `parse_saved_state` rejects such states.
-fn apply_saved_state(settings: &mut TerminalSettings, state: &[u32]) {
-    if state.len() < 4 {
-        return;
-    }
-
+fn apply_saved_state(settings: &mut TerminalSettings, state: &SavedState) {
     let termios = &mut settings.termios;
-    termios.input_flags = InputFlags::from_bits_retain(state[0] as _);
-    termios.output_flags = OutputFlags::from_bits_retain(state[1] as _);
-    termios.control_flags = ControlFlags::from_bits_retain(state[2] as _);
-    termios.local_flags = LocalFlags::from_bits_retain(state[3] as _);
+    let [input, output, control, local] = state.flags;
+    termios.input_flags = InputFlags::from_bits_retain(input as _);
+    termios.output_flags = OutputFlags::from_bits_retain(output as _);
+    termios.control_flags = ControlFlags::from_bits_retain(control as _);
+    termios.local_flags = LocalFlags::from_bits_retain(local as _);
+    termios.control_chars = state.control_chars;
 
-    for (destination, &source) in termios.control_chars.iter_mut().zip(&state[4..]) {
-        *destination = source as u8;
-    }
     #[cfg(linux_termios2)]
     {
-        if let Some(&[input, output]) = state.get(4 + nix::libc::NCCS..) {
+        if let Some((input, output)) = state.speeds {
             settings.input_speed = input;
             settings.output_speed = output;
         } else {
@@ -1262,15 +1126,18 @@ fn apply_saved_state(settings: &mut TerminalSettings, state: &[u32]) {
 }
 
 fn apply_special_setting(
-    _termios: &mut Termios,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        expect(unused_variables)
+    )]
+    termios: &mut Termios,
     setting: &SpecialSetting,
-    fd: i32,
-) -> nix::Result<()> {
-    let mut size = TermSize::default();
-    unsafe { tiocgwinsz(fd, &raw mut size)? };
+    fd: impl AsFd,
+) -> io::Result<()> {
+    let mut size = tcgetwinsize(&fd)?;
     match setting {
-        SpecialSetting::Rows(n) => size.rows = *n,
-        SpecialSetting::Cols(n) => size.columns = *n,
+        SpecialSetting::Rows(n) => size.ws_row = *n,
+        SpecialSetting::Cols(n) => size.ws_col = *n,
         #[cfg_attr(
             not(any(target_os = "linux", target_os = "android")),
             expect(unused_variables)
@@ -1279,11 +1146,11 @@ fn apply_special_setting(
             // nix only defines Termios's `line_discipline` field on these platforms
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                _termios.line_discipline = *n;
+                termios.line_discipline = *n;
             }
         }
     }
-    unsafe { tiocswinsz(fd, &raw mut size)? };
+    tcsetwinsize(fd, size)?;
     Ok(())
 }
 
@@ -1304,152 +1171,100 @@ fn string_to_control_char(s: &str) -> Result<u8, ControlCharMappingError> {
     // try to parse integer (hex, octal, or decimal)
     let ascii_num = if let Some(hex) = s.strip_prefix("0x") {
         u32::from_str_radix(hex, 16).ok()
-    } else if let Some(octal) = s.strip_prefix("0") {
-        if octal.is_empty() {
-            Some(0)
-        } else {
-            u32::from_str_radix(octal, 8).ok()
-        }
+    } else if s.starts_with('0') {
+        u32::from_str_radix(s, 8).ok()
     } else {
         s.parse::<u32>().ok()
     };
 
     if let Some(val) = ascii_num {
-        if val > 255 {
-            return Err(ControlCharMappingError::IntOutOfRange(s.to_string()));
-        }
-        return Ok(val as u8);
+        return u8::try_from(val)
+            .map_err(|_| ControlCharMappingError::IntOutOfRange(s.to_string()));
     }
     // try to parse ^<char> or just <char>
     let mut chars = s.chars();
-    match (chars.next(), chars.next()) {
-        (Some('^'), Some(c)) => {
-            // special case: ascii value of '^?' is greater than '?'
-            if c == '?' {
-                return Ok(ASCII_DEL);
-            }
-            // subtract by '@' to turn the char into the ascii value of '^<char>'
-            Ok((c.to_ascii_uppercase() as u8).wrapping_sub(b'@'))
-        }
-        (Some(c), None) => Ok(c as u8),
-        (Some(_), Some(_)) => Err(ControlCharMappingError::MultipleChars(s.to_string())),
-        _ => unreachable!("No arguments provided: must have been caught earlier"),
+    match (
+        chars.next().expect("must have been caught earlier"),
+        chars.next(),
+    ) {
+        // special case: ascii value of '^?' is greater than '?'
+        ('^', Some('?')) => Ok(ASCII_DEL),
+        // subtract by '@' to turn the char into the ascii value of '^<char>'
+        ('^', Some(c)) => Ok((c.to_ascii_uppercase() as u8).wrapping_sub(b'@')),
+        (c, None) => Ok(c as u8),
+        (_, Some(_)) => Err(ControlCharMappingError::MultipleChars(s.to_string())),
     }
 }
 
 // decomposes a combination argument into a vec of corresponding flags
 fn combo_to_flags(combo: &str) -> Vec<ArgOptions<'_>> {
-    let mut flags = Vec::new();
-    let mut ccs = Vec::new();
-    #[expect(clippy::match_same_arms)]
-    match combo {
-        "lcase" | "LCASE" => {
-            flags = vec!["xcase", "iuclc", "olcuc"];
-        }
-        "-lcase" | "-LCASE" => {
-            flags = vec!["-xcase", "-iuclc", "-olcuc"];
-        }
-        "cbreak" => {
-            flags = vec!["-icanon"];
-        }
-        "-cbreak" => {
-            flags = vec!["icanon"];
-        }
-        "cooked" | "-raw" => {
-            flags = vec![
-                "brkint", "ignpar", "istrip", "icrnl", "ixon", "opost", "isig", "icanon",
-            ];
-            ccs = vec![(S::VEOF, "^D"), (S::VEOL, "")];
-        }
-        "crt" => {
-            flags = vec!["echoe", "echoctl", "echoke"];
-        }
-        "dec" => {
-            flags = vec!["echoe", "echoctl", "echoke", "-ixany"];
-            ccs = vec![(S::VINTR, "^C"), (S::VERASE, "^?"), (S::VKILL, "^U")];
-        }
-        "decctlq" => {
-            flags = vec!["ixany"];
-        }
-        "-decctlq" => {
-            flags = vec!["-ixany"];
-        }
-        "ek" => {
-            ccs = vec![(S::VERASE, "^?"), (S::VKILL, "^U")];
-        }
-        "evenp" | "parity" => {
-            flags = vec!["parenb", "-parodd", "cs7"];
-        }
-        "-evenp" | "-parity" => {
-            flags = vec!["-parenb", "cs8"];
-        }
-        "litout" => {
-            flags = vec!["-parenb", "-istrip", "-opost", "cs8"];
-        }
-        "-litout" => {
-            flags = vec!["parenb", "istrip", "opost", "cs7"];
-        }
-        "nl" => {
-            flags = vec!["-icrnl", "-onlcr"];
-        }
-        "-nl" => {
-            flags = vec!["icrnl", "-inlcr", "-igncr", "onlcr", "-ocrnl", "-onlret"];
-        }
-        "oddp" => {
-            flags = vec!["parenb", "parodd", "cs7"];
-        }
-        "-oddp" => {
-            flags = vec!["-parenb", "cs8"];
-        }
-        "pass8" => {
-            flags = vec!["-parenb", "-istrip", "cs8"];
-        }
-        "-pass8" => {
-            flags = vec!["parenb", "istrip", "cs7"];
-        }
-        "raw" | "-cooked" => {
-            flags = vec![
-                "-ignbrk", "-brkint", "-ignpar", "-parmrk", "-inpck", "-istrip", "-inlcr",
-                "-igncr", "-icrnl", "-ixon", "-ixoff", "-icanon", "-opost", "-isig", "-iuclc",
-                "-xcase", "-ixany", "-imaxbel",
-            ];
-            ccs = vec![(S::VMIN, "1"), (S::VTIME, "0")];
-        }
-        "sane" => {
-            flags = vec![
-                "cread", "-ignbrk", "brkint", "-inlcr", "-igncr", "icrnl", "icanon", "iexten",
-                "echo", "echoe", "echok", "-echonl", "-noflsh", "-ixoff", "-iutf8", "-iuclc",
-                "-xcase", "-ixany", "imaxbel", "-olcuc", "-ocrnl", "opost", "-ofill", "onlcr",
-                "-onocr", "-onlret", "nl0", "cr0", "tab0", "bs0", "vt0", "ff0", "isig", "-tostop",
-                "-ofdel", "-echoprt", "echoctl", "echoke", "-extproc", "-flusho",
-            ];
-            ccs = vec![
-                (S::VINTR, "^C"),
-                (S::VQUIT, "^\\"),
-                (S::VERASE, "^?"),
-                (S::VKILL, "^U"),
-                (S::VEOF, "^D"),
-                (S::VEOL, ""),
-                (S::VEOL2, ""),
-                #[cfg(target_os = "linux")]
-                (S::VSWTC, ""),
-                (S::VSTART, "^Q"),
-                (S::VSTOP, "^S"),
-                (S::VSUSP, "^Z"),
-                (S::VREPRINT, "^R"),
-                (S::VWERASE, "^W"),
-                (S::VLNEXT, "^V"),
-                (S::VDISCARD, "^O"),
-            ];
-        }
-        "tabs" => {
-            flags = vec!["tab0"];
-        }
-        "-tabs" => {
-            flags = vec!["tab3"];
-        }
+    let ccs: &[(S, &str)] = match combo {
+        "cooked" | "-raw" => &[(S::VEOF, "^D"), (S::VEOL, "")],
+        "dec" => &[(S::VINTR, "^C"), (S::VERASE, "^?"), (S::VKILL, "^U")],
+        "ek" => &[(S::VERASE, "^?"), (S::VKILL, "^U")],
+        "raw" | "-cooked" => &[(S::VMIN, "1"), (S::VTIME, "0")],
+        "sane" => &[
+            (S::VINTR, "^C"),
+            (S::VQUIT, "^\\"),
+            (S::VERASE, "^?"),
+            (S::VKILL, "^U"),
+            (S::VEOF, "^D"),
+            (S::VEOL, ""),
+            (S::VEOL2, ""),
+            #[cfg(target_os = "linux")]
+            (S::VSWTC, ""),
+            (S::VSTART, "^Q"),
+            (S::VSTOP, "^S"),
+            (S::VSUSP, "^Z"),
+            #[cfg(not(target_os = "haiku"))]
+            (S::VREPRINT, "^R"),
+            #[cfg(not(target_os = "haiku"))]
+            (S::VWERASE, "^W"),
+            #[cfg(not(target_os = "haiku"))]
+            (S::VLNEXT, "^V"),
+            #[cfg(not(target_os = "haiku"))]
+            (S::VDISCARD, "^O"),
+        ],
+        _ => &[],
+    };
+    let flags: &[&str] = match combo {
+        "lcase" | "LCASE" => &["xcase", "iuclc", "olcuc"],
+        "-lcase" | "-LCASE" => &["-xcase", "-iuclc", "-olcuc"],
+        "cbreak" => &["-icanon"],
+        "-cbreak" => &["icanon"],
+        "cooked" | "-raw" => &[
+            "brkint", "ignpar", "istrip", "icrnl", "ixon", "opost", "isig", "icanon",
+        ],
+        "crt" => &["echoe", "echoctl", "echoke"],
+        "dec" => &["echoe", "echoctl", "echoke", "-ixany"],
+        "decctlq" => &["ixany"],
+        "-decctlq" => &["-ixany"],
+        "ek" => &[],
+        "evenp" | "parity" => &["parenb", "-parodd", "cs7"],
+        "-evenp" | "-oddp" | "-parity" => &["-parenb", "cs8"],
+        "litout" => &["-parenb", "-istrip", "-opost", "cs8"],
+        "-litout" => &["parenb", "istrip", "opost", "cs7"],
+        "nl" => &["-icrnl", "-onlcr"],
+        "-nl" => &["icrnl", "-inlcr", "-igncr", "onlcr", "-ocrnl", "-onlret"],
+        "oddp" => &["parenb", "parodd", "cs7"],
+        "pass8" => &["-parenb", "-istrip", "cs8"],
+        "-pass8" => &["parenb", "istrip", "cs7"],
+        "raw" | "-cooked" => &[
+            "-ignbrk", "-brkint", "-ignpar", "-parmrk", "-inpck", "-istrip", "-inlcr", "-igncr",
+            "-icrnl", "-ixon", "-ixoff", "-icanon", "-opost", "-isig", "-iuclc", "-xcase",
+            "-ixany", "-imaxbel",
+        ],
+        "sane" => &[
+            "cread", "-ignbrk", "brkint", "-inlcr", "-igncr", "icrnl", "icanon", "iexten", "echo",
+            "echoe", "echok", "-echonl", "-noflsh", "-ixoff", "-iutf8", "-iuclc", "-xcase",
+            "-ixany", "imaxbel", "-olcuc", "-ocrnl", "opost", "-ofill", "onlcr", "-onocr",
+            "-onlret", "nl0", "cr0", "tab0", "bs0", "vt0", "ff0", "isig", "-tostop", "-ofdel",
+            "-echoprt", "echoctl", "echoke", "-extproc", "-flusho",
+        ],
+        "tabs" => &["tab0"],
+        "-tabs" => &["tab3"],
         _ => unreachable!("invalid combination setting: must have been caught earlier"),
-    }
+    };
     let mut flags = flags
         .iter()
         .filter_map(|f| string_to_flag(f).map(ArgOptions::Flags))
@@ -1463,26 +1278,10 @@ fn combo_to_flags(combo: &str) -> Vec<ArgOptions<'_>> {
 }
 
 fn get_sane_control_char(cc_index: S) -> u8 {
-    for (sane_index, sane_val) in SANE_CONTROL_CHARS {
-        if sane_index == cc_index {
-            return sane_val;
-        }
-    }
-    // Default values for control chars not in the sane list
-    match cc_index {
-        S::VEOL => 0,
-        S::VEOL2 => 0,
-        S::VMIN => 1,
-        #[cfg(not(any(
-            all(target_os = "linux", target_arch = "sparc64"),
-            target_os = "illumos",
-            target_os = "solaris"
-        )))]
-        S::VTIME => 0,
-        #[cfg(target_os = "linux")]
-        S::VSWTC => 0,
-        _ => 0,
-    }
+    SANE_CONTROL_CHARS
+        .iter()
+        .find_map(|&(i, v)| (i == cc_index).then_some(v))
+        .unwrap_or(u8::from(cc_index == S::VMIN))
 }
 
 pub fn uu_app() -> Command {
@@ -1569,6 +1368,29 @@ impl TermiosFlag for LocalFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(target_os = "aix", target_os = "redox", target_os = "fuchsia")))]
+    fn test_apply_character_size_preserves_other_control_flags() {
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut settings = get_terminal_settings(pty.slave.as_fd()).unwrap();
+        let other_flags = ControlFlags::CLOCAL | ControlFlags::CREAD;
+        let sizes = [
+            ("cs5", ControlFlags::CS5),
+            ("cs6", ControlFlags::CS6),
+            ("cs7", ControlFlags::CS7),
+            ("cs8", ControlFlags::CS8),
+        ];
+
+        for (_, initial) in sizes {
+            for (name, expected) in sizes {
+                settings.termios.control_flags = initial | other_flags;
+                let flag = CONTROL_FLAGS.iter().find(|flag| flag.name == name).unwrap();
+                apply_setting(&mut settings, &AllFlags::ControlFlags((flag, false))).unwrap();
+                assert_eq!(settings.termios.control_flags, expected | other_flags);
+            }
+        }
+    }
 
     // Essential unit tests for complex internal parsing and logic functions.
 
@@ -1706,9 +1528,9 @@ mod tests {
 
     #[test]
     fn test_string_to_baud_invalid() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(bsd, linux_termios2))]
         assert!(string_to_baud("995", flags::BaudType::Both).is_some());
-        #[cfg(all(not(bsd), not(any(target_os = "linux", target_os = "android"))))]
+        #[cfg(not(any(bsd, linux_termios2)))]
         assert_eq!(string_to_baud("995", flags::BaudType::Both), None);
         assert_eq!(string_to_baud("invalid", flags::BaudType::Both), None);
         assert_eq!(string_to_baud("", flags::BaudType::Both), None);
@@ -1775,10 +1597,13 @@ mod tests {
         assert_eq!(cc_to_index("start"), Some(S::VSTART));
         assert_eq!(cc_to_index("stop"), Some(S::VSTOP));
         assert_eq!(cc_to_index("susp"), Some(S::VSUSP));
-        assert_eq!(cc_to_index("rprnt"), Some(S::VREPRINT));
-        assert_eq!(cc_to_index("werase"), Some(S::VWERASE));
-        assert_eq!(cc_to_index("lnext"), Some(S::VLNEXT));
-        assert_eq!(cc_to_index("discard"), Some(S::VDISCARD));
+        #[cfg(not(target_os = "haiku"))]
+        {
+            assert_eq!(cc_to_index("rprnt"), Some(S::VREPRINT));
+            assert_eq!(cc_to_index("werase"), Some(S::VWERASE));
+            assert_eq!(cc_to_index("lnext"), Some(S::VLNEXT));
+            assert_eq!(cc_to_index("discard"), Some(S::VDISCARD));
+        }
     }
 
     #[test]
@@ -1808,53 +1633,41 @@ mod tests {
         assert_eq!(get_sane_control_char(S::VSTART), 17); // ^Q
         assert_eq!(get_sane_control_char(S::VSTOP), 19); // ^S
         assert_eq!(get_sane_control_char(S::VSUSP), 26); // ^Z
-        assert_eq!(get_sane_control_char(S::VREPRINT), 18); // ^R
-        assert_eq!(get_sane_control_char(S::VWERASE), 23); // ^W
-        assert_eq!(get_sane_control_char(S::VLNEXT), 22); // ^V
-        assert_eq!(get_sane_control_char(S::VDISCARD), 15); // ^O
+        #[cfg(not(target_os = "haiku"))]
+        {
+            assert_eq!(get_sane_control_char(S::VREPRINT), 18); // ^R
+            assert_eq!(get_sane_control_char(S::VWERASE), 23); // ^W
+            assert_eq!(get_sane_control_char(S::VLNEXT), 22); // ^V
+            assert_eq!(get_sane_control_char(S::VDISCARD), 15); // ^O
+        }
     }
 
-    // Tests for parse_u8_or_err
+    // Tests for create_parse_err
     #[test]
-    fn test_parse_u8_or_err_valid() {
-        assert_eq!(parse_u8_or_err("0").unwrap(), 0);
-        assert_eq!(parse_u8_or_err("255").unwrap(), 255);
-        assert_eq!(parse_u8_or_err("128").unwrap(), 128);
-        assert_eq!(parse_u8_or_err("1").unwrap(), 1);
-    }
-
-    #[test]
-    fn test_parse_u8_or_err_overflow() {
-        // Test that overflow values return an error
+    fn test_create_parse_err_overflow() {
+        // Test error message for overflow
         // Note: In test environment, translate!() returns the key, not the translated string
         // spell-checker:ignore Valeur
-        let err = parse_u8_or_err("256").unwrap_err();
+        let err = create_parse_err(&"256".parse::<u8>().unwrap_err(), "256").to_string();
         assert!(
             err.contains("value-too-large")
                 || err.contains("Value too large")
                 || err.contains("Valeur trop grande"),
             "Expected overflow error, got: {err}"
         );
-
-        assert!(parse_u8_or_err("1000").is_err());
-        assert!(parse_u8_or_err("65536").is_err());
     }
 
     #[test]
-    fn test_parse_u8_or_err_invalid() {
-        // Test that invalid values return an error
+    fn test_create_parse_err_invalid() {
+        // Test error message for invalid values
         // Note: In test environment, translate!() returns the key, not the translated string
         // spell-checker:ignore entier invalide
-        let err = parse_u8_or_err("-1").unwrap_err();
+        let err = create_parse_err(&"-1".parse::<u8>().unwrap_err(), "-1").to_string();
         assert!(
             err.contains("invalid-integer-argument")
                 || err.contains("invalid integer argument")
                 || err.contains("argument entier invalide"),
             "Expected invalid argument error, got: {err}"
         );
-
-        assert!(parse_u8_or_err("abc").is_err());
-        assert!(parse_u8_or_err("").is_err());
-        assert!(parse_u8_or_err("12.5").is_err());
     }
 }

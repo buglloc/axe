@@ -1,7 +1,7 @@
 # uu_pr patches
 
-Source: the `uu_pr` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_pr` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/pr`).
 
 - Keep input lines as bytes and classify printable/control bytes with the active
@@ -10,14 +10,13 @@ Source: the `uu_pr` 0.12.0 crate from crates.io, upstream revision
 - Implement GNU optional-argument parsing for short and long forms, including
   `-e`, `-n`, `-s`, `-S`, and numeric operands, without swallowing the next
   filename.
-- Align pagination and column-mode semantics: header/trailer accounting,
-  separators, default widths, numbering width, joined lines, and table filling
-  now follow GNU pr.
+- Align pagination and column-mode semantics with GNU pr, including
+  header/trailer accounting, default widths, merged numbering, and table filling.
 - Keep a standalone manifest without the upstream benchmark and benchmark
   dependencies; AXE owns dependency resolution and locales.
 - Preserve input form-feed page boundaries with omitted headers (except `-T`),
-  including empty pages, and keep record numbering continuous across boundaries.
-- Do not double-space after an unterminated final record or a form-feed break.
+  including empty pages.
+- Do not double-space after a form-feed break.
 - Keep inter-column padding pending across truncated nonterminal columns so
   later content remains aligned, but commit structural padding for empty input
   records, missing merged cells, and the terminal column.

@@ -1,9 +1,9 @@
-# Vendored from uutils coreutils 0.12.0; upstream provenance is in .cargo_vcs_info.json.
+# Vendored from uutils coreutils 0.13.0; upstream provenance is in .cargo_vcs_info.json.
 [package]
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.89"
 name = "uu_stat"
-version = "0.12.0"
+version = "0.13.0"
 build = false
 autolib = false
 autobins = false
@@ -56,7 +56,7 @@ default-features = false
 version = "2.0.3"
 
 [dependencies.uucore]
-version = "0.12.0"
+version = "0.13.0"
 features = [
     "entries",
     "libc",
@@ -66,4 +66,3 @@ features = [
     "quoting-style",
     "i18n-common",
 ]
-

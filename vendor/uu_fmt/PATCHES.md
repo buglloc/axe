@@ -1,11 +1,10 @@
 # uu_fmt patches
 
-Source: the `uu_fmt` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_fmt` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/fmt`).
 
-- Compute the default goal from GNU's 187/200 ratio and use GNU's fixed
-  ten-column margin when only a goal is supplied, rather than the upstream
+- Compute the default goal from GNU's 187/200 ratio rather than upstream's
   integer 93% approximation.
 - Score paragraph suffixes using GNU's line-length, raggedness, punctuation,
   widow, and orphan costs instead of a different cubic line-break heuristic.
@@ -17,8 +16,6 @@ Source: the `uu_fmt` 0.12.0 crate from crates.io, upstream revision
   word, so uniform spacing can separate it without deleting the byte.
 - Keep record terminators on unformatted lines, including nonmatching prefix
   records, rather than synthesizing a newline at EOF.
-- Diagnose failed file operands and continue formatting later files while
-  retaining a failing command status.
 - Use GNU's three-column secondary indent for an initial unindented tagged
   paragraph, and retain the secondary indent learned from earlier paragraphs.
 - Measure tab-separated word spacing in the original input columns and emit

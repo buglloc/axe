@@ -5,7 +5,7 @@
 
 // spell-checker:ignore (ToDO) seek'd tail'ing ringbuffer ringbuf unwatch
 // spell-checker:ignore (ToDO) Uncategorized filehandle Signum memrchr
-// spell-checker:ignore (libs) kqueue
+// spell-checker:ignore (libs) kqueue lseek
 // spell-checker:ignore (acronyms)
 // spell-checker:ignore (env/flags)
 // spell-checker:ignore (jargon) tailable untailable stdlib
@@ -19,6 +19,7 @@ mod follow;
 mod parse;
 mod paths;
 mod platform;
+mod read;
 pub mod text;
 
 pub use args::uu_app;
@@ -27,13 +28,15 @@ use chunks::ReverseChunks;
 use follow::Observer;
 use memchr::{memchr_iter, memrchr_iter};
 use paths::{FileExtTail, HeaderPrinter, Input, InputKind, MetadataExtTail};
+use read::ReadAvailable;
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use uucore::display::Quotable;
 use uucore::error::{FromIo, UResult, USimpleError, set_exit_code};
-use uucore::translate;
+use uucore::fs::FileInformation;
+use uucore::{translate, translate_text};
 
 use uucore::{show, show_error};
 
@@ -85,7 +88,7 @@ fn uu_tail(settings: &Settings) -> UResult<()> {
                 tail_stdin(settings, &mut printer, input, &mut observer)?;
             }
             InputKind::File(path) => {
-                if let Err(err) = tail_file(settings, &mut printer, input, path, &mut observer, 0) {
+                if let Err(err) = tail_file(settings, &mut printer, input, path, &mut observer) {
                     show!(err);
                 }
             }
@@ -116,7 +119,6 @@ fn tail_file(
     input: &Input,
     path: &Path,
     observer: &mut Observer,
-    offset: u64,
 ) -> UResult<()> {
     // some platform has different read error message
     #[cfg(not(unix))]
@@ -127,7 +129,7 @@ fn tail_file(
         set_exit_code(1);
         show_error!(
             "{}",
-            translate!(
+            translate_text!(
                 "tail-error-cannot-open-no-such-file",
                 "file" => input.display_name,
                 "error" => translate!("tail-no-such-file-or-directory")
@@ -140,12 +142,12 @@ fn tail_file(
     if path.is_dir() {
         set_exit_code(1);
 
-        header_printer.print_input(input);
+        header_printer.print_input(input)?;
         let err_msg = translate!("tail-is-a-directory");
 
         show_error!(
             "{}",
-            translate!("tail-error-reading-file", "file" => input.display_name, "error" => err_msg)
+            translate_text!("tail-error-reading-file", "file" => input.display_name, "error" => err_msg)
         );
         if settings.follow.is_some() {
             let msg = if settings.retry {
@@ -155,7 +157,7 @@ fn tail_file(
             };
             show_error!(
                 "{}",
-                translate!("tail-error-cannot-follow-file-type", "file" => input.display_name, "msg" => msg)
+                translate_text!("tail-error-cannot-follow-file-type", "file" => input.display_name, "msg" => msg)
             );
         }
         if !observer.follow_name_retry() {
@@ -163,29 +165,42 @@ fn tail_file(
         }
         observer.add_bad_path(path, input.display_name.as_str(), false)?;
     } else {
-        #[cfg(unix)]
-        let open_result = open_file(path, settings.pid.is_some_and(|pid| pid != 0));
-        #[cfg(not(unix))]
-        let open_result = File::open(path);
+        let open_result = open_file(path, settings.use_nonblocking());
 
         match open_result {
             Ok(mut file) => {
                 let st = file.metadata()?;
                 let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&st);
-                header_printer.print_input(input);
-                let mut reader;
+                // When our output goes to this very file (`tail f >> f`), it
+                // ends where it ended when we opened it. Reading on to the
+                // moving end of file would copy our own output back, forever.
+                let end = (st.is_file() && is_stdout(&file)).then_some(st.len());
+                if settings.follow.is_some() && end.is_some() {
+                    return Err(same_output_error(input));
+                }
+                header_printer.print_input(input)?;
                 if !settings.presume_input_pipe
-                    && file.is_seekable(if input.is_stdin() { offset } else { 0 })
+                    && file.is_seekable(0)
                     && (!st.is_file() || st.len() > blksize_limit)
                 {
-                    bounded_tail(&mut file, settings)?;
-                    reader = BufReader::new(file);
+                    bounded_tail(&mut file, settings, end)?;
                 } else {
-                    reader = BufReader::new(file);
-                    unbounded_tail(&mut reader, settings)?;
+                    let remaining = match end {
+                        Some(end) => end.saturating_sub(file.stream_position()?),
+                        None => u64::MAX,
+                    };
+                    // Dropping this reader loses nothing: unbounded_tail reads to EOF or not at all.
+                    unbounded_tail(&mut BufReader::new((&file).take(remaining)), settings)?;
                 }
                 if st.is_tailable() {
-                    observer.add_path(path, input.display_name.as_str(), Some(reader), true)?;
+                    if settings.follow.is_some() {
+                        observer.add_path(
+                            path,
+                            input.display_name.as_str(),
+                            Some(BufReader::new(file)),
+                            true,
+                        )?;
+                    }
                 } else {
                     observer.add_bad_path(path, input.display_name.as_str(), false)?;
                 }
@@ -193,13 +208,13 @@ fn tail_file(
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 observer.add_bad_path(path, input.display_name.as_str(), false)?;
                 show!(e.map_err_context(|| {
-                    translate!("tail-error-cannot-open-for-reading", "file" => input.display_name)
+                    translate_text!("tail-error-cannot-open-for-reading", "file" => input.display_name)
                 }));
             }
             Err(e) => {
                 observer.add_bad_path(path, input.display_name.as_str(), false)?;
                 return Err(e.map_err_context(|| {
-                    translate!("tail-error-cannot-open-for-reading", "file" => input.display_name)
+                    translate_text!("tail-error-cannot-open-for-reading", "file" => input.display_name)
                 }));
             }
         }
@@ -208,37 +223,39 @@ fn tail_file(
     Ok(())
 }
 
-/// Opens a file, using non-blocking mode for FIFOs when `use_nonblock_for_fifo` is true.
-///
-/// When opening a FIFO with `--pid`, we need to use O_NONBLOCK so that:
-/// 1. The open() call doesn't block waiting for a writer
-/// 2. We can periodically check if the monitored process is still alive
-///
-/// After opening, we clear O_NONBLOCK so subsequent reads block normally.
-/// Without `--pid`, FIFOs block on open() until a writer connects (GNU behavior).
+/// Keep opens and reads nonblocking with --pid so the follow loop can check
+/// whether the monitored process is still alive, even while a writer is idle.
 #[cfg(unix)]
-fn open_file(path: &Path, use_nonblock_for_fifo: bool) -> io::Result<File> {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+fn open_file(path: &Path, nonblocking: bool) -> io::Result<File> {
     use std::fs::OpenOptions;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let is_fifo = path.metadata().is_ok_and(|m| m.file_type().is_fifo());
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(if nonblocking { libc::O_NONBLOCK } else { 0 })
+        .open(path)
+}
 
-    if is_fifo && use_nonblock_for_fifo {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
+#[cfg(not(unix))]
+fn open_file(path: &Path, _nonblocking: bool) -> io::Result<File> {
+    File::open(path)
+}
 
-        // Clear O_NONBLOCK so reads block normally
-        let flags = fcntl_getfl(&file)?;
-        let new_flags = flags & !OFlags::NONBLOCK;
-        fcntl_setfl(&file, new_flags)?;
+/// Whether `file` is the file that standard output writes to.
+fn is_stdout<
+    #[cfg(any(unix, target_os = "wasi"))] F: std::os::fd::AsFd,
+    #[cfg(windows)] F: std::os::windows::io::AsRawHandle,
+>(
+    file: &F,
+) -> bool {
+    matches!(
+        (FileInformation::from_file(file), FileInformation::from_file(&stdout())),
+        (Ok(input), Ok(output)) if input == output
+    )
+}
 
-        Ok(file)
-    } else {
-        File::open(path)
-    }
+fn same_output_error(input: &Input) -> Box<dyn uucore::error::UError> {
+    USimpleError::new(1, format!("{}: input file is output file", input.display_name.quote()))
 }
 
 fn tail_stdin(
@@ -258,7 +275,7 @@ fn tail_stdin(
         set_exit_code(1);
         show_error!(
             "{}",
-            translate!("tail-error-cannot-open-no-such-file", "file" => input.display_name, "error" => translate!("tail-no-such-file-or-directory"))
+            translate_text!("tail-error-cannot-open-no-such-file", "file" => input.display_name, "error" => translate!("tail-no-such-file-or-directory"))
         );
         return Ok(());
     }
@@ -274,57 +291,52 @@ fn tail_stdin(
         return Ok(());
     }
 
-    // Duplicate the descriptor rather than reopening its pathname: stdin may be unlinked,
-    // renamed, or already positioned in the middle of a regular file.
+    // Keep the caller's offset and the identity of renamed or unlinked stdin.
     #[cfg(unix)]
-    let regular_stdin = {
+    let stdin_file = {
         use std::os::fd::AsFd;
-        let file = File::from(stdin().as_fd().try_clone_to_owned()?);
-        if file.metadata()?.is_file() {
-            Some(file)
-        } else {
-            None
-        }
+        Some(File::from(stdin().as_fd().try_clone_to_owned()?))
     };
     #[cfg(windows)]
-    let regular_stdin = {
+    let stdin_file = {
         use std::os::windows::io::AsHandle;
-        let file = File::from(stdin().as_handle().try_clone_to_owned()?);
-        if file.metadata()?.is_file() {
-            Some(file)
-        } else {
-            None
-        }
+        Some(File::from(stdin().as_handle().try_clone_to_owned()?))
     };
     #[cfg(not(any(unix, windows)))]
-    let regular_stdin: Option<File> = None;
+    let stdin_file: Option<File> = None;
 
-    header_printer.print_input(input);
-    if let Some(mut file) = regular_stdin {
-        let metadata = file.metadata()?;
+    if let Some(mut file) = stdin_file
+        && let metadata = file.metadata()?
+        && metadata.is_file()
+    {
         let offset = file.stream_position()?;
+        let end = is_stdout(&file).then_some(metadata.len());
+        if settings.follow.is_some() && end.is_some() {
+            return Err(same_output_error(input));
+        }
+        header_printer.print_input(input)?;
         let blksize_limit = uucore::fs::sane_blksize::sane_blksize_from_metadata(&metadata);
-        let mut reader;
         if offset == 0
             && !settings.presume_input_pipe
             && file.is_seekable(offset)
             && metadata.len() > blksize_limit
         {
-            bounded_tail(&mut file, settings)?;
-            reader = BufReader::new(file);
+            bounded_tail(&mut file, settings, end)?;
         } else {
-            reader = BufReader::new(file);
-            unbounded_tail(&mut reader, settings)?;
+            let remaining = end.map_or(u64::MAX, |end| end.saturating_sub(offset));
+            unbounded_tail(&mut BufReader::new((&file).take(remaining)), settings)?;
         }
-        observer.add_path(
-            Path::new(text::DASH),
-            input.display_name.as_str(),
-            Some(reader),
-            true,
-        )?;
+        if settings.follow.is_some() {
+            observer.add_path(
+                Path::new(text::DASH),
+                input.display_name.as_str(),
+                Some(BufReader::new(file)),
+                true,
+            )?;
+        }
     } else {
-        let mut reader = BufReader::new(stdin());
-        unbounded_tail(&mut reader, settings)?;
+        header_printer.print_input(input)?;
+        unbounded_tail(&mut BufReader::new(stdin()), settings)?;
     }
 
     Ok(())
@@ -416,18 +428,18 @@ fn forwards_thru_file(
 }
 
 /// Iterate over bytes in the file, in reverse, until we find the
-/// `num_delimiters` instance of `delimiter`. The `file` is left seek'd to the
-/// position just after that delimiter.
-fn backwards_thru_file(file: &mut File, num_delimiters: u64, delimiter: u8) {
+/// `num_delimiters` instance of `delimiter`, starting from `end`. The `file` is
+/// left seek'd to the position just after that delimiter.
+fn backwards_thru_file(file: &mut File, num_delimiters: u64, delimiter: u8, end: SeekFrom) {
     if num_delimiters == 0 {
-        file.seek(SeekFrom::End(0)).unwrap();
+        file.seek(end).unwrap();
         return;
     }
     // This variable counts the number of delimiters found in the file
     // so far (reading from the end of the file toward the beginning).
     let mut counter = 0;
     let mut first_slice = true;
-    for slice in ReverseChunks::new(file) {
+    for slice in ReverseChunks::new(file, end) {
         // Iterate over each byte in the slice in reverse order.
         let mut iter = memrchr_iter(delimiter, &slice);
 
@@ -464,25 +476,42 @@ fn backwards_thru_file(file: &mut File, num_delimiters: u64, delimiter: u8) {
 /// end of the file, and then read the file "backwards" in blocks of size
 /// `BLOCK_SIZE` until we find the location of the first line/byte. This ends up
 /// being a nice performance win for very large files.
-fn bounded_tail(file: &mut File, settings: &Settings) -> UResult<()> {
+///
+/// If `end` is given, nothing at or beyond that offset is printed.
+fn bounded_tail(file: &mut File, settings: &Settings, end: Option<u64>) -> UResult<()> {
     debug_assert!(!settings.presume_input_pipe);
     let mut limit = None;
+    // Counting from the end starts at `end`: our own output, such as the
+    // header, may already have been appended beyond it.
+    let eof = end.map_or(SeekFrom::End(0), SeekFrom::Start);
 
     // Find the position in the file to start printing from.
     match &settings.mode {
         FilterMode::Lines(Signum::Negative(count), delimiter) => {
-            backwards_thru_file(file, *count, *delimiter);
+            backwards_thru_file(file, *count, *delimiter, eof);
         }
         FilterMode::Lines(Signum::Positive(count), delimiter) if count > &1 => {
-            let i = forwards_thru_file(file, *count - 1, *delimiter).unwrap();
-            file.seek(SeekFrom::Start(i as u64)).unwrap();
+            let i = match end {
+                Some(end) => forwards_thru_file(&mut (&mut *file).take(end), *count - 1, *delimiter),
+                None => forwards_thru_file(file, *count - 1, *delimiter),
+            }?;
+            file.seek(SeekFrom::Start(i as u64))?;
         }
         FilterMode::Lines(Signum::MinusZero, _) | FilterMode::Bytes(Signum::MinusZero) => {
-            file.seek(SeekFrom::End(0)).unwrap();
+            file.seek(eof).unwrap();
         }
         FilterMode::Bytes(Signum::Negative(count)) => {
-            if file.seek(SeekFrom::End(-(*count as i64))).is_err() {
-                file.seek(SeekFrom::Start(0)).unwrap();
+            // A count that does not fit into an `i64` cannot be negated for
+            // the seek; like a seek before the start, it means the whole file.
+            match i64::try_from(*count) {
+                Ok(count)
+                    if file
+                        .seek(eof)
+                        .and_then(|_| file.seek(SeekFrom::Current(-count)))
+                        .is_ok() => {}
+                _ => {
+                    file.seek(SeekFrom::Start(0)).unwrap();
+                }
             }
             limit = Some(*count);
         }
@@ -493,10 +522,14 @@ fn bounded_tail(file: &mut File, settings: &Settings) -> UResult<()> {
             // underlying `lseek` fail with `EINVAL`; treat that like a start
             // beyond the end of the file and produce no output.
             file.seek(SeekFrom::Start(*count - 1))
-                .or_else(|_| file.seek(SeekFrom::End(0)))
-                .unwrap();
+                .or_else(|_| file.seek(eof))?;
         }
         _ => {}
+    }
+
+    if let Some(end) = end {
+        let remaining = end.saturating_sub(file.stream_position()?);
+        limit = Some(limit.map_or(remaining, |limit| limit.min(remaining)));
     }
 
     print_target_section(file, limit)?;
@@ -505,20 +538,21 @@ fn bounded_tail(file: &mut File, settings: &Settings) -> UResult<()> {
 
 fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UResult<()> {
     let mut writer = BufWriter::new(stdout().lock());
+    let mut reader = ReadAvailable::new(reader);
     match &settings.mode {
         FilterMode::Lines(Signum::Negative(count), sep) => {
             let mut chunks = chunks::LinesChunkBuffer::new(*sep, *count);
-            chunks.fill(reader)?;
+            chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
         FilterMode::Lines(Signum::PlusZero | Signum::Positive(1), _)
         | FilterMode::Bytes(Signum::PlusZero | Signum::Positive(1)) => {
-            io::copy(reader, &mut writer)?;
+            io::copy(&mut reader, &mut writer)?;
         }
         FilterMode::Lines(Signum::Positive(count), sep) => {
             let mut num_skip = *count - 1;
             let mut chunk = chunks::LinesChunk::new(*sep);
-            while chunk.fill(reader)?.is_some() {
+            while chunk.fill(&mut reader)?.is_some() {
                 let lines = chunk.get_lines() as u64;
                 if lines < num_skip {
                     num_skip -= lines;
@@ -528,24 +562,24 @@ fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UR
             }
             if chunk.has_data() {
                 chunk.write_lines(&mut writer, num_skip as usize)?;
-                io::copy(reader, &mut writer)?;
+                io::copy(&mut reader, &mut writer)?;
             }
         }
         FilterMode::Bytes(Signum::Negative(count)) => {
             let mut chunks = chunks::BytesChunkBuffer::new(*count);
-            chunks.fill(reader)?;
+            chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
         FilterMode::Lines(Signum::MinusZero, sep) => {
             let mut chunks = chunks::LinesChunkBuffer::new(*sep, 0);
-            chunks.fill(reader)?;
+            chunks.fill(&mut reader)?;
             chunks.write(&mut writer)?;
         }
         FilterMode::Bytes(Signum::Positive(count)) => {
             let mut num_skip = *count - 1;
             let mut chunk = chunks::BytesChunk::new();
             loop {
-                let Some(bytes) = chunk.fill(reader)? else {
+                let Some(bytes) = chunk.fill(&mut reader)? else {
                     return Ok(());
                 };
                 let bytes: u64 = bytes as u64;
@@ -561,7 +595,7 @@ fn unbounded_tail<T: Read>(reader: &mut BufReader<T>, settings: &Settings) -> UR
                 }
             }
 
-            io::copy(reader, &mut writer)?;
+            io::copy(&mut reader, &mut writer)?;
         }
         _ => {}
     }
@@ -599,7 +633,10 @@ fn print_target_section<
         }
     } else {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if uucore::pipes::splice_unbounded_auto(file, &mut stdout)?.is_err() {
+        if uucore::pipes::splice_unbounded_auto(file, &mut stdout)
+            .map_err(io::Error::from)?
+            .is_err()
+        {
             io::copy(file, &mut stdout)?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]

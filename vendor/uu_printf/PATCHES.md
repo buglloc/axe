@@ -1,7 +1,7 @@
 # uu_printf patches
 
-Source: the `uu_printf` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_printf` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/printf`).
 
 - Add a native C long-double bridge for floating conversions, preserving target

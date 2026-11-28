@@ -5,7 +5,6 @@
 
 use std::io;
 use std::ops::Range;
-use thiserror::Error;
 use uucore::display::Quotable;
 use uucore::error::{UError, strip_errno};
 use uucore::translate;
@@ -28,7 +27,7 @@ pub struct PatternProblem {
 }
 
 /// Errors thrown by the csplit command
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum CsplitError {
     #[error("{}", strip_errno(_0))]
     IoError(#[from] io::Error),
@@ -70,5 +69,22 @@ impl UError for CsplitError {
             Self::UError(e) => e.code(),
             _ => 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::CsplitError;
+
+    #[cfg(unix)]
+    #[test]
+    fn io_error_display_is_clean() {
+        // GNU does not print "IO error:" nor the raw "(os error N)" suffix.
+        let err = CsplitError::IoError(std::io::Error::from_raw_os_error(13));
+        let msg = err.to_string();
+        assert_eq!(msg, "Permission denied");
+        assert!(!msg.contains("IO error:"));
+        assert!(!msg.contains("os error"));
     }
 }

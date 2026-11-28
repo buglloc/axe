@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.89"
 name = "uu_wc"
-version = "0.12.0"
+version = "0.13.0"
 build = false
 autolib = false
 autobins = false
@@ -71,7 +71,7 @@ version = "2.0.3"
 version = "0.2.0"
 
 [dependencies.uucore]
-version = "0.12.0"
+version = "0.13.0"
 features = [
     "hardware",
     "i18n-charmap",
@@ -88,11 +88,11 @@ package = "codspeed-divan-compat"
 version = "3.15.0"
 
 [dev-dependencies.uucore]
-version = "0.12.0"
+version = "0.13.0"
 features = ["benchmark"]
 
 [target."cfg(unix)".dependencies.libc]
-version = "0.2.186"
+version = "0.2.191"
 
 [target."cfg(unix)".dependencies.rustix]
 version = "1.1.4"
@@ -103,19 +103,14 @@ features = [
 default-features = false
 
 [lints.clippy]
+assert_is_empty = "allow"
 cargo_common_metadata = "allow"
 cast_lossless = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-doc_link_with_quotes = "allow"
-doc_markdown = "allow"
-enum_glob_use = "allow"
-flat_map_option = "allow"
 float_cmp = "allow"
-fn_params_excessive_bools = "allow"
-format_push_string = "allow"
 from_iter_instead_of_collect = "allow"
 ignored_unit_patterns = "allow"
 implicit_hasher = "allow"
@@ -131,7 +126,6 @@ should_panic_without_expect = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
 too_many_lines = "allow"
-unnested_or_patterns = "allow"
 unused_self = "allow"
 use_self = "warn"
 
@@ -162,4 +156,5 @@ check-cfg = [
     "cfg(pgo_training)",
     'cfg(target_os, values("cygwin"))',
     "cfg(wasi_runner)",
+    "cfg(wasip2_runner)",
 ]

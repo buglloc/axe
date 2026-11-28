@@ -8,13 +8,13 @@
 use clap::{Arg, ArgAction, Command};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use uucore::display::Quotable;
 use uucore::encoding::{
     BASE2LSBF, BASE2MSBF, Base32Wrapper, Base58Wrapper, Base64SimdWrapper, EncodingWrapper, Format,
     SupportsFastDecodeAndEncode, Z85Wrapper,
-    for_base_common::{BASE32, BASE32HEX, BASE64URL, BASE64URL_NOPAD, HEXUPPER_PERMISSIVE},
+    for_base_common::{BASE32, BASE32HEX, HEXUPPER_PERMISSIVE},
 };
 use uucore::error::{FromIo, UResult, USimpleError, UUsageError, strip_errno};
 use uucore::format_usage;
@@ -29,8 +29,10 @@ pub const BASE_CMD_PARSE_ERROR: i32 = 1;
 /// This default is only used if no "-w"/"--wrap" argument is passed
 pub const WRAP_DEFAULT: usize = 76;
 
-// Fixed to 8 KiB (equivalent to `std::sys::io::DEFAULT_BUF_SIZE` on most targets)
-pub const DEFAULT_BUF_SIZE: usize = 8 * 1024;
+pub const DEFAULT_BUF_SIZE: usize = 32 * 1024;
+
+/// Largest "-w" value that is honored; anything larger turns wrapping off like GNU
+const MAX_WRAP: usize = isize::MAX as usize;
 
 pub struct Config {
     pub decode: bool,
@@ -70,13 +72,15 @@ impl Config {
 
         let wrap_cols = options
             .get_one::<String>(options::WRAP)
-            .map(|num| {
-                num.parse::<usize>().map_err(|_| {
-                    USimpleError::new(
-                        BASE_CMD_PARSE_ERROR,
-                        translate!("base-common-invalid-wrap-size", "size" => num.quote()),
-                    )
-                })
+            .map(|num| match num.parse::<usize>() {
+                // A size too large to represent turns wrapping off.
+                Ok(cols @ ..=MAX_WRAP) => Ok(cols),
+                Ok(_) => Ok(0),
+                Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Ok(0),
+                Err(_) => Err(USimpleError::new(
+                    BASE_CMD_PARSE_ERROR,
+                    translate!("base-common-invalid-wrap-size", "size" => num.quote()),
+                )),
             })
             .transpose()?;
 
@@ -124,6 +128,7 @@ pub fn base_app(about: String, usage: String) -> Command {
                 .short('w')
                 .long(options::WRAP)
                 .value_name("COLS")
+                .allow_hyphen_values(true)
                 .help(translate!("base-common-help-wrap", "default" => WRAP_DEFAULT))
                 .overrides_with(options::WRAP),
         )
@@ -194,6 +199,22 @@ pub fn handle_input<R: BufRead>(input: &mut R, format: Format, config: Config) -
             supports_fast_decode_and_encode_ref,
             config.ignore_garbage,
         ),
+        // Batch Base16's small encoded chunks to reduce write syscalls.
+        (Format::Base16, false) => {
+            let mut output = BufWriter::with_capacity(DEFAULT_BUF_SIZE, &mut stdout_lock);
+            let result = fast_encode::fast_encode_stream(
+                input,
+                &mut output,
+                supports_fast_decode_and_encode_ref,
+                config.wrap_cols,
+            );
+
+            match (result, output.flush()) {
+                (res, Ok(())) => res,
+                (Ok(_), Err(err)) => Err(err.into()),
+                (Err(original), Err(_)) => Err(original),
+            }
+        }
         (_, false) => fast_encode::fast_encode_stream(
             input,
             &mut stdout_lock,
@@ -225,6 +246,13 @@ pub fn get_supports_fast_decode_and_encode(
     const BASE2_UNPADDED_MULTIPLE: usize = 1;
     const BASE32_UNPADDED_MULTIPLE: usize = 5;
     const BASE64_UNPADDED_MULTIPLE: usize = 3;
+
+    // spell-checker:disable
+    const BASE64_ALPHABET: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=";
+    const BASE64URL_ALPHABET: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_=";
+    // spell-checker:enable
 
     match format {
         Format::Base16 => Box::from(EncodingWrapper::new(
@@ -262,11 +290,17 @@ pub fn get_supports_fast_decode_and_encode(
             // spell-checker:disable-next-line
             b"0123456789ABCDEFGHIJKLMNOPQRSTUV=",
         )),
-        Format::Base64 => {
-            let alphabet: &[u8] = if has_padding {
-                &b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/="[..]
+        Format::Base64 | Format::Base64Url => {
+            let alphabet: &'static [u8] = if matches!(format, Format::Base64Url) {
+                BASE64URL_ALPHABET
             } else {
-                &b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"[..]
+                BASE64_ALPHABET
+            };
+            // The alphabets end with '=', which is only valid when padding is used.
+            let alphabet = if has_padding {
+                alphabet
+            } else {
+                &alphabet[..alphabet.len() - 1]
             };
             let use_padding = !decode || has_padding;
             Box::from(Base64SimdWrapper::new(
@@ -276,53 +310,8 @@ pub fn get_supports_fast_decode_and_encode(
                 alphabet,
             ))
         }
-        Format::Base64Url => Box::from(Base64UrlWrapper(EncodingWrapper::new(
-            BASE64URL,
-            BASE64_VALID_DECODING_MULTIPLE,
-            BASE64_UNPADDED_MULTIPLE,
-            // spell-checker:disable-next-line
-            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=_-",
-        ))),
         Format::Z85 => Box::from(Z85Wrapper {}),
         Format::Base58 => Box::from(Base58Wrapper {}),
-    }
-}
-
-struct Base64UrlWrapper(EncodingWrapper);
-
-impl SupportsFastDecodeAndEncode for Base64UrlWrapper {
-    fn alphabet(&self) -> &'static [u8] {
-        self.0.alphabet()
-    }
-
-    fn decode_into_vec(&self, input: &[u8], output: &mut Vec<u8>) -> UResult<()> {
-        if !input.len().is_multiple_of(4) && !input.contains(&b'=') {
-            EncodingWrapper::new(
-                BASE64URL_NOPAD,
-                self.valid_decoding_multiple(),
-                self.unpadded_multiple(),
-                self.alphabet(),
-            )
-            .decode_into_vec(input, output)
-        } else {
-            self.0.decode_into_vec(input, output)
-        }
-    }
-
-    fn encode_to_vec_deque(
-        &self,
-        input: &[u8],
-        output: &mut std::collections::VecDeque<u8>,
-    ) -> UResult<()> {
-        self.0.encode_to_vec_deque(input, output)
-    }
-
-    fn unpadded_multiple(&self) -> usize {
-        self.0.unpadded_multiple()
-    }
-
-    fn valid_decoding_multiple(&self) -> usize {
-        self.0.valid_decoding_multiple()
     }
 }
 
@@ -665,6 +654,7 @@ pub mod fast_decode {
     use uucore::{
         encoding::SupportsFastDecodeAndEncode,
         error::{UResult, USimpleError},
+        translate,
     };
 
     // Start of helper functions
@@ -847,9 +837,14 @@ pub mod fast_decode {
                     output,
                     true,
                 )?;
-                return Err(USimpleError::new(1, "error: invalid input"));
+                return Err(USimpleError::new(
+                    1,
+                    translate!("base-common-invalid-input"),
+                ));
             }
 
+            // Encodings without partial decode (base58) are one big number, so
+            // they are decoded in one go after the loop, never in chunks.
             if supports_partial_decode {
                 flush_ready_chunks(
                     &mut buffer,
@@ -859,14 +854,6 @@ pub mod fast_decode {
                     &mut decoded_buffer,
                     output,
                 )?;
-            } else if buffer.len() == decode_in_chunks_of_size {
-                decode_to_output(
-                    supports_fast_decode_and_encode,
-                    &buffer,
-                    &mut decoded_buffer,
-                    output,
-                )?;
-                buffer.clear();
             }
         }
 
@@ -900,7 +887,10 @@ pub mod fast_decode {
             )?;
 
             if had_invalid_tail {
-                return Err(USimpleError::new(1, "error: invalid input"));
+                return Err(USimpleError::new(
+                    1,
+                    translate!("base-common-invalid-input"),
+                ));
             }
         }
 
@@ -950,7 +940,10 @@ pub mod fast_decode {
                         output,
                         true,
                     )?;
-                    return Err(USimpleError::new(1, "error: invalid input"));
+                    return Err(USimpleError::new(
+                        1,
+                        translate!("base-common-invalid-input"),
+                    ));
                 }
 
                 if supports_partial_decode {
@@ -1006,7 +999,10 @@ pub mod fast_decode {
             )?;
 
             if had_invalid_tail {
-                return Err(USimpleError::new(1, "error: invalid input"));
+                return Err(USimpleError::new(
+                    1,
+                    translate!("base-common-invalid-input"),
+                ));
             }
         }
 

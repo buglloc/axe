@@ -12,6 +12,7 @@ source at that revision.
   "unimplemented: wait with process IDs". The patched job manager also makes
   task-backed jobs and shell-local tasks waitable through `%N`; waiting takes
   the job's exit status without propagating its shell control flow.
+- Shell `printf` uses the same `uucore` release as the bundled coreutils.
 - Standalone manifest without upstream workspace lockfiles, CI, examples,
   benches, or workspace-only metadata; AXE owns the shared lock.
 

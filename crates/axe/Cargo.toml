@@ -41,23 +41,23 @@ gix-imara-diff.workspace = true
 tar.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-uucore = { version = "=0.12.0" }
-uu_chgrp = { version = "=0.12.0" }
-uu_chmod = { version = "=0.12.0" }
-uu_chown = { version = "=0.12.0" }
-uu_groups = { version = "=0.12.0" }
-uu_id = { version = "=0.12.0" }
-uu_kill = { version = "=0.12.0" }
-uu_logname = { version = "=0.12.0" }
-uu_mkfifo = { version = "=0.12.0" }
-uu_mknod = { version = "=0.12.0" }
-uu_nohup = { version = "=0.12.0" }
-uu_stat = { version = "=0.12.0" }
-uu_pathchk = { version = "=0.12.0" }
-uu_stty = { version = "=0.12.0" }
-uu_timeout = { version = "=0.12.0" }
-uu_test = { version = "=0.12.0" }
-uu_tty = { version = "=0.12.0" }
+uucore = { version = "=0.13.0" }
+uu_chgrp = { version = "=0.13.0" }
+uu_chmod = { version = "=0.13.0" }
+uu_chown = { version = "=0.13.0" }
+uu_groups = { version = "=0.13.0" }
+uu_id = { version = "=0.13.0" }
+uu_kill = { version = "=0.13.0" }
+uu_logname = { version = "=0.13.0" }
+uu_mkfifo = { version = "=0.13.0" }
+uu_mknod = { version = "=0.13.0" }
+uu_nohup = { version = "=0.13.0" }
+uu_stat = { version = "=0.13.0" }
+uu_pathchk = { version = "=0.13.0" }
+uu_stty = { version = "=0.13.0" }
+uu_timeout = { version = "=0.13.0" }
+uu_test = { version = "=0.13.0" }
+uu_tty = { version = "=0.13.0" }
 uu_grep = { version = "0.2.0" }
 russh = { version = "0.65.4", default-features = false, features = ["ring"] }
 russh-sftp = { version = "=3.0.1" }
@@ -82,14 +82,14 @@ zstd = { workspace = true, features = ["zstdmt"] }
 nix = { version = "0.32", features = ["fs", "signal", "term"] }
 signal-hook.workspace = true
 libc.workspace = true
-uu_chroot = { version = "=0.12.0" }
-uu_hostid = { version = "=0.12.0" }
-uu_install = { version = "=0.12.0" }
-uu_nice = { version = "=0.12.0" }
-uu_pinky = { version = "=0.12.0" }
-uu_uptime = { version = "=0.12.0" }
-uu_users = { version = "=0.12.0" }
-uu_who = { version = "=0.12.0" }
+uu_chroot = { version = "=0.13.0" }
+uu_hostid = { version = "=0.13.0" }
+uu_install = { version = "=0.13.0" }
+uu_nice = { version = "=0.13.0" }
+uu_pinky = { version = "=0.13.0" }
+uu_uptime = { version = "=0.13.0" }
+uu_users = { version = "=0.13.0" }
+uu_who = { version = "=0.13.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
@@ -114,6 +114,8 @@ procutils-top = { version = "=0.2.0" }
 procutils-vmstat = { version = "=0.2.0" }
 procutils-w = { version = "=0.2.0" }
 procutils-watch = { version = "=0.2.0" }
+# The pinned uutils/procps providers share a separate runtime from coreutils.
+procps-uucore = { package = "uucore", version = "=0.12.0" }
 uu_pidof = { path = "../../vendor/uu_pidof" }
 uu_pidwait = { git = "https://github.com/uutils/procps", rev = "498c88fdfc93db6893a66e5465f42e8246e3f995" }
 uu_dmesg = { git = "https://github.com/uutils/util-linux", rev = "6e305109ff428fd2906357a402ef5e42c8ec13fd" }

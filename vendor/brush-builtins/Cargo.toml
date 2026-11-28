@@ -231,7 +231,7 @@ features = [
 ]
 
 [target."cfg(any(unix, windows))".dependencies.uucore]
-version = "0.12.0"
+version = "=0.13.0"
 features = [
     "format",
     "signals",
@@ -247,7 +247,7 @@ features = [
 ]
 
 [target.'cfg(target_os = "wasi")'.dependencies.uucore]
-version = "0.12.0"
+version = "=0.13.0"
 features = ["format"]
 default-features = false
 

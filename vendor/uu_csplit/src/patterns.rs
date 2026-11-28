@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use crate::csplit_error::{CsplitError, PatternProblem};
-use regex::{Regex, bytes::RegexBuilder};
+use regex::{Regex, bytes::{Regex as BytesRegex, RegexBuilder}};
 use uucore::i18n::charmap::{Encoding, locale_encoding};
 use uucore::show_warning;
 use uucore::translate;
@@ -23,11 +23,11 @@ pub enum Pattern {
     /// integer is an offset relative to the matched line of what to include (if positive) or
     /// to exclude (if negative). The number of times the pattern is executed is detailed in
     /// [`ExecutePattern`].
-    UpToMatch(regex::bytes::Regex, i32, ExecutePattern),
+    UpToMatch(BytesRegex, i32, ExecutePattern),
     /// Skip the file's content up to, not including, the line matching the regex. The integer
     /// is an offset relative to the matched line of what to include (if positive) or to exclude
     /// (if negative). The number of times the pattern is executed is detailed in [`ExecutePattern`].
-    SkipToMatch(regex::bytes::Regex, i32, ExecutePattern),
+    SkipToMatch(BytesRegex, i32, ExecutePattern),
 }
 
 impl std::fmt::Display for Pattern {
@@ -108,8 +108,9 @@ pub fn get_patterns(args: &[&str]) -> Result<Vec<Pattern>, CsplitError> {
 fn extract_patterns(args: &[&str]) -> Result<Vec<Pattern>, CsplitError> {
     let mut patterns = Vec::with_capacity(args.len());
     let unicode = locale_encoding() == Encoding::Utf8;
+    // An empty regex between the delimiters is allowed and matches every line.
     let to_match_reg =
-        Regex::new(r"^(/(?P<UPTO>.+)/|%(?P<SKIPTO>.+)%)(?P<OFFSET>[\+-]?[0-9]+)?$").unwrap();
+        Regex::new(r"^(/(?P<UPTO>.*)/|%(?P<SKIPTO>.*)%)(?P<OFFSET>[\+-]?[0-9]+)?$").unwrap();
     let execute_ntimes_reg = Regex::new(r"^\{(?P<TIMES>[0-9]+)|\*\}$").unwrap();
     let mut iter = args.iter().copied().peekable();
 

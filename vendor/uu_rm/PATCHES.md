@@ -1,6 +1,6 @@
-# AXE patches to uu_rm 0.12.0
+# AXE patches to uu_rm 0.13.0
 
-Source: the `uu_rm` 0.12.0 crate from crates.io, uutils/coreutils commit `dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69`.
+Source: the `uu_rm` 0.13.0 crate from crates.io, uutils/coreutils commit `07b76df463390fd56856725201ae52df5df0a063`.
 
 - Preserve GNU trailing-slash operand semantics: recursive removal empties the
   directory reached through an operand symlink, but retains the symlink and its

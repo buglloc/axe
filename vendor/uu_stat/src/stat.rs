@@ -8,7 +8,7 @@
 use std::ops::Range;
 use uucore::diagnostics::OptionValue;
 use uucore::error::{UError, UResult, USimpleError};
-use uucore::quoting_style::{Quotes, QuotingStyle as UucoreQuotingStyle, locale_aware_escape_name};
+use uucore::quoting_style::{QuotingStyle, locale_aware_escape_name, quoting_style_from_env};
 use uucore::translate;
 
 use clap::builder::ValueParser;
@@ -26,20 +26,16 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
-use std::fs::{FileType, Metadata};
+use std::fs::{self, FileType, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, fs};
 
-use thiserror::Error;
-use uucore::time::{FormatSystemTimeFallback, format_system_time, system_time_to_sec};
+use uucore::time::{FormatSystemTimeFallback, format_system_time};
 
-#[derive(Debug, Error)]
+#[derive(Debug, thiserror::Error)]
 enum StatError {
-    #[error("{}", translate!("stat-error-invalid-quoting-style", "style" => style))]
-    InvalidQuotingStyle { style: String },
     #[error("{}", translate!("stat-error-invalid-directive", "directive" => directive))]
     InvalidDirective { directive: String },
     #[error("{}", translate!("stat-error-cannot-read-filesystem", "error" => error))]
@@ -77,6 +73,7 @@ struct Flags {
     group: bool,
     major: bool,
     minor: bool,
+    quote: bool,
 }
 
 /// checks if the string is within the specified bound,
@@ -139,6 +136,8 @@ impl DirectiveError {
     /// * `option` - The format as typed and the option it was given to, or
     ///   `None` for a format stat built itself, which is not on the command
     ///   line and has nothing to point at.
+    #[cold]
+    #[inline(never)]
     fn to_error(
         &self,
         diag_args: Option<&[OsString]>,
@@ -247,34 +246,6 @@ pub enum OutputType<'a> {
     Unknown,
 }
 
-#[derive(Default)]
-enum QuotingStyle {
-    Locale,
-    Shell,
-    #[default]
-    ShellEscape,
-    ShellEscapeAlways,
-    Quote,
-}
-
-impl std::str::FromStr for QuotingStyle {
-    type Err = StatError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "literal" => Ok(Self::Quote),
-            "locale" => Ok(Self::Locale),
-            "shell" => Ok(Self::Shell),
-            "shell-escape" => Ok(Self::ShellEscape),
-            "shell-escape-always" => Ok(Self::ShellEscapeAlways),
-            // The others aren't exposed to the user
-            _ => Err(StatError::InvalidQuotingStyle {
-                style: s.to_string(),
-            }),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Precision {
     NotSpecified,
@@ -295,31 +266,17 @@ enum Token {
 }
 
 trait ScanUtil {
-    fn scan_num<F>(&self) -> Option<(F, usize)>
-    where
-        F: std::str::FromStr;
+    fn scan_int(&self) -> Option<(Option<usize>, usize)>;
     fn scan_char(&self, radix: u32) -> Option<(char, usize)>;
 }
 
 impl ScanUtil for str {
-    /// Scans for a number at the beginning of the string
-    /// Returns the parsed number and the character count
-    /// Since we only deal with ASCII characters (+, -, 0-9), character count equals byte count
-    fn scan_num<F>(&self) -> Option<(F, usize)>
-    where
-        F: std::str::FromStr,
-    {
-        let mut chars = self.chars();
-        let count = chars
-            .next()
-            .filter(|&c| c.is_ascii_digit() || c == '-' || c == '+')
-            .map_or(0, |_| 1 + chars.take_while(char::is_ascii_digit).count());
-
-        if count > 0 {
-            F::from_str(&self[..count]).ok().map(|x| (x, count))
-        } else {
-            None
-        }
+    /// Scans the digits at the beginning of the string as a width or precision.
+    /// Returns the value, or `None` when it is above `i32::MAX`, and the digit
+    /// count, which equals the byte count since digits are ASCII.
+    fn scan_int(&self) -> Option<(Option<usize>, usize)> {
+        let count = self.bytes().take_while(u8::is_ascii_digit).count();
+        (count > 0).then(|| (self[..count].parse::<i32>().ok().map(|n| n as usize), count))
     }
 
     fn scan_char(&self, radix: u32) -> Option<(char, usize)> {
@@ -387,6 +344,8 @@ struct Stater {
     files: Vec<OsString>,
     mount_list: OnceCell<Option<Vec<OsString>>>,
     mount_list_needed: bool,
+    /// The quoting style of `%N` and `%Qn`, read on first use.
+    quoting_style: OnceCell<QuotingStyle>,
     default_tokens: Vec<Token>,
     default_dev_tokens: Vec<Token>,
     /// A bad directive, raised once the tokens before it are printed.
@@ -524,70 +483,34 @@ fn print_os_str(s: &OsString, flags: Flags, width: usize, precision: Precision) 
     }
 }
 
-fn quote_file_name(file_name: &OsStr, quoting_style: &QuotingStyle) -> OsString {
-    let style = match quoting_style {
-        QuotingStyle::Locale => UucoreQuotingStyle::C {
-            quotes: Quotes::Single,
-        },
-        QuotingStyle::Shell => UucoreQuotingStyle::SHELL.show_control(true),
-        QuotingStyle::ShellEscape => UucoreQuotingStyle::SHELL_ESCAPE,
-        QuotingStyle::ShellEscapeAlways => UucoreQuotingStyle::SHELL_ESCAPE_QUOTE,
-        QuotingStyle::Quote => return file_name.to_os_string(),
-    };
-    locale_aware_escape_name(file_name, style)
-}
-
-fn warn_invalid_quoting_style(style: &str) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        show_error!(
-            "{}",
-            translate!("stat-warning-invalid-env-quoting-style", "style" => style.to_string())
-        );
-    }
-}
-
 fn get_quoted_file_name(
-    display_name: &OsString,
-    file: &OsString,
+    display_name: &OsStr,
+    file: &OsStr,
     file_type: FileType,
-    from_user: bool,
+    quoting_style: QuotingStyle,
 ) -> Result<OsString, i32> {
-    let quoting_style = match env::var("QUOTING_STYLE") {
-        Ok(style) => style.parse().unwrap_or_else(|_| {
-            // Match GNU coreutils 9.11: warn (once) when QUOTING_STYLE is set
-            // to a value we don't understand, then fall back to the default.
-            warn_invalid_quoting_style(&style);
-            QuotingStyle::default()
-        }),
-        Err(_) => QuotingStyle::default(),
-    };
-
+    let mut quoted_name = locale_aware_escape_name(display_name, quoting_style);
     if file_type.is_symlink() {
-        let mut quoted_display_name = quote_file_name(display_name, &quoting_style);
         match fs::read_link(file) {
             Ok(dst) => {
-                quoted_display_name.push(" -> ");
-                quoted_display_name.push(quote_file_name(dst.as_os_str(), &quoting_style));
-                Ok(quoted_display_name)
+                quoted_name.push(" -> ");
+                quoted_name.push(locale_aware_escape_name(dst.as_os_str(), quoting_style));
             }
             Err(e) => {
                 show_error!("{e}");
-                Err(1)
+                return Err(1);
             }
         }
-    } else {
-        let style = if from_user {
-            quoting_style
-        } else {
-            QuotingStyle::Quote
-        };
-        Ok(quote_file_name(display_name, &style))
     }
+    Ok(quoted_name)
 }
 
-fn process_token_filesystem(t: &Token, meta: &StatFs, display_name: &OsString) {
+fn process_token_filesystem(
+    t: &Token,
+    meta: &StatFs,
+    display_name: &OsString,
+    quote_name: impl Fn(&OsStr) -> OsString,
+) {
     match *t {
         Token::Byte(byte) => print_raw_byte(byte),
         Token::Char(c) => print!("{c}"),
@@ -597,27 +520,33 @@ fn process_token_filesystem(t: &Token, meta: &StatFs, display_name: &OsString) {
             precision,
             format,
         } => {
+            let quoted_file_name;
             let output = match format {
                 // free blocks available to non-superuser
-                'a' => OutputType::Unsigned(meta.avail_blocks()),
+                'a' => OutputType::Integer(meta.avail_blocks() as i64),
                 // total data blocks in file system
-                'b' => OutputType::Unsigned(meta.total_blocks()),
+                'b' => OutputType::Integer(meta.total_blocks() as i64),
                 // total file nodes in file system
                 'c' => OutputType::Unsigned(meta.total_file_nodes()),
                 // free file nodes in file system
-                'd' => OutputType::Unsigned(meta.free_file_nodes()),
+                'd' => OutputType::Integer(meta.free_file_nodes() as i64),
                 // free blocks in file system
-                'f' => OutputType::Unsigned(meta.free_blocks()),
+                'f' => OutputType::Integer(meta.free_blocks() as i64),
                 // file system ID in hex
                 'i' => OutputType::UnsignedHex(meta.fsid()),
                 // maximum length of filenames
                 'l' => OutputType::Unsigned(meta.namelen()),
+                // quoted file name
+                'n' if flag.quote => {
+                    quoted_file_name = quote_name(display_name);
+                    OutputType::OsStr(&quoted_file_name)
+                }
                 // file name
                 'n' => OutputType::OsStr(display_name),
                 // block size (for faster transfers)
                 's' => OutputType::Unsigned(meta.io_size()),
                 // fundamental block size (for block counts)
-                'S' => OutputType::Integer(meta.block_size()),
+                'S' => OutputType::Unsigned(meta.block_size() as u64),
                 // file system type in hex
                 't' => OutputType::UnsignedHex(meta.fs_type() as u64),
                 // file system type in human readable form
@@ -668,7 +597,7 @@ fn print_integer(
 
 fn format_timestamp(seconds: i64, nanoseconds: u32, precision: Precision) -> String {
     let precision = match precision {
-        Precision::NotSpecified => return seconds.to_string(),
+        Precision::NotSpecified | Precision::Number(0) => return seconds.to_string(),
         Precision::NoNumber => 9,
         Precision::Number(p) => p,
     };
@@ -676,34 +605,36 @@ fn format_timestamp(seconds: i64, nanoseconds: u32, precision: Precision) -> Str
     let total_nanoseconds = i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds);
     if precision <= 9 {
         let divisor = 10_i128.pow((9 - precision) as u32);
-        let value = total_nanoseconds.div_euclid(divisor);
-        format_scaled_decimal(value, precision)
+        // Integer seconds use the floor, but fractional output truncates toward zero.
+        let value = total_nanoseconds / divisor;
+        format_scaled_decimal(value, precision, total_nanoseconds < 0)
     } else {
-        let mut result = format_scaled_decimal(total_nanoseconds, 9);
+        let mut result = format_scaled_decimal(total_nanoseconds, 9, total_nanoseconds < 0);
         result.push_str(&"0".repeat(precision - 9));
         result
     }
 }
 
 fn system_time_to_timestamp(time: SystemTime) -> (i64, u32) {
-    let (mut seconds, mut nanoseconds) = system_time_to_sec(time);
-    if time < UNIX_EPOCH && nanoseconds != 0 {
-        seconds -= 1;
-        nanoseconds = 1_000_000_000 - nanoseconds;
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                (-(d.as_secs() as i64), 0)
+            } else {
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        }
     }
-    (seconds, nanoseconds)
 }
 
-fn format_scaled_decimal(value: i128, precision: usize) -> String {
-    if precision == 0 {
-        return value.to_string();
-    }
-
+fn format_scaled_decimal(value: i128, precision: usize, negative: bool) -> String {
     let scale = 10_u128.pow(precision as u32);
     let magnitude = value.unsigned_abs();
     let whole = magnitude / scale;
     let fraction = magnitude % scale;
-    let sign = if value < 0 { "-" } else { "" };
+    let sign = if negative { "-" } else { "" };
     format!("{sign}{whole}.{fraction:0>precision$}")
 }
 
@@ -772,11 +703,14 @@ fn print_unsigned_oct(
     precision: Precision,
     padding_char: Padding,
 ) {
-    let prefix = if flags.alter { "0" } else { "" };
-    let s = match precision {
-        Precision::NotSpecified | Precision::NoNumber => format!("{prefix}{num:o}"),
-        Precision::Number(p) => format!("{prefix}{num:0>p$o}"),
+    let mut s = match precision {
+        Precision::NotSpecified | Precision::NoNumber => format!("{num:o}"),
+        Precision::Number(p) => format!("{num:0>p$o}"),
     };
+    // `#` makes the number start with a 0, adding one only when needed.
+    if flags.alter && !s.starts_with('0') {
+        s.insert(0, '0');
+    }
     pad_and_print(&s, flags.left, width, padding_char);
 }
 
@@ -810,9 +744,9 @@ fn print_raw_byte(byte: u8) {
 
 impl Stater {
     fn process_flags(chars: &[char], i: &mut usize, bound: usize, flag: &mut Flags) {
-        while *i < bound {
+        for &c in &chars[*i..bound] {
             #[expect(clippy::match_same_arms)] // needs comment
-            match chars[*i] {
+            match c {
                 '#' => flag.alter = true,
                 '0' => flag.zero = true,
                 '-' => flag.left = true,
@@ -834,28 +768,41 @@ impl Stater {
         i: &mut usize,
         bound: usize,
         format_str: &str,
-    ) -> Result<Token, DirectiveError> {
+    ) -> Result<Option<Token>, DirectiveError> {
         let old = *i;
 
         *i += 1;
         if *i >= bound {
-            return Ok(Token::Char('%'));
+            return Ok(Some(Token::Char('%')));
         }
         if chars[*i] == '%' {
-            return Ok(Token::Char('%'));
+            return Ok(Some(Token::Char('%')));
         }
 
         let mut flag = Flags::default();
 
         Self::process_flags(chars, i, bound, &mut flag);
 
+        // GNU rejects flag-only fragments closed by another '%', e.g. `%++-+%`.
+        if *i < bound && chars[*i] == '%' {
+            let invalid_directive: String = chars[old..=*i].iter().collect();
+            return Err(DirectiveError::new(
+                format_str,
+                &invalid_directive,
+                old,
+                *i + 1,
+            ));
+        }
+
         let mut width = 0;
         let mut precision = Precision::NotSpecified;
+        let mut too_large = false;
         let mut j = *i;
 
         let j_byte = char_index_to_byte_index(format_str, j);
-        if let Some((field_width, offset)) = format_str[j_byte..].scan_num::<usize>() {
-            width = field_width;
+        if let Some((field_width, offset)) = format_str[j_byte..].scan_int() {
+            too_large |= field_width.is_none();
+            width = field_width.unwrap_or(0);
             j += offset;
 
             // Reject directives like `%<NUMBER>` by checking if width has been parsed.
@@ -877,11 +824,11 @@ impl Stater {
             check_bound(format_str, bound, old, j)?;
 
             let j_byte = char_index_to_byte_index(format_str, j);
-            match format_str[j_byte..].scan_num::<i32>() {
+            // A sign after '.' is not part of the precision.
+            match format_str[j_byte..].scan_int() {
                 Some((value, offset)) => {
-                    if value >= 0 {
-                        precision = Precision::Number(value as usize);
-                    }
+                    too_large |= value.is_none();
+                    precision = Precision::Number(value.unwrap_or(0));
                     j += offset;
                 }
                 None => precision = Precision::NoNumber,
@@ -892,7 +839,7 @@ impl Stater {
         *i = j;
 
         // Check for multi-character specifiers (e.g., `%Hd`, `%Lr`)
-        if *i + 1 < bound
+        let format = if *i + 1 < bound
             && let Some(&next_char) = chars.get(*i + 1).filter(|c| **c == 'd' || **c == 'r')
             && (chars[*i] == 'H' || chars[*i] == 'L')
         {
@@ -900,20 +847,27 @@ impl Stater {
             flag.major = is_major;
             flag.minor = !is_major; // chars[*i] == 'L'
             *i += 1;
-            return Ok(Token::Directive {
-                flag,
-                width,
-                precision,
-                format: next_char,
-            });
-        }
+            next_char
+        } else if *i + 1 < bound && chars[*i] == 'Q' && chars[*i + 1] == 'n' {
+            // `%Qn` is the quoted file name
+            flag.quote = true;
+            *i += 1;
+            'n'
+        } else {
+            chars[*i]
+        };
 
-        Ok(Token::Directive {
+        // GNU drops a directive whose width or precision is above `INT_MAX`,
+        // but still prints a multibyte conversion as an unknown `?`.
+        if too_large && format.is_ascii() {
+            return Ok(None);
+        }
+        Ok(Some(Token::Directive {
             flag,
             width,
             precision,
-            format: chars[*i],
-        })
+            format,
+        }))
     }
 
     fn handle_escape_sequences(
@@ -996,7 +950,20 @@ impl Stater {
         while i < bound {
             match chars.get(i) {
                 Some('%') => match Self::handle_percent_case(&chars, &mut i, bound, format_str) {
-                    Ok(token) => tokens.push(token),
+                    Ok(None) => {}
+                    Ok(Some(token)) => {
+                        // A directive takes a single byte as its conversion, so
+                        // after a multibyte char (always an unknown directive,
+                        // printed as `?`) the rest of its bytes are printed as is.
+                        let rest = match token {
+                            Token::Directive { format, .. } if !format.is_ascii() => {
+                                format.encode_utf8(&mut [0; 4]).as_bytes()[1..].to_vec()
+                            }
+                            _ => Vec::new(),
+                        };
+                        tokens.push(token);
+                        tokens.extend(rest.into_iter().map(Token::Byte));
+                    }
                     Err(error) => return (tokens, Some(error)),
                 },
                 Some('\\') => {
@@ -1012,9 +979,6 @@ impl Stater {
                 None => break,
             }
             i += 1;
-        }
-        if !use_printf && !format_str.ends_with('\n') {
-            tokens.push(Token::Char('\n'));
         }
         (tokens, None)
     }
@@ -1045,7 +1009,7 @@ impl Stater {
         #[expect(clippy::unwrap_used, reason = "set as required by clap")]
         let files: Vec<OsString> = matches
             .get_many::<OsString>(options::FILES)
-            .map(|v| v.map(OsString::from).collect())
+            .map(|v| v.cloned().collect())
             .unwrap();
         let format_str = if matches.contains_id(options::PRINTF) {
             matches
@@ -1086,7 +1050,12 @@ impl Stater {
             }
             tokens
         } else {
-            let (tokens, error) = Self::generate_tokens(format_str, use_printf);
+            let (mut tokens, error) = Self::generate_tokens(format_str, use_printf);
+            // `--format` always prints a newline after the output, even when
+            // the format already ends with one; `--printf` never adds one.
+            if !use_printf && error.is_none() {
+                tokens.push(Token::Char('\n'));
+            }
             format_error = error;
             tokens
         };
@@ -1110,11 +1079,22 @@ impl Stater {
             files,
             mount_list: OnceCell::new(),
             mount_list_needed,
+            quoting_style: OnceCell::new(),
             default_tokens,
             default_dev_tokens,
             format_option: format_error.is_some().then(given_option),
             format_error,
             diag_args: diag_args.map(<[OsString]>::to_vec),
+        })
+    }
+
+    fn quoting_style(&self) -> QuotingStyle {
+        *self.quoting_style.get_or_init(|| {
+            match quoting_style_from_env().unwrap_or(QuotingStyle::SHELL_ESCAPE) {
+                // stat's locale style uses ASCII single quotes even in UTF-8 locales.
+                QuotingStyle::Locale => QuotingStyle::C_SINGLE,
+                style => style.show_control(true),
+            }
         })
     }
 
@@ -1161,9 +1141,8 @@ impl Stater {
         t: &Token,
         meta: &Metadata,
         display_name: &OsString,
-        file: &OsString,
+        file: &OsStr,
         file_type: FileType,
-        from_user: bool,
         #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
         follow_symbolic_links: bool,
         #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
@@ -1250,18 +1229,24 @@ impl Stater {
                         Some(s) => OutputType::OsStr(s),
                         None => OutputType::Str(String::new()),
                     },
+                    // quoted file name
+                    'n' if flag.quote => {
+                        quoted_file_name =
+                            locale_aware_escape_name(display_name, self.quoting_style());
+                        OutputType::OsStr(&quoted_file_name)
+                    }
                     // file name
                     'n' => OutputType::OsStr(display_name),
                     // quoted file name with dereference if symbolic link
                     'N' => {
                         quoted_file_name =
-                            get_quoted_file_name(display_name, file, file_type, from_user)?;
+                            get_quoted_file_name(display_name, file, file_type, self.quoting_style())?;
                         OutputType::OsStr(&quoted_file_name)
                     }
                     // optimal I/O transfer size hint
                     'o' => OutputType::Unsigned(meta.blksize()),
                     // total size, in bytes
-                    's' => OutputType::Integer(meta.len() as i64),
+                    's' => OutputType::Unsigned(meta.len()),
                     // major device type in hex, for character/block device special
                     // files
                     't' => OutputType::UnsignedHex(major(meta.rdev() as _) as u64),
@@ -1335,29 +1320,37 @@ impl Stater {
         }
     }
 
-    fn do_stat(&self, file: &OsString, stdin_is_fifo: bool) -> UResult<i32> {
-        let display_name = file;
+    fn do_stat(&self, display_name: &OsString, stdin_is_fifo: bool) -> UResult<i32> {
+        let quoted_name = || {
+            locale_aware_escape_name(display_name, QuotingStyle::SHELL_ESCAPE_ALWAYS)
+                .into_string()
+                .expect("shell-escape-always quoting emits valid UTF-8")
+        };
+        let stdin_path;
         let file = if cfg!(unix) && display_name == "-" {
             if self.show_fs {
                 show_error!("{}", StatError::StdinFilesystemMode);
                 return Ok(1);
             }
-            if let Ok(p) = Path::new("/dev/stdin").canonicalize() {
+            stdin_path = if let Ok(p) = Path::new("/dev/stdin").canonicalize() {
                 p.into_os_string()
             } else {
                 OsString::from("/dev/stdin")
-            }
+            };
+            stdin_path.as_os_str()
         } else {
-            file.to_os_string()
+            display_name.as_os_str()
         };
         if self.show_fs {
-            match statfs(&file) {
+            match statfs(file) {
                 Ok(meta) => {
                     let tokens = &self.default_tokens;
 
                     // Usage
                     for t in tokens {
-                        process_token_filesystem(t, &meta, &display_name);
+                        process_token_filesystem(t, &meta, display_name, |name| {
+                            locale_aware_escape_name(name, self.quoting_style())
+                        });
                     }
                     self.raise_format_error()?;
                 }
@@ -1365,7 +1358,7 @@ impl Stater {
                     show_error!(
                         "{}",
                         StatError::CannotReadFilesystemInfo {
-                            file: display_name.quote().to_string(),
+                            file: quoted_name(),
                             error
                         }
                     );
@@ -1375,9 +1368,9 @@ impl Stater {
         } else {
             let follow_symbolic_links = self.follow || stdin_is_fifo && display_name == "-";
             let result = if follow_symbolic_links {
-                fs::metadata(&file)
+                fs::metadata(file)
             } else {
-                fs::symlink_metadata(&file)
+                fs::symlink_metadata(file)
             };
             match result {
                 Ok(meta) => {
@@ -1394,10 +1387,9 @@ impl Stater {
                         if let Err(code) = self.process_token_files(
                             t,
                             &meta,
-                            &display_name,
-                            &file,
+                            display_name,
+                            file,
                             file_type,
-                            self.from_user,
                             follow_symbolic_links,
                         ) {
                             return Ok(code);
@@ -1409,7 +1401,7 @@ impl Stater {
                     show_error!(
                         "{}",
                         StatError::CannotStatx {
-                            file: display_name.quote().to_string(),
+                            file: quoted_name(),
                             error: strip_errno(&e)
                         }
                     );
@@ -1425,10 +1417,10 @@ impl Stater {
 
         if show_fs {
             if terse {
-                "%n %i %l %t %s %S %b %f %a %c %d\n".into()
+                "%Qn %i %l %t %s %S %b %f %a %c %d\n".into()
             } else {
                 format!(
-                    "  {}: \"%n\"\n    {}: %-8i {}: %-7l {}: %T\n{}: %-10s \
+                    "  {}: %Qn\n    {}: %-8i {}: %-7l {}: %T\n{}: %-10s \
                          {} {}: %S\n{}: {}: %-10b \
                          {}: %-10f {}: %a\n{}: {}: %-10c {}: %d\n",
                     translate!("stat-word-file"),
@@ -1448,7 +1440,7 @@ impl Stater {
                 )
             }
         } else if terse {
-            "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n".into()
+            "%Qn %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n".into()
         } else {
             let device_line = if show_dev_type {
                 format!(
@@ -1541,13 +1533,15 @@ pub fn uu_app() -> Command {
                 .long(options::FORMAT)
                 .help(translate!("stat-help-format"))
                 .value_name("FORMAT")
-                .allow_hyphen_values(true),
+                .allow_hyphen_values(true)
+                .overrides_with(options::PRINTF),
         )
         .arg(
             Arg::new(options::PRINTF)
                 .long(options::PRINTF)
                 .value_name("FORMAT")
                 .allow_hyphen_values(true)
+                .overrides_with(options::FORMAT)
                 .help(translate!("stat-help-printf")),
         )
         .arg(
@@ -1580,16 +1574,19 @@ fn pretty_time(meta: &Metadata, md_time_field: MetadataTimeField) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{quote_file_name, write_padded_bytes, write_padding};
+    use crate::{write_padded_bytes, write_padding};
+    use std::ffi::OsStr;
+    use uucore::quoting_style::{QuotingStyle, locale_aware_escape_name};
 
     use super::{Flags, Precision, ScanUtil, Stater, Token, format_timestamp, group_num};
 
     #[test]
     fn test_scanners() {
-        assert_eq!(Some((-5, 2)), "-5zxc".scan_num::<i32>());
-        assert_eq!(Some((51, 2)), "51zxc".scan_num::<u32>());
-        assert_eq!(Some((192, 4)), "+192zxc".scan_num::<i32>());
-        assert_eq!(None, "z192zxc".scan_num::<i32>());
+        assert_eq!(Some((Some(51), 2)), "51zxc".scan_int());
+        assert_eq!(Some((Some(2_147_483_647), 10)), "2147483647zxc".scan_int());
+        assert_eq!(Some((None, 10)), "2147483648zxc".scan_int());
+        assert_eq!(None, "+192zxc".scan_int());
+        assert_eq!(None, "z192zxc".scan_int());
 
         assert_eq!(Some(('a', 3)), "141zxc".scan_char(8));
         assert_eq!(Some(('\n', 2)), "12qzxc".scan_char(8)); // spell-checker:disable-line
@@ -1682,9 +1679,12 @@ mod tests {
                     ..Default::default()
                 },
                 width: 20,
-                precision: Precision::NotSpecified,
-                format: 'w',
+                precision: Precision::NoNumber,
+                format: '-',
             },
+            Token::Char('2'),
+            Token::Char('3'),
+            Token::Char('w'),
             Token::Byte(b'\x12'),
             Token::Byte(b'w'),
             Token::Byte(b'Z'),
@@ -1725,13 +1725,30 @@ mod tests {
             (Precision::NotSpecified, "-1"),
             (Precision::NoNumber, "-0.876543211"),
             (Precision::Number(0), "-1"),
-            (Precision::Number(1), "-0.9"),
-            (Precision::Number(3), "-0.877"),
+            (Precision::Number(1), "-0.8"),
+            (Precision::Number(3), "-0.876"),
             (Precision::Number(9), "-0.876543211"),
             (Precision::Number(10), "-0.8765432110"),
         ];
         for (precision, expected) in pre_epoch_cases {
             assert_eq!(format_timestamp(-1, 123_456_789, precision), expected);
+        }
+    }
+
+    #[test]
+    fn test_format_timestamp_negative_fraction_truncation() {
+        for (seconds, nanoseconds, precision, expected) in [
+            (-3, 765_432_109, Precision::NotSpecified, "-3"),
+            (-3, 765_432_109, Precision::Number(0), "-3"),
+            (-3, 765_432_109, Precision::Number(2), "-2.23"),
+            (-3, 765_432_109, Precision::Number(6), "-2.234567"),
+            (-1, 999_999_999, Precision::Number(1), "-0.0"),
+            (-1, 999_999_999, Precision::Number(3), "-0.000"),
+            (-1, 999_999_999, Precision::Number(9), "-0.000000001"),
+            (-1, 999_999_999, Precision::Number(10), "-0.0000000010"),
+            (-3, 0, Precision::Number(3), "-3.000"),
+        ] {
+            assert_eq!(format_timestamp(seconds, nanoseconds, precision), expected);
         }
     }
 
@@ -1767,13 +1784,13 @@ mod tests {
     fn test_quote_file_name() {
         let file_name = "nice' file";
         assert_eq!(
-            quote_file_name(file_name.as_ref(), &crate::QuotingStyle::ShellEscapeAlways),
+            locale_aware_escape_name(OsStr::new(file_name), QuotingStyle::SHELL_ESCAPE_ALWAYS),
             "\"nice' file\""
         );
 
         let file_name = "nice\" file";
         assert_eq!(
-            quote_file_name(file_name.as_ref(), &crate::QuotingStyle::ShellEscapeAlways),
+            locale_aware_escape_name(OsStr::new(file_name), QuotingStyle::SHELL_ESCAPE_ALWAYS),
             "\'nice\" file\'"
         );
     }

@@ -1,11 +1,9 @@
 # uu_fold patches
 
-Source: the `uu_fold` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_fold` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/fold`).
 
-- Process valid UTF-8 chunks and invalid bytes together, counting invalid bytes
-  as one display column instead of falling back to a separate lossy/error path.
 - Wrap repeatedly while a multi-column character or tab still exceeds the
   width, preserving GNU fold's boundary behavior for long graphemes and raw
   bytes.

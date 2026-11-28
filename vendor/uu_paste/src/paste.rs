@@ -159,8 +159,8 @@ fn paste(
                         eof[i] = true;
                         eof_count += 1;
                     }
-                    _ => {
-                        remove_trailing_line_ending_byte(line_ending_byte, &mut output);
+                    read => {
+                        remove_trailing_line_ending_byte(line_ending_byte, read, &mut output);
                     }
                 }
             }
@@ -193,21 +193,33 @@ fn write_serial_input_source(
     let mut delimiters = delimiters.iter().cycle();
     let mut buffer = [0_u8; 8 * 1024];
     let mut pending_delimiter = false;
+    let strip_cr = cfg!(windows) && line_ending == b'\n';
+    let mut pending_cr = false;
     while let bytes_read @ 1.. = input_source.read(&mut buffer)? {
         for segment in buffer[..bytes_read].split_inclusive(|&byte| byte == line_ending) {
-            if pending_delimiter {
-                if let Some(delimiter) = delimiters.next() {
-                    writer.write_all(delimiter)?;
-                }
-                pending_delimiter = false;
+            if pending_delimiter && let Some(delimiter) = delimiters.next() {
+                writer.write_all(delimiter)?;
             }
-            if segment.last() == Some(&line_ending) {
-                writer.write_all(&segment[..segment.len() - 1])?;
-                pending_delimiter = true;
+            let terminated = segment.last() == Some(&line_ending);
+            let mut data = if terminated {
+                &segment[..segment.len() - 1]
             } else {
-                writer.write_all(segment)?;
+                segment
+            };
+            if pending_cr && !(terminated && data.is_empty()) {
+                writer.write_all(b"\r")?;
             }
+            pending_cr = false;
+            if strip_cr && let Some(prefix) = data.strip_suffix(b"\r") {
+                data = prefix;
+                pending_cr = !terminated;
+            }
+            writer.write_all(data)?;
+            pending_delimiter = terminated;
         }
+    }
+    if pending_cr {
+        writer.write_all(b"\r")?;
     }
     writer.write_all(&[line_ending])?;
     Ok(())
@@ -280,8 +292,13 @@ fn parse_delimiters(delimiters: &OsString) -> UResult<Box<[Box<[u8]>]>> {
     Ok(vec.into_boxed_slice())
 }
 
-fn remove_trailing_line_ending_byte(line_ending_byte: u8, output: &mut Vec<u8>) {
-    let _ = output.pop_if(|byte| *byte == line_ending_byte);
+fn remove_trailing_line_ending_byte(line_ending_byte: u8, read: usize, output: &mut Vec<u8>) {
+    if output.pop_if(|byte| *byte == line_ending_byte).is_none() {
+        return;
+    }
+    if cfg!(windows) && line_ending_byte == b'\n' && read > 1 {
+        let _ = output.pop_if(|byte| *byte == b'\r');
+    }
 }
 
 enum DelimiterState<'a> {
@@ -380,7 +397,7 @@ impl<'a> DelimiterState<'a> {
 }
 
 enum InputSource {
-    File(BufReader<File>),
+    File(BufReader<File>, OsString),
     StandardInput(Rc<RefCell<Stdin>>),
 }
 
@@ -395,14 +412,16 @@ impl InputSource {
         } else {
             File::open(filename)
                 .map(BufReader::new)
-                .map(Self::File)
+                .map(|reader| Self::File(reader, filename.to_owned()))
                 .map_err_context(|| filename.maybe_quote().to_string())
         }
     }
 
     fn read(&mut self, buf: &mut [u8]) -> UResult<usize> {
         let us = match self {
-            Self::File(bu) => bu.read(buf)?,
+            Self::File(bu, name) => bu
+                .read(buf)
+                .map_err_context(|| name.maybe_quote().to_string())?,
             Self::StandardInput(rc) => rc
                 .try_borrow()
                 .map_err(|bo| {
@@ -417,7 +436,9 @@ impl InputSource {
 
     fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> UResult<usize> {
         let us = match self {
-            Self::File(bu) => bu.read_until(byte, buf)?,
+            Self::File(bu, name) => bu
+                .read_until(byte, buf)
+                .map_err_context(|| name.maybe_quote().to_string())?,
             Self::StandardInput(rc) => rc
                 .try_borrow()
                 .map_err(|bo| {

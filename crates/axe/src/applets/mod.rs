@@ -83,6 +83,8 @@ pub fn vzik(args: Vec<std::ffi::OsString>) -> i32 {
 /// with this flag. Each uucore version keeps a separate flag.
 pub(crate) fn mark_applet_as_second_arg() {
     uucore::set_utility_is_second_arg();
+    #[cfg(target_os = "linux")]
+    procps_uucore::set_utility_is_second_arg();
     util_linux_uucore::set_utility_is_second_arg();
 }
 

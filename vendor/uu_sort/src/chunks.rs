@@ -3,9 +3,10 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
+// spell-checker:ignore ELEMS
+
 //! Utilities for reading files as chunks.
 
-// spell-checker:ignore ELEMS
 #![allow(dead_code)]
 // Ignores non-used warning for `borrow_buffer` in `Chunk`
 
@@ -17,10 +18,10 @@ use std::{
 
 use memchr::memchr_iter;
 use self_cell::self_cell;
-use uucore::error::{UResult, USimpleError, strip_errno};
-use uucore::translate;
+use uucore::error::UResult;
+use uucore::numeric_str_cmp::NumInfo;
 
-use crate::{GeneralBigDecimalParseResult, GlobalSettings, Line, numeric_str_cmp::NumInfo};
+use crate::{GeneralBigDecimalParseResult, GlobalSettings, Line, SortError};
 
 const ALLOC_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_TOKEN_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -423,11 +424,8 @@ fn read_to_buffer<T: Read>(
             Err(e) if e.kind() == ErrorKind::Interrupted => {
                 // retry
             }
-            Err(e) => {
-                return Err(USimpleError::new(
-                    2,
-                    translate!("sort-read-failed", "error" => strip_errno(&e)),
-                ));
+            Err(error) => {
+                return Err(SortError::ChunkReadFailed { error }.into());
             }
         }
     }

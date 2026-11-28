@@ -9,34 +9,50 @@ use std::io::Write;
 
 use clap::{Arg, ArgAction, Command};
 
-use uucore::display::{OsWrite, print_all_env_vars};
+use uucore::display::{OsWrite, print_all_env_vars, print_all_env_vars_quoted};
 use uucore::error::{UResult, USimpleError};
+use uucore::i18n::get_ctype_encoding;
 use uucore::line_ending::LineEnding;
+use uucore::quoting_style::{
+    QuotingStyle, escape_name, parser as qs_parser, quoting_style_or_tty_env,
+};
 use uucore::{format_usage, translate};
 
 static OPT_NULL: &str = "null";
-
 static ARG_VARIABLES: &str = "variables";
 
 #[uucore::main(no_signals)]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let matches = uucore::clap_localization::handle_clap_result_with_exit_code(uu_app(), args, 2)?;
 
-    let variables = matches
-        .get_many::<OsString>(ARG_VARIABLES)
-        .unwrap_or_default();
+    let variables = matches.get_many::<OsString>(ARG_VARIABLES);
+
+    let maybe_quoting_style = quoting_style_or_tty_env(
+        matches
+            .get_one::<String>(qs_parser::QUOTING_STYLE)
+            .and_then(QuotingStyle::parse),
+    );
 
     let separator = LineEnding::from_zero_flag(matches.get_flag(OPT_NULL));
 
-    if variables.len() == 0 {
-        print_all_env_vars(separator).map_err(|e| USimpleError::new(2, e.to_string()))?;
-        std::io::stdout()
-            .flush()
-            .map_err(|e| USimpleError::new(2, e.to_string()))?;
+    let Some(variables) = variables else {
+        if let Some(quoting_style) = maybe_quoting_style {
+            print_all_env_vars_quoted(
+                std::io::stdout(),
+                separator,
+                quoting_style,
+                get_ctype_encoding(),
+            )
+            .map_err(output_error)?;
+        } else {
+            print_all_env_vars(std::io::stdout(), separator).map_err(output_error)?;
+        }
+        std::io::stdout().flush().map_err(output_error)?;
         return Ok(());
-    }
+    };
 
     let mut error_found = false;
+    let ctype = get_ctype_encoding();
     for env_var in variables {
         // we silently ignore a=b as variable but we trigger an error
         if env_var.as_encoded_bytes().contains(&b'=') {
@@ -45,19 +61,26 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
         if let Some(var) = env::var_os(env_var) {
             let mut stdout = std::io::stdout().lock();
-            stdout
-                .write_all_os(&var)
-                .map_err(|e| USimpleError::new(2, e.to_string()))?;
-            write!(stdout, "{separator}").map_err(|e| USimpleError::new(2, e.to_string()))?;
+
+            let var = if let Some(qs) = maybe_quoting_style {
+                escape_name(&var, qs, ctype)
+            } else {
+                var
+            };
+
+            stdout.write_all_os(&var).map_err(output_error)?;
+            write!(stdout, "{separator}").map_err(output_error)?;
         } else {
             error_found = true;
         }
     }
-    std::io::stdout()
-        .flush()
-        .map_err(|e| USimpleError::new(2, e.to_string()))?;
+    std::io::stdout().flush().map_err(output_error)?;
 
     if error_found { Err(1.into()) } else { Ok(()) }
+}
+
+fn output_error(error: std::io::Error) -> Box<dyn uucore::error::UError> {
+    USimpleError::new(2, error.to_string())
 }
 
 pub fn uu_app() -> Command {
@@ -74,6 +97,7 @@ pub fn uu_app() -> Command {
                 .help(translate!("printenv-help-null"))
                 .action(ArgAction::SetTrue),
         )
+        .arg(qs_parser::clap_quoting_argument())
         .arg(
             Arg::new(ARG_VARIABLES)
                 .action(ArgAction::Append)

@@ -5,11 +5,13 @@
 
 use crate::args::{FollowMode, Settings};
 use crate::paths::MetadataExtTail;
+use crate::is_stdout;
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uucore::display::Quotable;
-use uucore::{show_error, translate};
+use uucore::quoting_style::locale_aware_shell_escape;
+use uucore::{show_error, translate, translate_text};
 
 pub struct FileHandling {
     pub entries: Vec<PathData>,
@@ -58,7 +60,7 @@ impl FileHandling {
         if regular && metadata.len() < data.position {
             show_error!(
                 "{}",
-                translate!("tail-status-file-truncated", "file" => data.display_name)
+                translate_text!("tail-status-file-truncated", "file" => data.display_name)
             );
             reader.seek(SeekFrom::Start(0))?;
             data.position = 0;
@@ -85,7 +87,11 @@ impl FileHandling {
                 break;
             }
             if !printed && self.verbose && self.last != Some(index) {
-                writeln!(writer, "\n==> {} <==", data.display_name)?;
+                writeln!(
+                    writer,
+                    "\n==> {} <==",
+                    locale_aware_shell_escape(&data.display_name)
+                )?;
             }
             let count = (buffer.len() as u64).min(remaining) as usize;
             writer.write_all(&buffer[..count])?;
@@ -185,6 +191,9 @@ impl PathData {
                 // O_NONBLOCK also makes a raced-in FIFO safe to open without a writer.
                 match open_followed(&self.path).and_then(|file| {
                     let metadata = file.metadata()?;
+                    if metadata.is_file() && is_stdout(&file) {
+                        return Err(io::Error::other("input file is output file"));
+                    }
                     if !metadata.is_tailable() {
                         return Err(io::Error::from(ErrorKind::InvalidInput));
                     }
@@ -244,7 +253,7 @@ impl PathData {
         {
             show_error!(
                 "{}",
-                translate!("tail-error-cannot-open-no-such-file",
+                translate_text!("tail-error-cannot-open-no-such-file",
                     "file" => self.display_name,
                     "error" => uucore::error::strip_errno(&error))
             );

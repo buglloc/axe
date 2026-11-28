@@ -80,7 +80,10 @@ downloaded on demand. A Store command can appear in the inventory even if
 its download is unreachable.
 
 Brush builtins handle shell state, jobs, history, completion, and
-POSIX/Bash-style control flow. The table groups bundled applets by purpose.
+POSIX/Bash-style control flow. Applets such as `cp`, `sort`, and `date` use
+[uutils coreutils 0.13.0](https://github.com/uutils/coreutils/releases/tag/0.13.0)
+with AXE compatibility patches where needed. The table groups bundled
+applets by purpose.
 
 | Category | Bundled commands |
 | --- | --- |

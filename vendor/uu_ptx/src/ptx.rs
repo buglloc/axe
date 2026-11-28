@@ -31,16 +31,18 @@ fn escape_trailing_backslash(pattern: &str) -> String {
     }
 }
 
+/// Compile a byte pattern and diagnose an invalid `-S` or `-W` as spelled by the caller.
 fn compile_regex(pattern: &str, ignore_case: bool) -> UResult<Regex> {
-    RegexBuilder::new(pattern)
+    let escaped = escape_trailing_backslash(pattern);
+    RegexBuilder::new(&escaped)
         .unicode(false)
         .multi_line(true)
         .case_insensitive(ignore_case)
         .build()
-        .map_err(|error| {
+        .map_err(|_| {
             USimpleError::new(
                 1,
-                translate!("ptx-error-invalid-regexp", "error" => error.to_string()),
+                translate!("ptx-error-invalid-regexp", "pattern" => pattern.quote()),
             )
         })
 }
@@ -193,10 +195,7 @@ impl WordFilter {
             .get_one::<String>(options::WORD_REGEXP)
             .filter(|pattern| !pattern.is_empty());
         let matcher = if let Some(pattern) = pattern {
-            WordMatcher::Regexp(compile_regex(
-                &escape_trailing_backslash(pattern),
-                config.ignore_case,
-            )?)
+            WordMatcher::Regexp(compile_regex(pattern, config.ignore_case)?)
         } else {
             let mut allowed = [false; 256];
             if matches.contains_id(options::BREAK_FILE) {
@@ -244,7 +243,6 @@ fn get_config(matches: &mut clap::ArgMatches) -> UResult<Config> {
     config.right_ref = matches.get_flag(options::RIGHT_SIDE_REFS);
     config.ignore_case = matches.get_flag(options::IGNORE_CASE);
     if let Some(pattern) = matches.remove_one::<String>(options::SENTENCE_REGEXP) {
-        let pattern = escape_trailing_backslash(&pattern);
         config.sentence_regex = if pattern.is_empty() {
             ContextBoundary::WholeFile
         } else {
@@ -362,14 +360,15 @@ fn read_input(input_files: &[OsString], config: &Config, filter: &WordFilter) ->
         let mut reader: BufReader<Box<dyn Read>> = BufReader::new(if filename == "-" {
             Box::new(stdin())
         } else {
-            Box::new(
-                File::open(Path::new(filename)).map_err_context(|| filename.quote().to_string())?,
-            )
+            // Attach the quoted filename to the error context if opening fails
+            let file = File::open(Path::new(filename))
+                .map_err_context(|| filename.maybe_quote().to_string())?;
+            Box::new(file)
         });
         let mut bytes = Vec::new();
         reader
             .read_to_end(&mut bytes)
-            .map_err_context(|| filename.quote().to_string())?;
+            .map_err_context(|| filename.maybe_quote().to_string())?;
         let mut contexts = Vec::new();
         let mut start = 0;
         while start < bytes.len() {
@@ -830,10 +829,9 @@ fn write_traditional_output(
         BufWriter::new(if output_filename == OsStr::new("-") {
             Box::new(stdout())
         } else {
-            Box::new(
-                File::create(output_filename)
-                    .map_err_context(|| output_filename.quote().to_string())?,
-            )
+            let file = File::create(output_filename)
+                .map_err_context(|| output_filename.maybe_quote().to_string())?;
+            Box::new(file)
         });
     let layout = OutputLayout::new(config, file_map, words);
     let mut reference = Vec::with_capacity(layout.reference_width);
@@ -941,6 +939,7 @@ pub fn uu_app() -> Command {
         .help_template(uucore::localized_help_template("ptx"))
         .override_usage(format_usage(&translate!("ptx-usage")))
         .infer_long_args(true)
+        .args_override_self(true)
         .arg(
             Arg::new(options::FILE)
                 .hide(true)

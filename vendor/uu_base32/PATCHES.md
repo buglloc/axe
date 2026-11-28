@@ -1,7 +1,7 @@
 # uu_base32 patches
 
-Source: the `uu_base32` 0.12.0 crate from crates.io, upstream revision
-`dc1efd89948a9ca4c78c3a4b9a6ac891019a8c69` (`.cargo_vcs_info.json`, path
+Source: the `uu_base32` 0.13.0 crate from crates.io, upstream revision
+`07b76df463390fd56856725201ae52df5df0a063` (`.cargo_vcs_info.json`, path
 `src/uu/base32`).
 
 - Preserve the successfully decoded prefix before reporting an invalid base32,
@@ -11,8 +11,6 @@ Source: the `uu_base32` 0.12.0 crate from crates.io, upstream revision
   error does not discard bytes already accepted by the decoder.
 - Skip line feeds while decoding; carriage returns require `--ignore-garbage`,
   matching GNU's byte-level alphabet validation.
-- Decode complete unpadded base64url final quanta with the unpadded alphabet,
-  without changing padded encoding output or accepting malformed padding.
 - Reject incomplete padded base32 quanta at EOF without emitting their data.
   An invalid alphabet byte instead commits the bytes preceding it, including
   data before partial padding; preserve that prefix before reporting the error.

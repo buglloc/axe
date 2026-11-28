@@ -5,6 +5,8 @@
 
 // spell-checker:ignore (ToDO) rwxr sourcepath targetpath Isnt uioerror matchpathcon
 
+#![cfg(unix)]
+
 mod mode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
@@ -17,9 +19,12 @@ use std::fmt::Debug;
 use std::fs::{self, metadata};
 use std::fs::{File, OpenOptions};
 use std::io::{Write, stdout};
+#[cfg(target_os = "redox")]
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::prelude::OsStrExt;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process;
-use thiserror::Error;
 use uucore::backup_control::{self, BackupMode, backup_would_destroy_source};
 use uucore::buf_copy::copy_fast;
 use uucore::display::Quotable;
@@ -27,20 +32,15 @@ use uucore::entries::{grp2gid, usr2uid};
 use uucore::error::{FromIo, UError, UResult, UUsageError, strip_errno};
 use uucore::fs::{are_files_identical, dir_strip_dot_for_creation};
 use uucore::perms::{Verbosity, VerbosityLevel, wrap_chown};
-#[cfg(unix)]
-use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+#[cfg(not(target_os = "redox"))]
+use uucore::safe_traversal::{DirFd, FileInfo, SymlinkBehavior, create_dir_all_safe};
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 use uucore::selinux::{
     SeLinuxError, contexts_differ, get_selinux_security_context, is_selinux_enabled,
     selinux_error_description, set_selinux_security_context,
 };
 use uucore::translate;
-use uucore::{format_usage, show, show_error};
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::prelude::OsStrExt;
+use uucore::{format_usage, show, show_error, show_if_err, show_warning};
 
 const DEFAULT_MODE: u32 = 0o755;
 const DEFAULT_STRIP_PROGRAM: &str = "strip";
@@ -58,8 +58,9 @@ pub struct Behavior {
     compare: bool,
     strip: bool,
     strip_program: String,
+    caller_umask: u32,
     create_leading: bool,
-    target_dir: Option<String>,
+    target_dir: Option<OsString>,
     no_target_dir: bool,
     preserve_context: bool,
     context: Option<String>,
@@ -67,7 +68,7 @@ pub struct Behavior {
     privileged: bool,
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug, thiserror::Error)]
 enum InstallError {
     #[error("{}", translate!("install-error-dir-needs-arg", "util_name" => "install"))]
     DirNeedsArg,
@@ -84,8 +85,14 @@ enum InstallError {
     #[error("{}", translate!("install-error-invalid-target", "path" => .0.quote()))]
     InvalidTarget(PathBuf),
 
-    #[error("{}", translate!("install-error-target-not-dir", "path" => .0.quote()))]
-    TargetDirIsntDir(PathBuf),
+    #[error("{}", translate!("install-error-target-not-dir", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    TargetDirIsntDir(PathBuf, #[source] std::io::Error),
+
+    #[error("{}", translate!("install-error-target-stat", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    TargetStatFailed(PathBuf, #[source] std::io::Error),
+
+    #[error("{}", translate!("install-error-create-regular-file", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    CreateRegularFileFailed(PathBuf, #[source] std::io::Error),
 
     #[error("{}", translate!("install-error-backup-failed", "from" => .0.quote(), "error" => strip_errno(.1)))]
     BackupFailed(PathBuf, #[source] std::io::Error),
@@ -117,6 +124,9 @@ enum InstallError {
     #[error("{}", translate!("install-error-not-a-directory", "path" => .0.quote()))]
     NotADirectory(PathBuf),
 
+    #[error("{}", translate!("install-error-target-dir-access", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    TargetDirAccess(PathBuf, #[source] std::io::Error),
+
     #[error("{}", translate!("install-error-existing-file-not-directory", "path" => .0.quote()))]
     ExistingFileNotADirectory(PathBuf),
 
@@ -135,6 +145,9 @@ enum InstallError {
 
     #[error("{}", translate!("install-error-not-permitted", "path" => .0.quote()))]
     NotPermitted(PathBuf),
+
+    #[error("{}", translate!("install-error-will-not-overwrite-just-created", "dest" => .0.quote(), "source" => .1.quote()))]
+    WillNotOverwriteJustCreated(PathBuf, PathBuf),
 }
 
 impl UError for InstallError {
@@ -200,10 +213,12 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     let behavior = behavior(&matches, diag_args.as_deref())?;
 
-    match behavior.main_function {
+    // Like GNU, work with the umask cleared for new ancestor directories and
+    // file creation. The strip program keeps the caller's umask.
+    uucore::mode::with_umask(0, || match behavior.main_function {
         MainFunction::Directory => directory(&paths, &behavior),
         MainFunction::Standard => standard(paths, &behavior),
-    }
+    })
 }
 
 pub fn uu_app() -> Command {
@@ -292,7 +307,8 @@ pub fn uu_app() -> Command {
                 .long(OPT_TARGET_DIRECTORY)
                 .help(translate!("install-help-target-directory"))
                 .value_name("DIRECTORY")
-                .value_hint(clap::ValueHint::DirPath),
+                .value_hint(clap::ValueHint::DirPath)
+                .value_parser(clap::value_parser!(OsString)),
         )
         .arg(
             Arg::new(OPT_NO_TARGET_DIRECTORY)
@@ -388,7 +404,7 @@ fn behavior(matches: &ArgMatches, diag_args: Option<&[OsString]>) -> UResult<Beh
 
     let backup_mode =
         backup_control::determine_backup_mode(std::env::var("VERSION_CONTROL").ok(), matches)?;
-    let target_dir = matches.get_one::<String>(OPT_TARGET_DIRECTORY).cloned();
+    let target_dir = matches.get_one::<OsString>(OPT_TARGET_DIRECTORY).cloned();
     let no_target_dir = matches.get_flag(OPT_NO_TARGET_DIRECTORY);
     if target_dir.is_some() && no_target_dir {
         show_error!("{}", translate!("install-error-mutually-exclusive-target"));
@@ -444,8 +460,17 @@ fn behavior(matches: &ArgMatches, diag_args: Option<&[OsString]>) -> UResult<Beh
         None
     };
 
-    let context = matches.get_one::<String>(OPT_CONTEXT).cloned();
-    let default_context = matches.get_flag(OPT_DEFAULT_CONTEXT);
+    #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+    let selinux_enabled = is_selinux_enabled();
+    #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
+    let selinux_enabled = false;
+
+    let mut context = matches.get_one::<String>(OPT_CONTEXT).cloned();
+    if context.is_some() && !selinux_enabled {
+        show_warning!("{}", translate!("install-warning-context-ignored"));
+        context = None;
+    }
+    let default_context = matches.get_flag(OPT_DEFAULT_CONTEXT) && selinux_enabled;
     let privileged = !matches.get_flag(OPT_UNPRIVILEGED);
 
     Ok(Behavior {
@@ -460,6 +485,7 @@ fn behavior(matches: &ArgMatches, diag_args: Option<&[OsString]>) -> UResult<Beh
         compare,
         strip,
         strip_program,
+        caller_umask: uucore::mode::get_umask(),
         create_leading: matches.get_flag(OPT_CREATE_LEADING),
         target_dir,
         no_target_dir,
@@ -468,63 +494,6 @@ fn behavior(matches: &ArgMatches, diag_args: Option<&[OsString]>) -> UResult<Beh
         default_context,
         privileged,
     })
-}
-
-#[cfg(unix)]
-fn create_install_dirs(path: &Path) -> std::io::Result<DirFd> {
-    use rustix::fs::{Mode, OFlags};
-    use std::os::fd::IntoRawFd;
-    use std::path::Component;
-
-    struct RestoreUmask(rustix::fs::Mode);
-    impl Drop for RestoreUmask {
-        fn drop(&mut self) {
-            rustix::process::umask(self.0);
-        }
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let access = OFlags::PATH;
-    #[cfg(target_vendor = "apple")]
-    let access = OFlags::from_bits_retain(uucore::libc::O_SEARCH as _);
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-    let access = OFlags::RDONLY;
-    let flags = access | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    // GNU install's ancestors are 0755, independently of the caller's umask.
-    let _restore = RestoreUmask(rustix::process::umask(Mode::empty()));
-    let start = if path.is_absolute() {
-        Path::new("/")
-    } else {
-        Path::new(".")
-    };
-    let mut directory = rustix::fs::open(start, flags, Mode::empty())?;
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Prefix(_) => unreachable!("Unix paths have no prefix"),
-            Component::Normal(_) | Component::ParentDir => {}
-        }
-        let name = component.as_os_str();
-        match rustix::fs::openat(&directory, name, flags, Mode::empty()) {
-            Ok(next) => directory = next,
-            Err(error) if error == rustix::io::Errno::NOENT => {
-                match rustix::fs::mkdirat(
-                    &directory,
-                    name,
-                    Mode::from_bits_truncate(DEFAULT_MODE as _),
-                ) {
-                    Ok(()) => {}
-                    Err(error) if error == rustix::io::Errno::EXIST => {}
-                    Err(error) => return Err(error.into()),
-                }
-                // Only pre-existing symlinks are followed. A symlink racing
-                // a new directory is refused, as in upstream safe traversal.
-                directory =
-                    rustix::fs::openat(&directory, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    DirFd::from_raw_fd(directory.into_raw_fd())
 }
 
 /// Creates directories.
@@ -540,35 +509,52 @@ fn directory(paths: &[OsString], b: &Behavior) -> UResult<()> {
     }
 
     for path in paths.iter().map(Path::new) {
+        // Like GNU, `install -d foo/.` creates foo, where `create_dir("foo/.")`
+        // fails; mkdir.rs does the same.
+        let path_to_create = dir_strip_dot_for_creation(path);
+        // Set up first: like GNU, an unusable context fails even when nothing is created.
+        #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+        let _selinux_guard = match directory_creation_context(&path_to_create, b) {
+            Ok(guard) => guard,
+            Err(e) => {
+                show!(e);
+                continue;
+            }
+        };
         // if the path already exist, check if it's a file
         if path.exists() {
             if !path.is_dir() {
                 show!(InstallError::ExistingFileNotADirectory(path.to_path_buf()));
                 continue;
             }
+            // Like GNU, -Z resets an existing target to its default context; --context doesn't.
+            #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+            if uses_default_context(b) {
+                show_if_err!(
+                    set_selinux_security_context(path, None)
+                        .map_err(|e| InstallError::SelinuxContextFailed(e.to_string()))
+                );
+            }
         } else {
-            // Special case to match GNU's behavior:
-            // install -d foo/. should work and just create foo/
-            // std::fs::create_dir("foo/."); fails in pure Rust
-            // See also mkdir.rs for another occurrence of this
-            let path_to_create = dir_strip_dot_for_creation(path);
             // Differently than the primary functionality
             // (MainFunction::Standard), the directory functionality should
             // create all ancestors (or components) of a directory
             // regardless of the presence of the "-D" flag.
             //
-            if let Err(e) = create_install_dirs(&path_to_create).map_err_context(
+            // Only the target gets the requested mode; newly created ancestors
+            // use DEFAULT_MODE.
+            #[cfg(not(target_os = "redox"))]
+            let created = create_install_dirs(&path_to_create, label_new_directories(b));
+            #[cfg(target_os = "redox")]
+            let created = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(DEFAULT_MODE)
+                .create(&path_to_create);
+            if let Err(e) = created.map_err_context(
                 || translate!("install-error-create-dir-failed", "path" => path_to_create.quote()),
             ) {
                 show!(e);
                 continue;
-            }
-
-            // Set SELinux context for all created directories if needed
-            #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
-            if should_set_selinux_context(b) {
-                let context = get_context_for_selinux(b);
-                set_selinux_context_for_directories_install(path_to_create.as_path(), context);
             }
 
             if b.verbose {
@@ -588,17 +574,6 @@ fn directory(paths: &[OsString], b: &Behavior) -> UResult<()> {
             show!(e);
             uucore::error::set_exit_code(1);
             continue;
-        }
-
-        // Set SELinux context for directory if needed
-        #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
-        if b.privileged {
-            if b.default_context {
-                show_if_err!(set_selinux_default_context(path));
-            } else if b.context.is_some() {
-                let context = get_context_for_selinux(b);
-                show_if_err!(set_selinux_security_context(path, context));
-            }
         }
 
         if mode::chmod(path, b.mode()).is_err() {
@@ -635,18 +610,9 @@ fn is_valid_target(path: &Path) -> bool {
 ///
 /// Returns true, if one of the conditions above is met; else false.
 ///
-#[cfg(unix)]
 fn is_potential_directory_path(path: &Path) -> bool {
     let separator = MAIN_SEPARATOR as u8;
     path.as_os_str().as_bytes().last() == Some(&separator) || path.is_dir()
-}
-
-#[cfg(not(unix))]
-fn is_potential_directory_path(path: &Path) -> bool {
-    matches!(
-        path.as_os_str().as_encoded_bytes().last(),
-        Some(b'/') | Some(b'\\')
-    ) || path.is_dir()
 }
 
 /// Perform an install, given a list of paths and behavior.
@@ -691,9 +657,9 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
 
     let sources = &paths.iter().map(PathBuf::from).collect::<Vec<_>>();
 
-    #[cfg(unix)]
+    #[cfg(not(target_os = "redox"))]
     let mut target_parent_fd: Option<DirFd> = None;
-    #[cfg(unix)]
+    #[cfg(not(target_os = "redox"))]
     let mut target_filename: Option<OsString> = None;
 
     if b.create_leading {
@@ -707,12 +673,21 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
             None
         };
 
-        // If -t is used, check if target exists as a file before trying to create directories
-        if b.target_dir.is_some() && target.exists() && !target.is_dir() {
-            return Err(InstallError::NotADirectory(target).into());
+        // Reject inaccessible -t targets before trying to create directories.
+        if b.target_dir.is_some() {
+            match metadata(&target) {
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(InstallError::NotADirectory(target).into());
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(InstallError::TargetDirAccess(target, e).into());
+                }
+                _ => {}
+            }
         }
 
         if let Some(to_create) = to_create {
+            #[cfg(not(target_os = "redox"))]
             let to_create_original = to_create;
             let to_create_owned;
             let to_create = match uucore::os_str_as_bytes(to_create.as_os_str()) {
@@ -731,7 +706,7 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
             let dir_exists = to_create.exists() && metadata(to_create).is_ok_and(|m| m.is_dir());
 
             if dir_exists {
-                #[cfg(unix)]
+                #[cfg(not(target_os = "redox"))]
                 if b.target_dir.is_none()
                     && sources.len() == 1
                     && !is_potential_directory_path(&target)
@@ -742,6 +717,9 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
                     target_filename = Some(filename.to_os_string());
                 }
             } else {
+                // Before the -v lines, so a context error reports no directories.
+                #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+                let selinux_guard = directory_creation_context(to_create, b)?;
                 if b.verbose {
                     let mut result = PathBuf::new();
                     // When creating directories with -Dv, show directory creations step by step
@@ -758,9 +736,16 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
                     }
                 }
 
-                #[cfg(unix)]
+                #[cfg(not(target_os = "redox"))]
                 {
-                    match create_install_dirs(to_create) {
+                    let created = create_install_dirs(to_create, label_new_directories(b));
+                    // End the creation context before any file is created.
+                    #[cfg(all(
+                        feature = "selinux",
+                        any(target_os = "linux", target_os = "android")
+                    ))]
+                    drop(selinux_guard);
+                    match created {
                         Ok(dir_fd) => {
                             if b.target_dir.is_none()
                                 && sources.len() == 1
@@ -769,16 +754,6 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
                             {
                                 target_parent_fd = Some(dir_fd);
                                 target_filename = Some(filename.to_os_string());
-                            }
-
-                            // Set SELinux context for all created directories if needed
-                            #[cfg(all(
-                                feature = "selinux",
-                                any(target_os = "linux", target_os = "android")
-                            ))]
-                            if should_set_selinux_context(b) {
-                                let context = get_context_for_selinux(b);
-                                set_selinux_context_for_directories_install(to_create, context);
                             }
                         }
                         Err(e) => {
@@ -799,14 +774,19 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
                         }
                     }
                 }
-                #[cfg(not(unix))]
-                fs::create_dir_all(to_create)
+                #[cfg(target_os = "redox")]
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(DEFAULT_MODE)
+                    .create(to_create)
                     .map_err(|e| InstallError::CreateDirFailed(to_create.to_path_buf(), e))?;
             }
         }
     }
 
-    if sources.len() > 1 {
+    // A `-t` target is always the directory to install into, never the file
+    // to install as, even with a single source.
+    if sources.len() > 1 || b.target_dir.is_some() {
         copy_files_into_dir(sources, &target, b)
     } else {
         let source = sources.first().unwrap();
@@ -825,10 +805,18 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
         }
 
         if is_valid_target(&target) {
-            #[cfg(unix)]
+            #[cfg(not(target_os = "redox"))]
             if let (Some(ref parent_fd), Some(ref filename)) = (target_parent_fd, target_filename) {
                 if b.compare && !need_copy(source, &target, b) {
                     return Ok(());
+                }
+
+                if let Ok(to_stat) =
+                    parent_fd.stat_at(filename.as_os_str(), SymlinkBehavior::NoFollow)
+                    && FileInfo::from(&source_metadata) == FileInfo::from_stat(&to_stat)
+                    && same_canonical_path(source, &target)
+                {
+                    return Err(InstallError::SameFile(source.clone(), target.clone()).into());
                 }
 
                 let backup_path = perform_backup(source, &target, b)?;
@@ -838,7 +826,7 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
                 {
                     show_error!(
                         "{}",
-                        translate!("install-error-failed-to-remove", "path" => target.quote(), "error" => format!("{e:?}"))
+                        translate!("install-error-failed-to-remove", "path" => target.quote(), "error" => strip_errno(&e))
                     );
                 }
 
@@ -848,7 +836,7 @@ fn standard(mut paths: Vec<OsString>, b: &Behavior) -> UResult<()> {
             } else {
                 copy(source, &target, b)
             }
-            #[cfg(not(unix))]
+            #[cfg(target_os = "redox")]
             {
                 copy(source, &target, b)
             }
@@ -875,9 +863,29 @@ fn metadata_for_source(path: &Path) -> UResult<fs::Metadata> {
 ///
 fn copy_files_into_dir(files: &[PathBuf], target_dir: &Path, b: &Behavior) -> UResult<()> {
     if !target_dir.is_dir() {
-        return Err(InstallError::TargetDirIsntDir(target_dir.to_path_buf()).into());
+        let reason = metadata(target_dir)
+            .err()
+            .unwrap_or_else(|| rustix::io::Errno::NOTDIR.into());
+        if b.target_dir.is_some() {
+            return Err(InstallError::TargetDirAccess(target_dir.to_path_buf(), reason).into());
+        }
+        if files.len() > 1 {
+            return Err(InstallError::TargetDirIsntDir(target_dir.to_path_buf(), reason).into());
+        }
+        if reason.kind() != std::io::ErrorKind::NotFound {
+            return Err(InstallError::TargetStatFailed(target_dir.to_path_buf(), reason).into());
+        }
+        // A trailing slash requires a directory even when its parent exists.
+        let create_error = if is_new_file_path(target_dir) {
+            rustix::io::Errno::NOTDIR.into()
+        } else {
+            reason
+        };
+        return Err(
+            InstallError::CreateRegularFileFailed(target_dir.to_path_buf(), create_error).into(),
+        );
     }
-    let mut installed = HashSet::with_capacity(files.len());
+    let mut installed_destinations: HashSet<PathBuf> = HashSet::with_capacity(files.len());
     for sourcepath in files {
         let source_metadata = match metadata_for_source(sourcepath) {
             Ok(metadata) => metadata,
@@ -897,23 +905,17 @@ fn copy_files_into_dir(files: &[PathBuf], target_dir: &Path, b: &Behavior) -> UR
         let filename = sourcepath.components().next_back().unwrap();
         targetpath.push(filename);
 
-        if installed.contains(&targetpath) && b.backup_mode != BackupMode::Numbered {
-            show!(uucore::error::USimpleError::new(
-                1,
-                format!(
-                    "will not overwrite just-created {} with {}",
-                    targetpath.quote(),
-                    sourcepath.quote()
-                ),
-            ));
+        if installed_destinations.contains(&targetpath) && b.backup_mode != BackupMode::Numbered {
+            let err = InstallError::WillNotOverwriteJustCreated(targetpath, sourcepath.clone());
+            show!(err);
             continue;
         }
-        match copy(sourcepath, &targetpath, b) {
-            Ok(()) => {
-                installed.insert(targetpath);
-            }
-            Err(error) => show!(error),
+
+        let res = copy(sourcepath, &targetpath, b);
+        if res.is_ok() {
+            installed_destinations.insert(targetpath);
         }
+        show_if_err!(res);
     }
     // If the exit code was set, or show! has been called at least once
     // (which sets the exit code as well), function execution will end after
@@ -985,6 +987,17 @@ fn perform_backup(from: &Path, to: &Path, b: &Behavior) -> UResult<Option<PathBu
         );
     }
 
+    // Never move a directory aside to put a file in its place. Like GNU,
+    // refuse it, but still back up a symlink to a directory.
+    if b.backup_mode != BackupMode::None && fs::symlink_metadata(to).is_ok_and(|m| m.is_dir()) {
+        return Err(InstallError::CreateRegularFileFailed(
+            to.to_path_buf(),
+            rustix::io::Errno::ISDIR.into(),
+        )
+        .into());
+    }
+
+    // A dangling symlink is still a destination entry to back up.
     if to.symlink_metadata().is_ok() {
         if b.verbose {
             writeln!(
@@ -1014,21 +1027,8 @@ fn perform_backup(from: &Path, to: &Path, b: &Behavior) -> UResult<Option<PathBu
 /// be consolidated because they use fundamentally different APIs:
 /// - `copy_file_safe` uses fd-based `DirFd::open_file_at()` (openat syscall)
 /// - `copy_file` uses path-based `OpenOptions::new().create_new().open()`
-#[cfg(unix)]
+#[cfg(not(target_os = "redox"))]
 fn copy_file_safe(from: &Path, to_parent_fd: &DirFd, to_filename: &std::ffi::OsStr) -> UResult<()> {
-    let from_meta = metadata(from)?;
-
-    // Check if source and destination are the same file
-    if let Ok(to_stat) = to_parent_fd.stat_at(to_filename, SymlinkBehavior::Follow) {
-        // st_dev and st_ino types vary by platform (i32/u32 on macOS, u64 on Linux)
-        #[allow(clippy::unnecessary_cast)]
-        if from_meta.dev() == to_stat.st_dev as u64 && from_meta.ino() == to_stat.st_ino as u64 {
-            return Err(
-                InstallError::SameFile(from.to_path_buf(), PathBuf::from(to_filename)).into(),
-            );
-        }
-    }
-
     let mut src = File::open(from)?;
     let mut dst = to_parent_fd.open_file_at(to_filename)?;
     copy_fast(&mut src, &mut dst)?;
@@ -1037,18 +1037,34 @@ fn copy_file_safe(from: &Path, to_parent_fd: &DirFd, to_filename: &std::ffi::OsS
 }
 
 fn same_file_entry(from: &Path, to: &Path) -> bool {
-    match (fs::metadata(from), fs::symlink_metadata(to)) {
-        (Ok(source), Ok(destination)) => {
-            source.dev() == destination.dev()
-                && source.ino() == destination.ino()
-                && from
-                    .canonicalize()
-                    .ok()
-                    .zip(to.canonicalize().ok())
-                    .is_some_and(|(source, destination)| source == destination)
-        }
-        _ => false,
+    let Ok(destination) = fs::symlink_metadata(to) else {
+        return false;
+    };
+    if destination.is_symlink() {
+        let canonical_parent = |path: &Path| {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()
+                .ok()
+        };
+        return from.file_name() == to.file_name()
+            && canonical_parent(from)
+                .zip(canonical_parent(to))
+                .is_some_and(|(source, destination)| source == destination);
     }
+    fs::metadata(from).is_ok_and(|source| {
+        source.dev() == destination.dev()
+            && source.ino() == destination.ino()
+            && same_canonical_path(from, to)
+    })
+}
+
+fn same_canonical_path(from: &Path, to: &Path) -> bool {
+    from.canonicalize()
+        .ok()
+        .zip(to.canonicalize().ok())
+        .is_some_and(|(source, destination)| source == destination)
 }
 
 /// Copy a file from one path to another. Handles the certain cases of special
@@ -1065,10 +1081,6 @@ fn same_file_entry(from: &Path, to: &Path) -> bool {
 ///
 fn copy_file(from: &Path, to: &Path) -> UResult<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    if same_file_entry(from, to) {
-        return Err(InstallError::SameFile(from.to_path_buf(), to.to_path_buf()).into());
-    }
-
     if to.is_dir() && !from.is_dir() {
         return Err(
             InstallError::OverrideDirectoryFailed(to.to_path_buf(), from.to_path_buf()).into(),
@@ -1084,7 +1096,7 @@ fn copy_file(from: &Path, to: &Path) -> UResult<()> {
             }
             _ => show_error!(
                 "{}",
-                translate!("install-error-failed-to-remove", "path" => to.quote(), "error" => format!("{e:?}"))
+                translate!("install-error-failed-to-remove", "path" => to.quote(), "error" => strip_errno(&e))
             ),
         }
     }
@@ -1130,7 +1142,11 @@ fn strip_file(to: &Path, b: &Behavior) -> UResult<()> {
     } else {
         to.to_path_buf()
     };
-    match process::Command::new(&b.strip_program).arg(&to).status() {
+    // GNU runs the strip program with the caller's umask rather than the
+    // zeroed umask used for the installed file.
+    match uucore::mode::with_umask(b.caller_umask, || {
+        process::Command::new(&b.strip_program).arg(&to).status()
+    }) {
         Ok(status) => {
             if !status.success() {
                 // Follow GNU's behavior: if strip fails, removes the target
@@ -1291,15 +1307,16 @@ fn should_set_selinux_context(b: &Behavior) -> bool {
     b.privileged && (b.context.is_some() || b.default_context)
 }
 
-/// Check if a file needs to be copied due to ownership differences when no explicit group is specified.
-/// Returns true if the destination file's ownership would differ from what it should be after installation.
-fn needs_copy_for_ownership(to: &Path, to_meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
+/// Whether -Z applies: `behavior` only sets `default_context` with SELinux enabled.
+#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+fn uses_default_context(b: &Behavior) -> bool {
+    b.privileged && b.default_context
+}
 
-    // Check if the destination file's owner differs from the effective user ID
-    if to_meta.uid() != geteuid().as_raw() {
-        return true;
-    }
+/// Check if a file needs to be copied due to a group difference when no explicit group is specified.
+/// Returns true if the destination file's group would differ from what it should be after installation.
+fn needs_copy_for_group(to: &Path, to_meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
 
     // For group, we need to determine what the group would be after installation
     // If no group is specified, the behavior depends on the directory:
@@ -1395,29 +1412,24 @@ fn need_copy(from: &Path, to: &Path, b: &Behavior) -> bool {
 
         // TODO: if -P (#1809) and from/to contexts mismatch, return true.
 
-        // Check if the owner ID is specified and differs from the destination file's owner.
-        match b.owner_id {
-            Some(uid) if uid != to_meta.uid() => return true,
-            _ => {}
+        // Check if the destination file's owner differs from the specified owner ID,
+        // or from the effective user ID when no owner is specified.
+        if to_meta.uid() != b.owner_id.unwrap_or_else(|| geteuid().as_raw()) {
+            return true;
         }
 
         // Check if the group ID is specified and differs from the destination file's group.
         match b.group_id {
             Some(gid) if gid != to_meta.gid() => return true,
-            None if needs_copy_for_ownership(to, &to_meta) => return true,
+            None if needs_copy_for_group(to, &to_meta) => return true,
             _ => {}
         }
     }
 
     // Check if the contents of the source and destination files differ.
-    if !are_files_identical(from, to).unwrap_or(false) {
-        return true;
-    }
-
-    false
+    !are_files_identical(from, to).unwrap_or(false)
 }
 
-#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 /// Sets the `SELinux` security context for install's -Z flag behavior.
 ///
 /// This function implements the specific behavior needed for install's -Z flag,
@@ -1431,6 +1443,7 @@ fn need_copy(from: &Path, to: &Path, b: &Behavior) -> bool {
 /// # Returns
 ///
 /// Returns `Ok(())` if the context was successfully set, or a `SeLinuxError` if the operation failed.
+#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 pub fn set_selinux_default_context(path: &Path) -> Result<(), SeLinuxError> {
     if !is_selinux_enabled() {
         return Err(SeLinuxError::SELinuxNotEnabled);
@@ -1451,7 +1464,6 @@ pub fn set_selinux_default_context(path: &Path) -> Result<(), SeLinuxError> {
     }
 }
 
-#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 /// Gets the default `SELinux` context for a path based on the system's security policy.
 ///
 /// This function attempts to determine what the "correct" `SELinux` context should be
@@ -1471,47 +1483,36 @@ pub fn set_selinux_default_context(path: &Path) -> Result<(), SeLinuxError> {
 /// * `Ok(Some(String))` - The default context string if successfully determined
 /// * `Ok(None)` - No default context could be determined
 /// * `Err(SeLinuxError)` - An error occurred while determining the context
+#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 fn get_default_context_for_path(path: &Path) -> Result<Option<String>, SeLinuxError> {
     if !is_selinux_enabled() {
         return Err(SeLinuxError::SELinuxNotEnabled);
     }
 
-    // Find the first existing parent directory to get its context
-    let mut current_path = path;
-    loop {
-        if current_path.exists()
-            && let Ok(parent_context) = get_selinux_security_context(current_path, false)
-            && !parent_context.is_empty()
-        {
-            // Found a context - derive the appropriate context for our target
-            return Ok(Some(derive_context_from_parent(&parent_context)));
-        }
-
-        // Move up to parent
-        if let Some(parent) = current_path.parent() {
-            if parent == current_path {
-                break; // Reached root
-            }
-            current_path = parent;
-        } else {
-            break;
-        }
-
-        if current_path == Path::new("/") || current_path == Path::new("") {
-            break;
-        }
-    }
-
-    // If we can't determine from any parent, return None to fall back to default behavior
-    Ok(None)
+    // Take the context of `path` or of its nearest ancestor that has one, stopping
+    // before `/` or the empty parent of a relative path. With none, return None to
+    // fall back to the default behavior.
+    let parents = path
+        .ancestors()
+        .skip(1)
+        .take_while(|parent| *parent != Path::new("/") && !parent.as_os_str().is_empty());
+    let context = std::iter::once(path)
+        .chain(parents)
+        .filter(|candidate| candidate.exists())
+        .find_map(|candidate| {
+            get_selinux_security_context(candidate, false)
+                .ok()
+                .filter(|context| !context.is_empty())
+        });
+    Ok(context.map(|context| derive_context_from_parent(&context)))
 }
 
-#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 /// Derives an appropriate `SELinux` context based on a parent directory context.
 ///
 /// This is a heuristic function that attempts to generate an appropriate
 /// context for a file based on its parent directory's context and file type.
 /// The goal is to mimic what `restorecon` would do based on `SELinux` policy.
+#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
 fn derive_context_from_parent(parent_context: &str) -> String {
     // Parse the parent context (format: user:role:type:level)
     let parts: Vec<&str> = parent_context.split(':').collect();
@@ -1539,80 +1540,91 @@ fn derive_context_from_parent(parent_context: &str) -> String {
     }
 }
 
+/// With --context, label the directories created while the returned guard lives.
+/// -Z looks up each one instead, in `label_new_directories`.
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
-/// Helper function to collect paths that need `SELinux` context setting.
-///
-/// Traverses from the given starting path up to existing parent directories.
-/// Returns a vector of paths in reverse order (from parent to child).
-fn collect_paths_for_context_setting(starting_path: &Path) -> Vec<&Path> {
-    let mut paths: Vec<&Path> = starting_path
-        .ancestors()
-        .take_while(|p| p.exists())
-        .collect();
-    paths.reverse();
-    paths
-}
-
-#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
-/// Sets the `SELinux` security context for a directory hierarchy.
-///
-/// This function traverses from the given starting path up to existing parent directories
-/// and sets the `SELinux` context on each directory in the hierarchy (from parent to child).
-/// This is useful when creating directory structures and needing to set contexts on all
-/// created directories.
-///
-/// # Arguments
-///
-/// * `target_path` - The target path (typically the deepest directory in a hierarchy)
-/// * `context` - Optional `SELinux` context string to set. If None, sets default context.
-///
-/// # Behavior
-///
-/// - Traverses from `target_path` upward to find existing parent directories
-/// - Sets the context on each directory in reverse order (parent to child)
-/// - Uses `show_if_err!` to handle errors gracefully without panicking
-/// - Stops at filesystem root ("/") or empty path to prevent infinite loops
-/// - Only processes paths that exist on the filesystem
-/// - Silently handles `SELinux` context setting failures
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::Path;
-///
-/// // Set default context on directory hierarchy
-/// // set_selinux_context_for_directories(Path::new("/tmp/new/deep/dir"), None);
-///
-/// // Set specific context on directory hierarchy
-/// // let context = String::from("user_u:object_r:tmp_t:s0");
-/// // set_selinux_context_for_directories(Path::new("/tmp/new/deep/dir"), Some(&context));
-/// ```
-fn set_selinux_context_for_directories(target_path: &Path, context: Option<&String>) {
-    for path in collect_paths_for_context_setting(target_path) {
-        show_if_err!(set_selinux_security_context(path, context));
+fn directory_creation_context(
+    path: &Path,
+    b: &Behavior,
+) -> Result<Option<uucore::selinux::FsCreateContext>, InstallError> {
+    if b.default_context || !should_set_selinux_context(b) {
+        return Ok(None);
     }
+    uucore::selinux::FsCreateContext::new(path, None, b.context.as_ref())
+        .map(Some)
+        .map_err(|e| InstallError::SelinuxContextFailed(e.to_string()))
 }
 
+/// The `before_create` hook for directory creation. With -Z, like GNU, each new
+/// directory is labelled with the policy's default for its own name.
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
-/// Sets `SELinux` context for created directories using install's -Z default behavior.
-///
-/// Similar to `set_selinux_context_for_directories` but uses install's
-/// specific default context derivation when no context is provided.
-///
-/// # Arguments
-///
-/// * `target_path` - The target path (typically the deepest directory in a hierarchy)
-/// * `context` - Optional `SELinux` context string to set. If None, uses install's default derivation.
-pub fn set_selinux_context_for_directories_install(target_path: &Path, context: Option<&String>) {
-    if context.is_some() {
-        // Use the standard function for explicit contexts
-        set_selinux_context_for_directories(target_path, context);
-    } else {
-        // For default context, we need our custom install behavior
-        for path in collect_paths_for_context_setting(target_path) {
-            show_if_err!(set_selinux_default_context(path));
+fn label_new_directories(
+    b: &Behavior,
+) -> impl FnMut(&Path) -> std::io::Result<Option<uucore::selinux::FsCreateContext>> + '_ {
+    move |path| {
+        if !uses_default_context(b) {
+            return Ok(None);
         }
+        let mode = uucore::libc::S_IFDIR | DEFAULT_MODE as uucore::libc::mode_t;
+        uucore::selinux::FsCreateContext::new(path, Some(mode), None)
+            .map(Some)
+            .map_err(std::io::Error::other)
     }
+}
+
+#[cfg(all(
+    not(target_os = "redox"),
+    not(all(feature = "selinux", any(target_os = "linux", target_os = "android")))
+))]
+fn label_new_directories(_b: &Behavior) -> impl FnMut(&Path) -> std::io::Result<()> {
+    |_| Ok(())
+}
+
+#[cfg(not(target_os = "redox"))]
+fn create_install_dirs<G>(
+    path: &Path,
+    mut before_create: impl FnMut(&Path) -> std::io::Result<G>,
+) -> std::io::Result<DirFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use rustix::io::Errno;
+    use std::os::fd::IntoRawFd;
+    use std::path::Component;
+
+    if !path.components().any(|c| c == Component::ParentDir) {
+        return create_dir_all_safe(path, DEFAULT_MODE, before_create);
+    }
+
+    // The shared ancestor finder uses file_name(), which omits `..` when
+    // walking back over a missing prefix. Resolve it relative to the open dir.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let access = OFlags::PATH;
+    #[cfg(target_vendor = "apple")]
+    let access = OFlags::from_bits_retain(uucore::libc::O_SEARCH as _);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let access = OFlags::RDONLY;
+    let flags = access | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut current = PathBuf::from(if path.is_absolute() { "/" } else { "." });
+    let mut dir = open(&current, flags, Mode::empty())?;
+    for component in path.components() {
+        if !matches!(component, Component::Normal(_) | Component::ParentDir) {
+            continue;
+        }
+        let name = component.as_os_str();
+        current.push(name);
+        dir = match openat(&dir, name, flags, Mode::empty()) {
+            Ok(next) => next,
+            Err(Errno::NOENT) if matches!(component, Component::Normal(_)) => {
+                let _label = before_create(&current)?;
+                match mkdirat(&dir, name, Mode::from_bits_truncate(DEFAULT_MODE as _)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                openat(&dir, name, flags | OFlags::NOFOLLOW, Mode::empty())?
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    DirFd::from_raw_fd(dir.into_raw_fd())
 }
 
 #[cfg(test)]

@@ -4,10 +4,10 @@
 // file that was distributed with this source code.
 
 // spell-checker:ignore rustdoc
+
 #![allow(rustdoc::private_intra_doc_links)]
 
 use std::borrow::Borrow;
-use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::io::{self, BufReader};
 use std::{
@@ -131,33 +131,52 @@ where
 
     // consume the rest, unless there was an error
     let ret = if ret.is_ok() {
-        (|| {
-            input_iter.rewind_buffer();
-            if let Some((_, line)) = input_iter.next() {
-                // There is remaining input: create a final split and copy remainder
-                split_writer.new_writer()?;
-                split_writer.writeln(&line?)?;
-                for (_, line) in input_iter {
-                    split_writer.writeln(&line?)?;
-                }
-                split_writer.finish_split()
-            } else if !repeats_forever {
-                // GNU semantics: even if no remaining input, create a final
-                // (possibly empty) split
-                split_writer.new_writer()?;
-                split_writer.finish_split()
-            } else {
-                Ok(())
-            }
-        })()
+        input_iter.rewind_buffer();
+        if let Some((_, line)) = input_iter.next() {
+            // There is remaining input: create a final split and copy remainder
+            split_writer.new_writer()?;
+            copy_remainder(&mut split_writer, line, input_iter)
+        } else if !repeats_forever {
+            // GNU semantics: even if no remaining input, create a final
+            // (possibly empty) split
+            split_writer.new_writer()?;
+            split_writer.finish_split()
+        } else {
+            Ok(())
+        }
     } else {
         ret
     };
+    // GNU still reports the bytes written to the split that was in progress
+    // when the failure happened.
+    if ret.is_err() && !split_writer.split_finished {
+        let _ = split_writer.finish_split();
+    }
+
     // delete files on error by default
     if ret.is_err() && !options.keep_files {
         split_writer.delete_all_splits()?;
     }
     ret
+}
+
+/// Copies the rest of the input into the split that was just created.
+///
+/// Errors are returned rather than propagated past [`csplit`], so that the
+/// split is still finished, and removed if it is empty and `-z` is given.
+fn copy_remainder<I>(
+    split_writer: &mut SplitWriter,
+    first_line: UResult<Vec<u8>>,
+    input_iter: InputSplitter<I>,
+) -> Result<(), CsplitError>
+where
+    I: Iterator<Item = (usize, UResult<Vec<u8>>)>,
+{
+    split_writer.writeln(&first_line?)?;
+    for (_, line) in input_iter {
+        split_writer.writeln(&line?)?;
+    }
+    split_writer.finish_split()
 }
 
 fn do_csplit<I>(
@@ -241,20 +260,8 @@ struct SplitWriter<'a> {
     size: usize,
     /// flag to indicate that no content should be written to a split
     dev_null: bool,
-}
-
-impl Drop for SplitWriter<'_> {
-    fn drop(&mut self) {
-        if self.options.elide_empty_files && self.size == 0 {
-            let file_name = self.options.split_name.get(self.counter);
-            // In the case of `echo a | csplit -z - %a%1`, the file
-            // `xx00` does not exist because the positive offset
-            // advanced past the end of the input. Since there is no
-            // file to remove in that case, `remove_file` would return
-            // an error, so we just ignore it.
-            let _ = remove_file(file_name);
-        }
-    }
+    /// whether the current split has already been accounted for
+    split_finished: bool,
 }
 
 impl SplitWriter<'_> {
@@ -265,6 +272,7 @@ impl SplitWriter<'_> {
             current_writer: None,
             size: 0,
             dev_null: false,
+            split_finished: true,
         }
     }
 
@@ -282,6 +290,7 @@ impl SplitWriter<'_> {
         self.counter += 1;
         self.size = 0;
         self.dev_null = false;
+        self.split_finished = false;
         Ok(())
     }
 
@@ -316,6 +325,7 @@ impl SplitWriter<'_> {
     ///
     /// Returns an error if flushing the writer fails.
     fn finish_split(&mut self) -> Result<(), CsplitError> {
+        self.split_finished = true;
         if !self.dev_null {
             // Flush the writer to ensure all data is written and errors are detected
             if let Some(ref mut writer) = self.current_writer {
@@ -327,6 +337,10 @@ impl SplitWriter<'_> {
             }
             if self.options.elide_empty_files && self.size == 0 {
                 self.counter -= 1;
+                // Remove the empty split now, while we know this run created it.
+                // Close it first, as an open file cannot be removed on Windows.
+                self.current_writer = None;
+                let _ = remove_file(self.options.split_name.get(self.counter));
             } else if !self.options.quiet {
                 writeln!(io::stdout(), "{}", self.size).map_err(CsplitError::IoError)?;
             }
@@ -359,7 +373,8 @@ impl SplitWriter<'_> {
     ///
     /// In addition to errors reading/writing from/to a file, if the line number
     /// `n` is greater than the total available lines, then a
-    /// [`CsplitError::LineOutOfRange`] error is returned.
+    /// [`CsplitError::LineOutOfRange`] error is returned. With `--suppress-matched`,
+    /// `n` may also be one past the last line, if this split read any lines.
     fn do_to_line<I>(
         &mut self,
         pattern_as_str: &str,
@@ -373,25 +388,25 @@ impl SplitWriter<'_> {
         input_iter.set_size_of_buffer(1);
 
         let mut ret = Err(CsplitError::LineOutOfRange(pattern_as_str.to_string()));
+        let mut last_ln = None;
         while let Some((ln, line)) = input_iter.next() {
             let line = line?;
-            match n.cmp(&(&ln + 1)) {
-                Ordering::Less | Ordering::Equal => {
-                    assert!(
-                        self.options.suppress_matched
-                            || input_iter.add_line_to_buffer(ln, line).is_none(),
-                        "the buffer is big enough to contain 1 line"
-                    );
-                    ret = Ok(());
-                    break;
-                }
-                Ordering::Greater => (),
+            last_ln = Some(ln);
+            if n <= ln + 1 {
+                assert!(
+                    self.options.suppress_matched
+                        || input_iter.add_line_to_buffer(ln, line).is_none(),
+                    "the buffer is big enough to contain 1 line"
+                );
+                ret = Ok(());
+                break;
             }
             self.writeln(&line)?;
-            if self.options.suppress_matched && ln.checked_add(2) == Some(n) {
-                // The suppressed boundary record may be just beyond EOF.
-                ret = Ok(());
-            }
+        }
+        // With --suppress-matched, a split that ends with the input right before
+        // line `n` is complete: line `n` would have been dropped anyway.
+        if self.options.suppress_matched && last_ln.is_some_and(|ln| ln + 2 == n) {
+            ret = Ok(());
         }
         self.finish_split()?;
         ret
@@ -429,9 +444,7 @@ impl SplitWriter<'_> {
 
             while let Some((ln, line)) = input_iter.next() {
                 let line = line?;
-                let l = line
-                    .strip_suffix(b"\r\n")
-                    .unwrap_or_else(|| line.strip_suffix(b"\n").unwrap_or(&line));
+                let l = line.strip_suffix(b"\n").unwrap_or(&line);
                 if regex.is_match(l) {
                     let mut next_line_suppress_matched = false;
                     match (self.options.suppress_matched, offset) {
@@ -480,13 +493,17 @@ impl SplitWriter<'_> {
             // The consequence is that the buffer may already be full with lines from a previous
             // split, which is taken care of when calling `shrink_buffer_to_size`.
             let offset_usize = offset.unsigned_abs() as usize;
+            // lines of the current split before the match; a negative offset may not go past them
+            let mut lines_in_split = input_iter.buffer_len();
             input_iter.set_size_of_buffer(offset_usize);
             while let Some((ln, line)) = input_iter.next() {
                 let line = line?;
-                let l = line
-                    .strip_suffix(b"\r\n")
-                    .unwrap_or_else(|| line.strip_suffix(b"\n").unwrap_or(&line));
+                let l = line.strip_suffix(b"\n").unwrap_or(&line);
                 if regex.is_match(l) {
+                    if offset_usize > lines_in_split {
+                        self.finish_split()?;
+                        return Err(CsplitError::LineOutOfRange(pattern_as_str.to_string()));
+                    }
                     for line in input_iter.shrink_buffer_to_size() {
                         self.writeln(&line)?;
                     }
@@ -505,11 +522,9 @@ impl SplitWriter<'_> {
                     }
 
                     self.finish_split()?;
-                    if input_iter.buffer_len() < offset_usize {
-                        return Err(CsplitError::LineOutOfRange(pattern_as_str.to_string()));
-                    }
                     return Ok(());
                 }
+                lines_in_split += 1;
                 if let Some(line) = input_iter.add_line_to_buffer(ln, line) {
                     self.writeln(&line)?;
                 }

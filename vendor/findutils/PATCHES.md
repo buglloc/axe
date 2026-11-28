@@ -31,6 +31,8 @@ provenance, not a local AXE edit. Archive SHA-256:
   benchmarks, and the unrelated `locate`, `updatedb`, and `xargs` targets; AXE
   owns workspace resolution and applet registration. Retain upstream's shared
   path-list helper for `-execdir`/`-okdir` validation.
+- Use the bundled coreutils release of `uucore` for common filesystem,
+  account, and localization APIs.
 
 ## Upstream coverage
 

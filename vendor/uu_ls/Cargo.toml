@@ -1,9 +1,9 @@
-# Vendored from uutils coreutils 0.12.0; upstream provenance is in .cargo_vcs_info.json.
+# Vendored from uutils coreutils 0.13.0; upstream provenance is in .cargo_vcs_info.json.
 [package]
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.89"
 name = "uu_ls"
-version = "0.12.0"
+version = "0.13.0"
 build = false
 autolib = false
 autobins = false
@@ -42,7 +42,7 @@ name = "ls"
 path = "src/main.rs"
 
 [dependencies.ansi-width]
-version = "0.1.0"
+version = "0.1.1"
 
 [dependencies.clap]
 version = "4.5"
@@ -74,14 +74,13 @@ version = "0.4.0"
 version = "2.0.3"
 
 [dependencies.uucore]
-version = "0.12.0"
+version = "0.13.0"
 features = [
     "colors",
     "entries",
     "format",
     "fs",
     "fsext",
-    "fsxattr",
     "i18n-collator",
     "parser-size",
     "parser-glob",
@@ -93,10 +92,13 @@ features = [
 [dependencies.uutils_term_grid]
 version = "0.8"
 
+[target.'cfg(any(target_os = "freebsd", target_os = "hurd", target_os = "linux", target_os = "macos", target_os = "netbsd"))'.dependencies.uucore]
+version = "0.13.0"
+features = ["fsxattr"]
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.selinux]
 version = "0.6"
 optional = true
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies.hostname]
 version = "0.4"
-

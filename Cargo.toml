@@ -13,9 +13,9 @@ members = [
 exclude = ["vendor"]
 
 [workspace.metadata.brush-fork]
-# Update all Brush crates together from this immutable upstream revision: the three
-# patched crates are vendored under `paths`, the unmodified crates are pinned
-# to the same revision through [patch.crates-io].
+# Update all Brush crates together from this immutable upstream revision.
+# Patched crates are vendored under `paths`; the others are pinned to the same
+# revision through [patch.crates-io].
 repository = "https://github.com/reubeno/brush"
 revision = "6a688f192455f65ece4cfd7dd26300d06804d5ae"
 brush-shell-version = "0.4.0"
@@ -25,7 +25,12 @@ brush-parser-version = "0.4.0"
 brush-interactive-version = "0.4.0"
 brush-coreutils-builtins-version = "0.1.0"
 brush-winnow-args-adapter-version = "0.1.0"
-paths = ["vendor/brush-shell", "vendor/brush-core", "vendor/brush-builtins"]
+paths = [
+    "vendor/brush-shell",
+    "vendor/brush-core",
+    "vendor/brush-builtins",
+    "vendor/brush-coreutils-builtins",
+]
 
 [workspace.package]
 version = "0.19.0"
@@ -90,7 +95,7 @@ brush-core = { path = "vendor/brush-core" }
 brush-builtins = { path = "vendor/brush-builtins" }
 brush-parser = { git = "https://github.com/reubeno/brush", rev = "6a688f192455f65ece4cfd7dd26300d06804d5ae" }
 brush-interactive = { git = "https://github.com/reubeno/brush", rev = "6a688f192455f65ece4cfd7dd26300d06804d5ae" }
-brush-coreutils-builtins = { git = "https://github.com/reubeno/brush", rev = "6a688f192455f65ece4cfd7dd26300d06804d5ae" }
+brush-coreutils-builtins = { path = "vendor/brush-coreutils-builtins" }
 brush-winnow-args-adapter = { git = "https://github.com/reubeno/brush", rev = "6a688f192455f65ece4cfd7dd26300d06804d5ae" }
 awk-rs = { path = "vendor/awk-rs" }
 diffutils = { path = "vendor/diffutils" }
@@ -108,7 +113,6 @@ procutils-watch = { path = "vendor/procutils-watch" }
 procutils-ps = { path = "vendor/procutils-ps" }
 uu_df = { path = "vendor/uu_df" }
 uu_base32 = { path = "vendor/uu_base32" }
-uu_comm = { path = "vendor/uu_comm" }
 uu_cp = { path = "vendor/uu_cp" }
 uu_csplit = { path = "vendor/uu_csplit" }
 uu_env = { path = "vendor/uu_env" }
@@ -122,7 +126,6 @@ uu_logname = { path = "vendor/uu_logname" }
 uu_ls = { path = "vendor/uu_ls" }
 uu_mkdir = { path = "vendor/uu_mkdir" }
 uu_mkfifo = { path = "vendor/uu_mkfifo" }
-uu_mknod = { path = "vendor/uu_mknod" }
 uu_more = { path = "vendor/uu_more" }
 uu_mv = { path = "vendor/uu_mv" }
 uu_paste = { path = "vendor/uu_paste" }
@@ -137,7 +140,6 @@ uu_stat = { path = "vendor/uu_stat" }
 uu_stty = { path = "vendor/uu_stty" }
 uu_tail = { path = "vendor/uu_tail" }
 uu_uniq = { path = "vendor/uu_uniq" }
-uu_unexpand = { path = "vendor/uu_unexpand" }
 uu_wc = { path = "vendor/uu_wc" }
 # uucore retains the complete pinned utility locale inventory.
 uucore = { path = "vendor/uucore" }
