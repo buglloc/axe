@@ -73,7 +73,8 @@ pub struct UnixSocket<'a> {
 
 impl UnixSocket<'_> {
     pub fn listening(&self) -> bool {
-        self.flags & 0x0001_0000 != 0 || self.state == 1
+        const SO_ACCEPTCON: u64 = 0x0001_0000;
+        self.flags & SO_ACCEPTCON != 0
     }
 }
 

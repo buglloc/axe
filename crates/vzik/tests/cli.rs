@@ -262,6 +262,51 @@ fn network_socket_owners_include_open_fd_numbers() {
 }
 
 #[test]
+fn network_listeners_require_listen_on_the_unix_socket() {
+    use nix::sys::socket::{
+        AddressFamily, Backlog, SockFlag, SockType, UnixAddr, bind, listen, socket,
+    };
+
+    let name = format!("vzik-listen-{}", std::process::id());
+    let socket = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .expect("create Unix stream socket");
+    let addr = UnixAddr::new_abstract(name.as_bytes()).expect("abstract Unix socket address");
+    bind(socket.as_raw_fd(), &addr).expect("bind Unix socket");
+    let expected_path = format!("@{name}");
+
+    let find_socket = |command| {
+        let output = vzik()
+            .args(["network", command, "--max-items", "32768"])
+            .output()
+            .expect("run network inventory");
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{:?}",
+            output.stderr
+        );
+        json_lines(&output.stdout).into_iter().find(|record| {
+            record["type"] == "data"
+                && record["data"]["protocol"] == "unix"
+                && record["data"]["path"] == expected_path
+        })
+    };
+
+    let bound = find_socket("sockets").expect("bound socket");
+    assert_eq!(bound["data"]["listening"], false);
+    assert!(find_socket("listeners").is_none());
+
+    listen(&socket, Backlog::new(1).expect("one pending connection")).expect("listen");
+    let listening = find_socket("listeners").expect("listening socket");
+    assert_eq!(listening["data"]["listening"], true);
+    assert_eq!(listening["data"]["inode"], bound["data"]["inode"]);
+}
+
+#[test]
 fn capability_discovery_separates_compact_index_from_detail() {
     let index = vzik().arg("capabilities").output().expect("run index");
     assert!(index.status.success());
