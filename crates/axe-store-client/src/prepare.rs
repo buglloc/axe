@@ -439,7 +439,9 @@ fn download_into(
         Ok(downloaded)
     })();
 
-    client.record_network_result(&result);
+    if !matches!(&result, Err(error) if error.stage == StoreStage::Storage) {
+        client.record_network_result(&result);
+    }
 
     match result {
         Ok(downloaded) => {
@@ -1598,6 +1600,61 @@ mod tests {
             crate::NetworkPolicy::Offline,
         )
         .expect("build client")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_download_write_failure_does_not_delay_another_destination() {
+        use axe_artifact::Artifact;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind object server");
+        let url = format!("http://{}/", listener.local_addr().expect("object address"));
+        let mut config =
+            client_for_signer(&ed25519_dalek::SigningKey::from_bytes(&[17; 32])).config;
+        config.public_base_url = url;
+        let mut client = Client::new(config, crate::NetworkPolicy::Online).expect("build client");
+        client.storage_roots_override = Some(Vec::new());
+        let resolved = ResolvedTool {
+            name: "fixture".into(),
+            version: "1.0.0".into(),
+            target: axe_artifact::Target::detect().expect("supported target"),
+            artifact: Artifact {
+                kind: ArtifactKind::SingleBinary,
+                object_sha256: Digest::of(b"object"),
+                compressed_size: 6,
+                unpacked_size: 1,
+                unpacked_sha256: Digest::of(b"x"),
+                fully_static: false,
+            },
+        };
+        struct IgnoreProgress;
+        impl ProgressReporter for IgnoreProgress {
+            fn report(&mut self, _: DownloadEvent<'_>) {}
+        }
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept object request");
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).expect("read object request");
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nobject")
+                    .expect("send object response");
+            }
+        });
+        let mut full = File::options().write(true).open("/dev/full").expect("open /dev/full");
+        let error = download_into(&client, &resolved, &mut full, &mut IgnoreProgress)
+            .expect_err("/dev/full must fail writes");
+        assert_eq!((error.stage, error.class), (StoreStage::Storage, FailureClass::Transient));
+        let mut memory = create_memfd("axe-test-object", false).expect("create fallback memfd");
+        download_into(&client, &resolved, &mut memory, &mut IgnoreProgress)
+            .expect("retry into fallback destination");
+        server.join().expect("join object server");
+        memory.rewind().expect("rewind downloaded object");
+        let mut body = Vec::new();
+        memory.read_to_end(&mut body).expect("read downloaded object");
+        assert_eq!(body, b"object");
     }
 
     #[test]
