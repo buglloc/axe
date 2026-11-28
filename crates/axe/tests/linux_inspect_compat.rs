@@ -73,8 +73,10 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
     let scratch = Scratch::new();
     let held = scratch.file("held", b"held open\n");
     let hardlink = scratch.0.join("hardlink");
+    let byte_path = scratch.0.join(OsString::from_vec(b"held-\xff".to_vec()));
     let symbolic = scratch.0.join("symbolic");
     fs::hard_link(&held, &hardlink).unwrap();
+    fs::hard_link(&held, &byte_path).unwrap();
     symlink(&held, &symbolic).unwrap();
     let file = File::open(&held).unwrap();
     let pid = std::process::id().to_string();
@@ -84,7 +86,7 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
     for row in rows {
         assert_eq!(row.split_whitespace().nth(1), Some(pid.as_str()), "{row}");
     }
-    for path in [&held, &hardlink, &symbolic] {
+    for path in [&held, &hardlink, &symbolic, &byte_path] {
         let output = axe("lsof", &["-t", "-a", "-p", &pid], &[path]);
         assert_eq!(success(&output), format!("{pid}\n"));
         let output = axe("lsof", &["-t", "-p", "4294967295"], &[path]);

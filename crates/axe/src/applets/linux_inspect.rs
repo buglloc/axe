@@ -1127,7 +1127,10 @@ pub fn lsof(args: Vec<OsString>) -> i32 {
 }
 
 fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
-    let values = utf8_args(args)?;
+    fn text(value: &OsStr) -> Result<&str, String> {
+        value.to_str().ok_or_else(|| "option requires UTF-8".into())
+    }
+
     let names = NameDatabase::load();
     let mut pids = BTreeSet::new();
     let mut user_filter = BTreeSet::new();
@@ -1142,13 +1145,31 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
     let mut recursive_directories = Vec::new();
     let mut directories = Vec::new();
     let mut networks = Vec::new();
-    let mut iter = values.into_iter().skip(1).peekable();
-    while let Some(value) = iter.next() {
-        match value.as_str() {
-            "-p" => parse_pid_list(&iter.next().ok_or("-p requires a PID")?, &mut pids)?,
-            "-c" => command_filters.push(iter.next().ok_or("-c requires a command")?),
+    let mut iter = args.iter().skip(1).map(OsString::as_os_str).peekable();
+    while let Some(arg) = iter.next() {
+        let bytes = arg.as_bytes();
+        if !matches!(bytes.first(), Some(b'-' | b'+')) {
+            paths.push(arg);
+            continue;
+        }
+        if bytes.starts_with(b"+D") || bytes.starts_with(b"+d") {
+            let directory = if bytes.len() == 2 {
+                iter.next().ok_or("directory selector requires a path")?
+            } else {
+                OsStr::from_bytes(&bytes[2..])
+            };
+            if bytes[1] == b'D' {
+                recursive_directories.push(directory);
+            } else {
+                directories.push(directory);
+            }
+            continue;
+        }
+        match text(arg)? {
+            "-p" => parse_pid_list(text(iter.next().ok_or("-p requires a PID")?)?, &mut pids)?,
+            "-c" => command_filters.push(iter.next().ok_or("-c requires a command")?.as_bytes()),
             "-u" => parse_user_list(
-                &iter.next().ok_or("-u requires a user")?,
+                text(iter.next().ok_or("-u requires a user")?)?,
                 &names,
                 &mut user_filter,
             )?,
@@ -1159,25 +1180,21 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             "-F" => {
                 let list = if iter
                     .peek()
-                    .is_some_and(|value| !value.starts_with('-') && !value.starts_with('+'))
+                    .is_some_and(|arg| !matches!(arg.as_bytes().first(), Some(b'-' | b'+')))
                 {
-                    iter.next().unwrap_or_default()
+                    text(iter.next().expect("peeked field list"))?
                 } else {
-                    String::new()
+                    ""
                 };
-                fields = Some(OpenFields::parse(&list)?);
+                fields = Some(OpenFields::parse(list)?);
             }
             "-i" => networks.push(NetworkFilter::default()),
             "--" => {
                 paths.extend(iter);
                 break;
             }
-            "+D" => recursive_directories.push(iter.next().ok_or("+D requires a directory")?),
-            "+d" => directories.push(iter.next().ok_or("+d requires a directory")?),
             "+c" => {
-                command_width = iter
-                    .next()
-                    .ok_or("+c requires a width")?
+                command_width = text(iter.next().ok_or("+c requires a width")?)?
                     .parse()
                     .map_err(|_| "invalid +c width")?;
             }
@@ -1191,7 +1208,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
                 parse_pid_list(&value[2..], &mut pids)?;
             }
             value if value.starts_with("-c") && value.len() > 2 => {
-                command_filters.push(value[2..].to_owned());
+                command_filters.push(&value.as_bytes()[2..]);
             }
             value if value.starts_with("-u") && value.len() > 2 => {
                 parse_user_list(&value[2..], &names, &mut user_filter)?;
@@ -1201,12 +1218,6 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             }
             value if value.starts_with("-i") => {
                 networks.push(parse_network_filter(&value[2..], &names)?);
-            }
-            value if value.starts_with("+D") && value.len() > 2 => {
-                recursive_directories.push(value[2..].to_owned());
-            }
-            value if value.starts_with("+d") && value.len() > 2 => {
-                directories.push(value[2..].to_owned());
             }
             value if value.starts_with("+c") && value.len() > 2 => {
                 command_width = value[2..].parse().map_err(|_| "invalid +c width")?;
@@ -1228,10 +1239,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
                     }
                 }
             }
-            value if value.starts_with('-') || value.starts_with('+') => {
-                return Err(format!("unsupported option '{value}'"));
-            }
-            _ => paths.push(value),
+            value => return Err(format!("unsupported option '{value}'")),
         }
     }
 
@@ -1271,7 +1279,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
         let pid_match = pids.contains(&pid);
         let command_match = command_filters
             .iter()
-            .any(|filter| command.starts_with(filter.as_bytes()));
+            .any(|filter| command.starts_with(filter));
         let user_match = user_filter.contains(&uid);
         let process_selected = if and_selection {
             (pids.is_empty() || pid_match)
