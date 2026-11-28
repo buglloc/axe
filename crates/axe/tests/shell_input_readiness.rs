@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd as _;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -42,30 +42,7 @@ fn read_and_mapfile_wait_for_nonblocking_input() {
         writer.write_all(b"alpha\nbeta\n").unwrap();
         drop(writer);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut status = 0;
-        // SAFETY: the zero representation is valid for all fields of libc::rusage.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let pid = i32::try_from(child.id()).unwrap();
-        loop {
-            // SAFETY: both output pointers refer to writable data of the expected libc types.
-            let result = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
-            if result == pid {
-                break;
-            }
-            if result == -1 || Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("{command} did not finish after receiving input");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-        let cpu = Duration::from_secs(
-            u64::try_from(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).unwrap(),
-        ) + Duration::from_micros(
-            u64::try_from(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).unwrap(),
-        );
+        let cpu = wait_for_cpu_usage(child);
         assert!(
             cpu < Duration::from_millis(225),
             "{command} used {cpu:?} of CPU while waiting"
@@ -74,4 +51,30 @@ fn read_and_mapfile_wait_for_nonblocking_input() {
         stdout.read_to_string(&mut actual).unwrap();
         assert_eq!(actual, output);
     }
+}
+
+fn wait_for_cpu_usage(mut child: Child) -> Duration {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut status = 0;
+    // SAFETY: the zero representation is valid for all fields of libc::rusage.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let pid = i32::try_from(child.id()).unwrap();
+    loop {
+        // SAFETY: wait4 reaps our child and writes to live output arguments.
+        let result = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+        if result == pid {
+            break;
+        }
+        if result == -1 || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child {pid} did not finish after receiving input");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    Duration::from_secs(u64::try_from(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).unwrap())
+        + Duration::from_micros(
+            u64::try_from(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).unwrap(),
+        )
 }
