@@ -213,6 +213,9 @@ _store-run *args:
             exit 2
             ;;
     esac
+    if [[ "${1:-}" == sync ]]; then
+        run_extra+=(-v "{{edition_root}}/store:/snapshot")
+    fi
     exec ${CONTAINER_RUNTIME:-podman} run --rm --init --network=host "${run_extra[@]}" -v {{store_volume}}:/nix -v "{{store_output}}:/output" -v "{{edition_root}}/config:/workspace/config:ro" -v "{{edition_root}}/keys/store:/workspace/keys/store:ro" -v "{{edition_root}}/store/trusted:/workspace/store/trusted:ro" -v "{{store_flake}}:/flake:ro" {{store_image}} "$@"
 
 keyscan-nix-builders:
@@ -256,8 +259,7 @@ store-diagnose-upload *args: store-image
     exec ${CONTAINER_RUNTIME:-podman} run --rm --init --network=host -v "{{edition_root}}/config:/workspace/config:ro" -v "{{edition_root}}/keys/store:/workspace/keys/store:ro" {{store_image}} diagnose-upload "$@"
 
 _sync-store-snapshot: store-bootstrap store-image _store-volume
-    removal=(); if [[ ${AXE_STORE_ALLOW_TARGET_REMOVAL:-0} == 1 ]]; then removal+=(--allow-target-removal); fi; just _store-run sync --flake /flake --output /output/dist "${removal[@]}"
-    snapshot="{{edition_root}}/store/bootstrap-index.cbor.zst"; staged="{{store_output}}/dist/index.cbor.zst"; test -s "$staged" || { echo "Store sync did not produce signed Index: $staged" >&2; exit 1; }; mkdir -p "$(dirname "$snapshot")"; tmp=$(mktemp "$snapshot.XXXXXX"); trap 'rm -f "$tmp"' EXIT; cp "$staged" "$tmp"; mv -f "$tmp" "$snapshot"; trap - EXIT
+    removal=(); if [[ ${AXE_STORE_ALLOW_TARGET_REMOVAL:-0} == 1 ]]; then removal+=(--allow-target-removal); fi; just _store-run sync --flake /flake --output /output/dist --snapshot /snapshot/bootstrap-index.cbor.zst "${removal[@]}"
 
 store-sync: _sync-store-snapshot
 

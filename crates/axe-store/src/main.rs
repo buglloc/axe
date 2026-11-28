@@ -149,6 +149,8 @@ struct SyncArgs {
     directory: Option<PathBuf>,
     #[arg(long)]
     allow_target_removal: bool,
+    #[arg(long, help = "Save the exact signed Index after a successful publish")]
+    snapshot: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -223,7 +225,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Publish(args) => {
             let _lock = lock_snapshot(&args.input, SnapshotAccess::Read)?;
-            let generation = run_publish(&workspace, &cli.config, &args)?;
+            let generation = run_publish(&workspace, &cli.config, &args, None)?;
             println!("published Index generation {generation}");
         }
         Command::DiagnoseUpload(args) => {
@@ -303,7 +305,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 directory: args.directory,
                 allow_target_removal: args.allow_target_removal,
             };
-            let generation = run_publish(&workspace, &cli.config, &publish_args)?;
+            let generation = run_publish(
+                &workspace,
+                &cli.config,
+                &publish_args,
+                args.snapshot.as_deref(),
+            )?;
             println!("published Index generation {generation}");
         }
     }
@@ -327,7 +334,12 @@ fn run_build(workspace: &Path, args: &BuildArgs) -> Result<std::fs::File, String
     Ok(lock)
 }
 
-fn run_publish(workspace: &Path, config: &Path, args: &PublishArgs) -> Result<u64, String> {
+fn run_publish(
+    workspace: &Path,
+    config: &Path,
+    args: &PublishArgs,
+    snapshot: Option<&Path>,
+) -> Result<u64, String> {
     publish(&PublishOptions {
         workspace,
         input: &args.input,
@@ -335,5 +347,6 @@ fn run_publish(workspace: &Path, config: &Path, args: &PublishArgs) -> Result<u6
         directory: args.directory.as_deref(),
         config,
         allow_target_removal: args.allow_target_removal,
+        snapshot,
     })
 }

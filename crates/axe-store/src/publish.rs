@@ -31,6 +31,7 @@ pub struct PublishOptions<'a> {
     pub directory: Option<&'a Path>,
     pub config: &'a Path,
     pub allow_target_removal: bool,
+    pub snapshot: Option<&'a Path>,
 }
 
 pub struct DiagnoseUploadOptions<'a> {
@@ -272,6 +273,10 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
         files: manifests,
         objects: mut required,
     } = read_staged_manifests(options.input, &staged_index, &trusted)?;
+    let mut snapshot = options
+        .snapshot
+        .map(PendingIndexSnapshot::new)
+        .transpose()?;
 
     eprintln!("axe-store: publish: reading current remote Index");
     let remote = sink.get("index.cbor.zst")?;
@@ -357,11 +362,83 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
     let signed = sign_document(&index, &signing).map_err(|error| format!("sign Index: {error}"))?;
     let compressed = zstd::stream::encode_all(signed.as_slice(), 9)
         .map_err(|error| format!("compress Index: {error}"))?;
+    if let Some(snapshot) = &mut snapshot {
+        snapshot.write(&compressed)?;
+    }
 
     eprintln!("axe-store: publish: committing Index generation {generation}");
     sink.compare_and_swap_index(&compressed, etag.as_deref())?;
     eprintln!("axe-store: publish: Index generation {generation} committed");
+    if let Some(snapshot) = snapshot {
+        snapshot.install()?;
+    }
     Ok(generation)
+}
+
+struct PendingIndexSnapshot<'a> {
+    path: &'a Path,
+    parent: File,
+    temporary: tempfile::NamedTempFile,
+    _lock: File,
+}
+
+impl<'a> PendingIndexSnapshot<'a> {
+    fn new(path: &'a Path) -> Result<Self, String> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let prepare = || -> io::Result<Self> {
+            fs::create_dir_all(parent)?;
+            let lock = File::options()
+                .create(true)
+                .append(true)
+                .open(parent.join(".axe-store-snapshot.lock"))?;
+            lock.lock()?;
+            if path.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "snapshot destination must be a file",
+                ));
+            }
+
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".axe-store-snapshot-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                builder.permissions(fs::Permissions::from_mode(0o644));
+            }
+            Ok(Self {
+                path,
+                parent: File::open(parent)?,
+                temporary: builder.tempfile_in(parent)?,
+                _lock: lock,
+            })
+        };
+        prepare().map_err(|error| format!("prepare snapshot {}: {error}", path.display()))
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.temporary
+            .write_all(bytes)
+            .and_then(|()| self.temporary.as_file().sync_all())
+            .map_err(|error| format!("write snapshot {}: {error}", self.path.display()))
+    }
+
+    fn install(self) -> Result<(), String> {
+        let path = self.path;
+        self.temporary.persist(path).map_err(|error| {
+            format!(
+                "install committed snapshot {}: {}",
+                path.display(),
+                error.error
+            )
+        })?;
+        self.parent
+            .sync_all()
+            .map_err(|error| format!("sync committed snapshot {}: {error}", path.display()))
+    }
 }
 
 struct StagedManifests {
@@ -1232,7 +1309,12 @@ impl S3Sink {
         }
     }
 
-    fn multipart_object_exists(&self, key: &str, size: u64, digest: Digest) -> Result<bool, String> {
+    fn multipart_object_exists(
+        &self,
+        key: &str,
+        size: u64,
+        digest: Digest,
+    ) -> Result<bool, String> {
         match self.remote_digest_matches(key, size, digest)? {
             Some(true) => Ok(true),
             Some(false) => Err(format!(
@@ -1903,7 +1985,8 @@ mod tests {
         let workspace = TempWorkspace::new(&signing);
         let part_size = usize::try_from(S3_MULTIPART_MIN_PART_BYTES).unwrap();
         let object = vec![0x5a; part_size + 1];
-        let (input, _, _) = stage_test_index_with_object(&workspace.0, &signing, "stage", 1, &object);
+        let (input, _, _) =
+            stage_test_index_with_object(&workspace.0, &signing, "stage", 1, &object);
         let key = Digest::of(&object).object_path();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1951,6 +2034,7 @@ mod tests {
             directory: None,
             config: Path::new("unused"),
             allow_target_removal: false,
+            snapshot: None,
         };
         let error =
             publish_to(&options, &mut sink(endpoint)).expect_err("missing object forbids commit");
@@ -2029,7 +2113,8 @@ mod tests {
 
         let mut sink = sink(endpoint);
         let input = fs::read(&file).unwrap();
-        sink.put_immutable(&key, &input).expect("reuse exact object");
+        sink.put_immutable(&key, &input)
+            .expect("reuse exact object");
         sink.put_file_immutable(&key, &file, digest, IMMUTABLE_CACHE)
             .expect("reuse exact release file");
         let different = vec![0x55; input.len()];
@@ -2247,6 +2332,7 @@ mod tests {
             directory: None,
             config: Path::new("unused"),
             allow_target_removal: false,
+            snapshot: None,
         };
 
         fs::write(&path, b"tampered").expect("corrupt signed manifest");
@@ -2306,6 +2392,7 @@ mod tests {
             directory: None,
             config: Path::new("unused"),
             allow_target_removal: false,
+            snapshot: None,
         };
         let mut sink = DirectorySink::new(&workspace.0.join("published"), "tools").unwrap();
         publish_to(&options(&initial), &mut sink).expect("publish initial Index");
@@ -2376,26 +2463,33 @@ mod tests {
         let (winner, winning_index, winning_bytes) =
             stage_test_index(&workspace.0, &signing, "winner", 2);
         let (loser, losing_index, _) = stage_test_index(&workspace.0, &signing, "loser", 3);
-        let options = |input| PublishOptions {
+        let snapshot = workspace.0.join("bootstrap-index.cbor.zst");
+        let options = |input, snapshot| PublishOptions {
             workspace: &workspace.0,
             input,
             backend: Backend::Directory,
             directory: None,
             config: Path::new("unused"),
             allow_target_removal: false,
+            snapshot,
         };
         let mut sink = DirectorySink::new(&workspace.0.join("published"), "tools").unwrap();
-        assert_eq!(publish_to(&options(&first), &mut sink).unwrap(), 1);
+        assert_eq!(
+            publish_to(&options(&first, Some(&snapshot)), &mut sink).unwrap(),
+            1
+        );
+        let initial_snapshot = fs::read(&snapshot).expect("saved first committed Index");
         let mut race = RacingSink {
             inner: sink,
-            winner: options(&winner),
+            winner: options(&winner, None),
         };
 
         assert!(
-            publish_to(&options(&loser), &mut race)
+            publish_to(&options(&loser, Some(&snapshot)), &mut race)
                 .unwrap_err()
                 .contains("Index changed concurrently")
         );
+        assert_eq!(fs::read(&snapshot).unwrap(), initial_snapshot);
 
         let mut trusted = TrustedKeys::new();
         trusted.insert(signing.verifying_key());
@@ -2430,6 +2524,16 @@ mod tests {
             .validate_index_identity("tool", &published.tools["tool"])
             .expect("winner Index references winner's manifest");
         assert_eq!(manifest.channels["stable"], "1.0.2");
+
+        let mut sink = race.inner;
+        assert_eq!(
+            publish_to(&options(&winner, Some(&snapshot)), &mut sink).unwrap(),
+            3
+        );
+        let committed = fs::read(&snapshot).expect("saved committed Index");
+        assert_eq!(committed, fs::read(sink.path("index.cbor.zst")).unwrap());
+        assert_eq!(decode_index(&committed, &trusted).unwrap().generation, 3);
+        assert_ne!(committed, fs::read(winner.join("index.cbor.zst")).unwrap());
     }
 
     #[test]
