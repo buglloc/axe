@@ -241,6 +241,8 @@ empty regular files as `inode/x-empty` and empty stdin as
 `strings` adds JSON output but does not support `strings --unicode`.
 Wide `strings` encodings use printable ASCII units; `-w` also preserves
 whitespace controls, including vertical tabs.
+For single-byte plain text on stdin, `strings` streams each run once it reaches
+the requested minimum length; JSON output buffers a complete string per record.
 
 Base32/Base64 decoders ignore line feeds, but carriage returns require
 `--ignore-garbage`. `basenc --base64url -d` accepts unpadded final groups.

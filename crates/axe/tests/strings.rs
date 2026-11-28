@@ -65,6 +65,49 @@ fn stdin_strings_cross_read_boundaries() {
     assert_eq!(output.stdout, b"  65534 boundary\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn text_stdin_emits_before_the_run_ends() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
+        .args(["strings", "-n5", "-td"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let (finish, hold_open) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(&[b'x'; 128 * 1024]).unwrap();
+        let _ = hold_open.recv();
+    });
+    let mut prefix = [0; 9];
+    let first = reader.read_exact(&mut prefix);
+    drop(finish);
+    if first.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    first.unwrap();
+    assert_eq!(&prefix, b"      0 x");
+    let mut rest = vec![0; 128 * 1024 - 1];
+    reader.read_exact(&mut rest).unwrap();
+    assert!(rest.iter().all(|&byte| byte == b'x'));
+    let mut terminator = Vec::new();
+    reader.read_to_end(&mut terminator).unwrap();
+    assert_eq!(terminator, b"\n");
+    assert!(child.wait().unwrap().success());
+    writer.join().unwrap();
+}
+
 #[test]
 fn gnu_prefix_offset_length_separator_and_parallel_order_are_compatible() {
     let scratch = Scratch::new("gnu-options");

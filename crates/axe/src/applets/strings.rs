@@ -375,9 +375,11 @@ fn scan_single_byte_reader(
         options,
     };
     let mut input = [0; 64 * 1024];
-    let mut run = Vec::with_capacity(256);
+    // JSON needs the whole value; plain text needs only a prefix shorter than -n.
+    let mut pending = Vec::new();
+    let mut printing = false;
     let mut offset = 0u64;
-    let mut run_start = 0u64;
+    let display = |byte| is_display_byte(byte, eight_bit, options.include_all_whitespace);
 
     loop {
         let read = match reader.read(&mut input) {
@@ -387,24 +389,40 @@ fn scan_single_byte_reader(
             Err(error) => return Err(RunError::Input(error.to_string())),
         };
 
-        for byte in &input[..read] {
-            if is_display_byte(*byte, eight_bit, options.include_all_whitespace) {
-                if run.is_empty() {
-                    run_start = offset;
-                }
-                run.push(*byte);
+        for part in input[..read].split_inclusive(|&byte| !display(byte)) {
+            let terminated = !display(part[part.len() - 1]);
+            let bytes = &part[..part.len() - usize::from(terminated)];
+            if printing {
+                emitter.output.write_all(bytes).map_err(RunError::Output)?;
+            } else if !options.json && bytes.len() >= options.minimum - pending.len() {
+                emitter.prefix(offset - pending.len() as u64)?;
+                emitter
+                    .output
+                    .write_all(&pending)
+                    .map_err(RunError::Output)?;
+                emitter.output.write_all(bytes).map_err(RunError::Output)?;
+                pending.clear();
+                printing = true;
             } else {
-                if run.len() >= options.minimum {
-                    emitter.emit(run_start, &run)?;
-                }
-                run.clear();
+                pending.extend_from_slice(bytes);
             }
-            offset += 1;
+            offset += part.len() as u64;
+            if terminated {
+                if printing {
+                    emitter.separator()?;
+                    printing = false;
+                } else if pending.len() >= options.minimum {
+                    emitter.emit(offset - 1 - pending.len() as u64, &pending)?;
+                }
+                pending.clear();
+            }
         }
     }
 
-    if run.len() >= options.minimum {
-        emitter.emit(run_start, &run)?;
+    if printing {
+        emitter.separator()?;
+    } else if pending.len() >= options.minimum {
+        emitter.emit(offset - pending.len() as u64, &pending)?;
     }
     Ok(())
 }
@@ -965,23 +983,31 @@ impl<W: Write> Emitter<'_, W> {
             serde_json::to_writer(&mut self.output, &record)
                 .map_err(|error| RunError::Output(io::Error::other(error)))?;
         } else {
-            if self.options.print_file_name {
-                self.output
-                    .write_all(self.label.as_encoded_bytes())
-                    .and_then(|()| self.output.write_all(b": "))
-                    .map_err(RunError::Output)?;
-            }
-            if let Some(radix) = self.options.radix {
-                match radix {
-                    Radix::Octal => write!(self.output, "{offset:7o} "),
-                    Radix::Decimal => write!(self.output, "{offset:7} "),
-                    Radix::Hexadecimal => write!(self.output, "{offset:7x} "),
-                }
-                .map_err(RunError::Output)?;
-            }
+            self.prefix(offset)?;
             self.output.write_all(value).map_err(RunError::Output)?;
         }
+        self.separator()
+    }
 
+    fn prefix(&mut self, offset: u64) -> Result<(), RunError> {
+        if self.options.print_file_name {
+            self.output
+                .write_all(self.label.as_encoded_bytes())
+                .and_then(|()| self.output.write_all(b": "))
+                .map_err(RunError::Output)?;
+        }
+        if let Some(radix) = self.options.radix {
+            match radix {
+                Radix::Octal => write!(self.output, "{offset:7o} "),
+                Radix::Decimal => write!(self.output, "{offset:7} "),
+                Radix::Hexadecimal => write!(self.output, "{offset:7x} "),
+            }
+            .map_err(RunError::Output)?;
+        }
+        Ok(())
+    }
+
+    fn separator(&mut self) -> Result<(), RunError> {
         self.output
             .write_all(&self.options.separator)
             .map_err(RunError::Output)
