@@ -270,11 +270,14 @@ async fn serve(
 }
 
 // Keep the deadline across select! iterations so unrelated work cannot skip the delay.
-async fn accept_tcp<T>(
+async fn accept_tcp<T, F>(
     retry_at: &mut Option<Instant>,
     listener: &str,
-    mut accept: impl AsyncFnMut() -> io::Result<T>,
-) -> T {
+    mut accept: impl FnMut() -> F,
+) -> T
+where
+    F: Future<Output = io::Result<T>>,
+{
     loop {
         if let Some(deadline) = *retry_at {
             tokio::time::sleep_until(deadline).await;
@@ -775,7 +778,7 @@ mod tests {
         let (mut active, _) = listener.accept().await.unwrap();
         let mut retry_at = None;
         let calls = std::cell::Cell::new(0);
-        let mut accept = async || {
+        let mut accept = || async {
             let attempts = calls.get();
             calls.set(attempts + 1);
             if attempts == 0 {
@@ -785,7 +788,8 @@ mod tests {
             }
         };
         for _ in 0..2 {
-            let mut attempt = std::pin::pin!(accept_tcp(&mut retry_at, "test listener", &mut accept));
+            let mut attempt =
+                std::pin::pin!(accept_tcp(&mut retry_at, "test listener", &mut accept));
             poll_fn(|context| {
                 assert!(attempt.as_mut().poll(context).is_pending());
                 Poll::Ready(())
