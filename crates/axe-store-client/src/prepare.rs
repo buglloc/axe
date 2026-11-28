@@ -1639,21 +1639,31 @@ mod tests {
                 let mut request = [0; 2048];
                 let _ = stream.read(&mut request).expect("read object request");
                 stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nobject")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nobject",
+                    )
                     .expect("send object response");
             }
         });
-        let mut full = File::options().write(true).open("/dev/full").expect("open /dev/full");
+        let mut full = File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
         let error = download_into(&client, &resolved, &mut full, &mut IgnoreProgress)
             .expect_err("/dev/full must fail writes");
-        assert_eq!((error.stage, error.class), (StoreStage::Storage, FailureClass::Transient));
+        assert_eq!(
+            (error.stage, error.class),
+            (StoreStage::Storage, FailureClass::Transient)
+        );
         let mut memory = create_memfd("axe-test-object", false).expect("create fallback memfd");
         download_into(&client, &resolved, &mut memory, &mut IgnoreProgress)
             .expect("retry into fallback destination");
         server.join().expect("join object server");
         memory.rewind().expect("rewind downloaded object");
         let mut body = Vec::new();
-        memory.read_to_end(&mut body).expect("read downloaded object");
+        memory
+            .read_to_end(&mut body)
+            .expect("read downloaded object");
         assert_eq!(body, b"object");
     }
 

@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 fn read_and_mapfile_wait_for_nonblocking_input() {
     for (command, output) in [
         ("IFS= read -r line; printf '%s\\n' \"$line\"", "alpha\n"),
-        ("mapfile -t lines; printf '%s\\n' \"${lines[@]}\"", "alpha\nbeta\n"),
+        (
+            "mapfile -t lines; printf '%s\\n' \"${lines[@]}\"",
+            "alpha\nbeta\n",
+        ),
     ] {
         let (reader, mut writer) = std::io::pipe().expect("create input pipe");
         let fd = reader.as_raw_fd();
@@ -17,7 +20,10 @@ fn read_and_mapfile_wait_for_nonblocking_input() {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         assert_ne!(flags, -1);
         // SAFETY: fd remains live; the flags are the existing flags plus O_NONBLOCK.
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
 
         let script = format!("printf 'ready\\n'; {command}");
         let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
@@ -55,9 +61,15 @@ fn read_and_mapfile_wait_for_nonblocking_input() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
-        let cpu = Duration::from_secs(u64::try_from(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).unwrap())
-            + Duration::from_micros(u64::try_from(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).unwrap());
-        assert!(cpu < Duration::from_millis(225), "{command} used {cpu:?} of CPU while waiting");
+        let cpu = Duration::from_secs(
+            u64::try_from(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec).unwrap(),
+        ) + Duration::from_micros(
+            u64::try_from(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec).unwrap(),
+        );
+        assert!(
+            cpu < Duration::from_millis(225),
+            "{command} used {cpu:?} of CPU while waiting"
+        );
         let mut actual = String::new();
         stdout.read_to_string(&mut actual).unwrap();
         assert_eq!(actual, output);

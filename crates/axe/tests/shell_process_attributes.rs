@@ -50,12 +50,14 @@ printf 'parent:%s\n' "$AXE_TEST_EXEC_ENV"
 #[test]
 fn top_level_exec_keeps_the_pid_and_applies_launch_attributes() {
     let output = shell()
-        .arg(r#"
+        .arg(
+            r#"
         printf '%s\n' "$$"
         umask 077
         ulimit -S -n 64 || exit 1
         exec /bin/sh -c 'printf "%s\n" "$$"; umask; ulimit -S -n'
-        "#)
+        "#,
+        )
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -74,7 +76,8 @@ fn mask_and_limits_are_inherited_without_leaking_from_subshells() {
     fs::create_dir(&root.0).unwrap();
     let output = shell()
         .current_dir(&root.0)
-        .arg(r#"
+        .arg(
+            r#"
 umask 077
 ulimit -S -n 64 || exit 1
 : > parent-redirection
@@ -93,7 +96,8 @@ umask
 ulimit -S -n
 /bin/sh -c 'umask; ulimit -S -n'
 : > parent-after
-"#)
+"#,
+        )
         .output()
         .unwrap();
     assert_output(&output, b"0002\n48\n48\n0077\n64\n0077\n64\n");
@@ -108,7 +112,10 @@ ulimit -S -n
         ("child-append", 0o664),
         ("child-readwrite", 0o664),
     ] {
-        let mode = fs::metadata(root.0.join(filename)).unwrap().permissions().mode();
+        let mode = fs::metadata(root.0.join(filename))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, expected, "{filename}");
     }
 }

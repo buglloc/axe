@@ -690,7 +690,10 @@ impl Client {
         }
     }
 
-    fn refresh_index_snapshot(&self, snapshot: &mut Option<IndexSnapshot>) -> Result<(), StoreError> {
+    fn refresh_index_snapshot(
+        &self,
+        snapshot: &mut Option<IndexSnapshot>,
+    ) -> Result<(), StoreError> {
         let etag = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.freshness.etag.as_deref());
@@ -768,7 +771,8 @@ impl Client {
             .truncate(false)
             .open(&lock_path)
             .map_err(|error| storage_error(&lock_path, error))?;
-        lock.lock().map_err(|error| storage_error(&lock_path, error))?;
+        lock.lock()
+            .map_err(|error| storage_error(&lock_path, error))?;
 
         let directory = self.metadata_path(root).join("index");
         if let Ok(Some(current)) = self.read_cached_index(&directory)
@@ -1291,7 +1295,10 @@ fn read_index_snapshot(
 
 fn write_index_snapshot(directory: &Path, snapshot: &IndexSnapshot) -> Result<(), StoreError> {
     let state = encode_metadata_state(&snapshot.freshness)?;
-    write_atomic(&directory.join("snapshot"), &[&state, b"\n", &snapshot.bytes])
+    write_atomic(
+        &directory.join("snapshot"),
+        &[&state, b"\n", &snapshot.bytes],
+    )
 }
 
 fn write_metadata(directory: &Path, bytes: &[u8], state: &MetadataState) -> Result<(), StoreError> {
@@ -1902,13 +1909,15 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     fn index_bytes(index: &StoreIndex) -> Vec<u8> {
-        let signed = sign_document(index, &SigningKey::from_bytes(&[17; 32]))
-            .expect("sign fixture Index");
+        let signed =
+            sign_document(index, &SigningKey::from_bytes(&[17; 32])).expect("sign fixture Index");
         zstd::stream::encode_all(signed.as_slice(), 3).expect("compress fixture Index")
     }
 
     fn index_request(listener: &TcpListener) -> (TcpStream, String) {
-        listener.set_nonblocking(true).expect("set listener nonblocking");
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut stream = loop {
             match listener.accept() {
@@ -1946,13 +1955,15 @@ mod tests {
             bytes.len()
         )
         .expect("write loopback response headers");
-        stream.write_all(bytes).expect("write loopback response body");
+        stream
+            .write_all(bytes)
+            .expect("write loopback response body");
     }
 
     #[test]
     fn successful_index_fetch_repairs_blocking_cache_error_on_first_use() {
-        let directory = std::env::temp_dir()
-            .join(format!("axe-store-index-repair-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("axe-store-index-repair-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
         let url = format!(
@@ -1987,7 +1998,11 @@ mod tests {
             let result = client
                 .index(CachePolicy::RevalidateIfStale)
                 .expect("repair from server");
-            assert!(result.blocking_error.is_none(), "{:?}", result.blocking_error);
+            assert!(
+                result.blocking_error.is_none(),
+                "{:?}",
+                result.blocking_error
+            );
             assert_eq!(result.index.generation, 2);
             assert!(result.index.tools.contains_key("repair"));
         });
@@ -1996,8 +2011,8 @@ mod tests {
 
     #[test]
     fn overlapping_index_refreshes_keep_newest_generation_with_its_etag() {
-        let directory = std::env::temp_dir()
-            .join(format!("axe-store-refresh-race-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("axe-store-refresh-race-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
         let url = format!(
@@ -2040,7 +2055,10 @@ mod tests {
                     &format!("ETag: {current_etag}\r\n"),
                     &current,
                 );
-                assert_eq!(fast.join().expect("join fast refresh").generation, generation);
+                assert_eq!(
+                    fast.join().expect("join fast refresh").generation,
+                    generation
+                );
                 index_response(late, late_status, late_etag, late_bytes);
                 let slow = slow.join().expect("join slow refresh");
                 assert_eq!(slow.generation, generation);
@@ -2084,11 +2102,8 @@ mod tests {
             .get_mut("fallback")
             .expect("fallback tool")
             .manifest_sha256 = Digest::of(&manifest);
-        let mut writer = empty_embedded_client(
-            &index,
-            "http://127.0.0.1:9/".into(),
-            NetworkPolicy::Offline,
-        );
+        let mut writer =
+            empty_embedded_client(&index, "http://127.0.0.1:9/".into(), NetworkPolicy::Offline);
         writer.storage_roots_override = Some(vec![preferred.clone(), fallback.clone()]);
         cache_signed_index(&writer, &index);
         cache_signed_manifest(&writer, &index.tools["fallback"], &manifest);
@@ -2128,8 +2143,8 @@ mod tests {
 
     #[test]
     fn explicit_refresh_reports_http_failure_without_blocking_verified_cache() {
-        let directory = std::env::temp_dir()
-            .join(format!("axe-store-refresh-failure-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("axe-store-refresh-failure-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
         let url = format!(

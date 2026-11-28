@@ -1588,9 +1588,9 @@ impl SshServer {
             .kill_on_drop(true);
 
         let mut channels = self.channels.lock().await;
-        let state = channels.get_mut(&channel).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "session channel is closed")
-        })?;
+        let state = channels
+            .get_mut(&channel)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session channel is closed"))?;
         if state.started {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -1751,7 +1751,10 @@ impl SshServer {
                             return;
                         }
                         // A rejected input stream must not report a successful command.
-                        (Err(io::Error::other("SSH channel input buffer exceeded")), false)
+                        (
+                            Err(io::Error::other("SSH channel input buffer exceeded")),
+                            false,
+                        )
                     }
                 }
             };
@@ -1761,7 +1764,9 @@ impl SshServer {
                     pumps.abort_all();
                 }
                 while let Some(result) = pumps.join_next().await {
-                    if let Err(error) = result && !error.is_cancelled() {
+                    if let Err(error) = result
+                        && !error.is_cancelled()
+                    {
                         eprintln!("sshd: shell output forwarding task failed: {error}");
                     }
                 }
@@ -3516,8 +3521,14 @@ mod tests {
         let echo = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept TCP forward");
             let mut request = Vec::new();
-            stream.read_to_end(&mut request).await.expect("read request");
-            stream.write_all(&request).await.expect("echo request after EOF");
+            stream
+                .read_to_end(&mut request)
+                .await
+                .expect("read request");
+            stream
+                .write_all(&request)
+                .await
+                .expect("echo request after EOF");
         });
 
         let (client, _, server) = test_connection(PathBuf::from("."), None, None).await;
@@ -3537,7 +3548,10 @@ mod tests {
             .write_all(b"through direct-tcpip")
             .await
             .expect("send");
-        stream.shutdown().await.expect("half-close direct channel input");
+        stream
+            .shutdown()
+            .await
+            .expect("half-close direct channel input");
         let mut response = [0; 20];
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut response))
             .await
@@ -3583,10 +3597,13 @@ mod tests {
             .expect("read request");
         assert_eq!(&request, b"request");
 
-        tokio::time::timeout(Duration::from_secs(5), client.cancel_tcpip_forward("localhost", port))
-            .await
-            .expect("cancel must not wait for active tunnels")
-            .expect("cancel reverse TCP forward");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.cancel_tcpip_forward("localhost", port),
+        )
+        .await
+        .expect("cancel must not wait for active tunnels")
+        .expect("cancel reverse TCP forward");
         client
             .tcpip_forward("localhost", port)
             .await
@@ -3685,7 +3702,11 @@ mod tests {
         .await
         .expect("cancel must not wait for active Unix tunnels")
         .expect("cancel reverse Unix forward");
-        assert!(!reverse_path.try_exists().expect("inspect cancelled socket path"));
+        assert!(
+            !reverse_path
+                .try_exists()
+                .expect("inspect cancelled socket path")
+        );
         client
             .streamlocal_forward(reverse_path.to_string_lossy())
             .await
