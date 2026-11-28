@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -843,8 +843,8 @@ fn process_fd_inventory<W: Write>(
     descriptors.sort_unstable_by_key(|(fd, _)| *fd);
 
     let mut by_kind = BTreeMap::<String, u64>::new();
-    let mut pipe_fds = BTreeMap::<u64, Vec<u32>>::new();
-    let mut socket_inodes = BTreeMap::<u64, Vec<u32>>::new();
+    let mut pipe_fds = BTreeMap::<u64, (Vec<u32>, usize)>::new();
+    let mut socket_inodes = BTreeSet::new();
     let mut entries = Vec::new();
     let mut observed = 0_u64;
     let mut vanished = 0_u64;
@@ -877,9 +877,9 @@ fn process_fd_inventory<W: Write>(
         let (mut kind, inode, subtype) = process_fd_target(target_bytes);
         if let Some(inode) = inode {
             if kind == "pipe" {
-                pipe_fds.entry(inode).or_default().push(fd);
+                pipe_fds.entry(inode).or_default().0.push(fd);
             } else if kind == "socket" {
-                socket_inodes.entry(inode).or_default().push(fd);
+                socket_inodes.insert(inode);
             }
         }
 
@@ -971,13 +971,6 @@ fn process_fd_inventory<W: Write>(
             detail.limits_hit.push("max_source_bytes");
         }
     }
-    if output_truncated {
-        detail.partial = true;
-        detail.coverage.truncated = true;
-        if !detail.limits_hit.contains(&"max_fd_inventory") {
-            detail.limits_hit.push("max_fd_inventory");
-        }
-    }
     if fdinfo_failures > 0 {
         let availability = if fdinfo_truncated {
             "limit_reached"
@@ -1013,17 +1006,22 @@ fn process_fd_inventory<W: Write>(
         );
     }
 
-    let sockets = process_socket_map(
-        sink,
-        deadline,
-        root,
-        socket_inodes.keys().copied().collect(),
-        detail,
-    )?;
-    let pipes = pipe_fds
-        .iter()
-        .filter_map(|(inode, fds)| (fds.len() > 1).then_some((*inode, fds.clone())))
-        .collect::<BTreeMap<_, _>>();
+    let sockets = process_socket_map(sink, deadline, root, socket_inodes, detail)?;
+    for (fds, size) in pipe_fds.values_mut().filter(|(fds, _)| fds.len() > 1) {
+        *size = json_bytes(fds).map_err(|error| {
+            ProtocolError::Internal(format!("serialize process pipe descriptors: {error}"))
+        })?;
+    }
+    let mut admit_relationship = |key: &str, value_size| {
+        // The base entry is already counted. Add only the comma, quoted key, colon and value.
+        let added = key.len() + 4 + value_size;
+        if output_size + added > PROCESS_FD_VALUE_BYTES {
+            output_truncated = true;
+            return false;
+        }
+        output_size += added;
+        true
+    };
     for entry in &mut entries {
         let Some(object) = entry.as_object_mut() else {
             continue;
@@ -1032,12 +1030,28 @@ fn process_fd_inventory<W: Write>(
             continue;
         };
         let is_socket = object.get("kind").and_then(Value::as_str) == Some("socket");
-        let is_pipe = object.get("kind").and_then(Value::as_str) == Some("pipe");
         if is_socket && let Some(socket) = sockets.get(&inode) {
-            object.insert("socket".into(), socket.clone());
+            let size = json_bytes(socket).map_err(|error| {
+                ProtocolError::Internal(format!("serialize process socket metadata: {error}"))
+            })?;
+            if admit_relationship("socket", size) {
+                object.insert("socket".into(), socket.clone());
+            }
         }
-        if is_pipe && let Some(peer_fds) = pipes.get(&inode) {
-            object.insert("peer_fds".into(), json!(peer_fds));
+        if object.get("kind").and_then(Value::as_str) == Some("pipe")
+            && let Some((fds, size)) = pipe_fds.get(&inode)
+            && *size > 0
+            && admit_relationship("peer_fds", *size)
+        {
+            object.insert("peer_fds".into(), json!(fds));
+        }
+    }
+
+    if output_truncated {
+        detail.partial = true;
+        detail.coverage.truncated = true;
+        if !detail.limits_hit.contains(&"max_fd_inventory") {
+            detail.limits_hit.push("max_fd_inventory");
         }
     }
 
@@ -1156,12 +1170,9 @@ fn process_socket_map<W: Write>(
     sink: &mut RecordSink<'_, W>,
     deadline: ExecutionContext<'_>,
     root: &Path,
-    wanted: Vec<u64>,
+    wanted: BTreeSet<u64>,
     detail: &mut ProcessDetailCoverage,
 ) -> Result<BTreeMap<u64, Value>, ProtocolError> {
-    let wanted = wanted
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1387,7 +1398,7 @@ impl Write for JsonBytes {
     }
 }
 
-fn json_bytes(value: &Value) -> io::Result<usize> {
+fn json_bytes(value: &(impl serde::Serialize + ?Sized)) -> io::Result<usize> {
     let mut writer = JsonBytes::default();
     serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
     Ok(writer.0)

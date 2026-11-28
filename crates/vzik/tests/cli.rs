@@ -448,16 +448,20 @@ impl Drop for ProcessInspectChild {
     }
 }
 
-fn process_inspect_child(skip: Option<&str>) -> ProcessInspectChild {
+fn process_inspect_child(skip: Option<&str>, pipe_copies: usize) -> ProcessInspectChild {
     let mut command = Command::new(std::env::current_exe().expect("test executable"));
     command
         .args(["--exact", "process_inspect_live_child", "--nocapture"])
         .env("VZIK_PROCESS_INSPECT_CHILD", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+        .env("VZIK_PROCESS_INSPECT_PIPE_COPIES", pipe_copies.to_string());
     if let Some(skip) = skip {
         command.args(["--skip", skip]);
     }
+    spawn_inspect_child(command)
+}
+
+fn spawn_inspect_child(mut command: Command) -> ProcessInspectChild {
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = command.spawn().expect("spawn inspectable child");
     let stdout = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut child = ProcessInspectChild { child, stdout };
@@ -488,15 +492,27 @@ fn process_detail_record(records: &[Value]) -> &Value {
 fn process_inspect_live_child() {
     if std::env::var_os("VZIK_PROCESS_INSPECT_CHILD").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
+        let pipe_copies: usize = std::env::var("VZIK_PROCESS_INSPECT_PIPE_COPIES")
+            .expect("fixture pipe copy count")
+            .parse()
+            .expect("numeric pipe copy count");
+        let pipe = (pipe_copies > 0).then(|| {
+            let (reader, writer) = std::io::pipe().expect("create shared pipe");
+            let copies: Vec<_> = (0..pipe_copies)
+                .map(|_| reader.try_clone().expect("duplicate pipe reader"))
+                .collect();
+            (reader, writer, copies)
+        });
         println!("vzik-process-inspect-ready");
         let mut byte = [0];
         std::io::stdin()
             .read_exact(&mut byte)
             .expect("release child");
+        drop(pipe);
         return;
     }
 
-    let child = process_inspect_child(None);
+    let child = process_inspect_child(None, 0);
     let pid = child.child.id();
     let root = std::path::PathBuf::from(format!("/proc/{pid}"));
     let status = fs::read_to_string(root.join("status")).expect("child status");
@@ -631,10 +647,67 @@ fn process_inspect_live_child() {
 }
 
 #[test]
+fn process_inspect_bounds_fd_relationships_without_losing_the_process() {
+    for copies in [4, 128, 512] {
+        let child = process_inspect_child(None, copies);
+        let pid = child.child.id();
+        let output = vzik()
+            .args(["process", "inspect"])
+            .arg(pid.to_string())
+            .output()
+            .expect("inspect process with shared pipe");
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.stdout.ends_with(b"\n"));
+        let records = json_lines(&output.stdout);
+        let detail = process_detail_record(&records);
+        assert_eq!(detail["pid"], pid);
+        assert!(detail["resources"].is_object());
+        let fds = &detail["fds"];
+        let entries = fds["entries"].as_array().expect("FD entries");
+        assert!(!entries.is_empty());
+        assert!(serde_json::to_vec(entries).expect("encoded entries").len() <= 48 << 10);
+        assert!(
+            fds["summary"]["by_kind"]["pipe"].as_u64().expect("pipe count") >= copies as u64
+        );
+
+        let end = &records[records.len() - 2];
+        assert_eq!(end["type"], "capability_end");
+        let terminal = records.last().expect("stream end");
+        assert_eq!(terminal["type"], "stream_end");
+        if copies < 512 {
+            assert!(entries.iter().any(|entry| {
+                entry["peer_fds"]
+                    .as_array()
+                    .is_some_and(|peers| peers.len() == copies + 2)
+            }));
+        }
+        assert_eq!(fds["coverage"]["truncated"], copies > 4);
+        if copies > 4 {
+            assert_eq!(output.status.code(), Some(3));
+            assert_eq!(end["outcome"], "partial");
+            assert_eq!(end["coverage"]["truncated"], true);
+            assert!(
+                end["limits_hit"]
+                    .as_array()
+                    .expect("limits")
+                    .iter()
+                    .any(|limit| limit == "max_fd_inventory")
+            );
+            assert_eq!(terminal["collection_outcome"], "degraded");
+            assert_eq!(terminal["truncated"], true);
+        }
+    }
+}
+
+#[test]
 fn process_inspect_large_command_line_is_explicitly_partial_and_bounded() {
     for (length, limit) in [(32 << 10, "max_line_bytes"), (96 << 10, "max_source_bytes")] {
         let skip = "x".repeat(length);
-        let child = process_inspect_child(Some(&skip));
+        let child = process_inspect_child(Some(&skip), 0);
         let output = vzik()
             .args(["process", "inspect"])
             .arg(child.child.id().to_string())
@@ -705,7 +778,7 @@ fn process_inspect_large_command_line_is_explicitly_partial_and_bounded() {
 fn process_inspect_zombie_retains_stat_and_reports_independent_missing_sources() {
     use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 
-    let mut child = process_inspect_child(None);
+    let mut child = process_inspect_child(None, 0);
     let pid = child.child.id();
     std::io::Write::write_all(
         child.child.stdin.as_mut().expect("child control pipe"),
