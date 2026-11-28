@@ -17,7 +17,7 @@ use russh::keys::{
 };
 use russh::server::{Auth, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, ChannelOpenFailure, server};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
@@ -2307,6 +2307,7 @@ mod tests {
     use super::*;
     use clap::CommandFactory as _;
     use russh::keys::HashAlg;
+    use tokio::io::AsyncReadExt as _;
 
     #[test]
     fn help_hides_embedded_relay_token() {
