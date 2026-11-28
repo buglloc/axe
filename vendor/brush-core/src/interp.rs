@@ -141,13 +141,21 @@ impl ExecutionParameters {
         shell: &Shell<impl extensions::ShellExtensions>,
         fd: ShellFd,
     ) -> Option<openfiles::OpenFile> {
+        self.fd_ref(shell, fd).cloned()
+    }
+
+    fn fd_ref<'a>(
+        &'a self,
+        shell: &'a Shell<impl extensions::ShellExtensions>,
+        fd: ShellFd,
+    ) -> Option<&'a OpenFile> {
         match self.open_files.fd_entry(fd) {
-            openfiles::OpenFileEntry::Open(f) => Some(f.clone()),
+            openfiles::OpenFileEntry::Open(f) => Some(f),
             openfiles::OpenFileEntry::NotPresent => None,
             openfiles::OpenFileEntry::NotSpecified => {
                 // We didn't have this fd specified one way or the other; we fallback
                 // to what's represented in the shell's open files.
-                shell.persistent_open_files().try_fd(fd).cloned()
+                shell.persistent_open_files().try_fd(fd)
             }
         }
     }
@@ -1926,7 +1934,9 @@ pub(crate) async fn setup_redirect(
                     };
 
                     if expanded.is_empty() {
-                        // Nothing to do
+                        if dash {
+                            params.open_files.remove_fd(fd_num);
+                        }
                     } else if expanded.chars().all(|c: char| c.is_ascii_digit()) {
                         let source_fd_num = expanded
                             .parse::<ShellFd>()
@@ -1938,6 +1948,9 @@ pub(crate) async fn setup_redirect(
                         };
 
                         params.open_files.set_fd(fd_num, target_file);
+                        if dash {
+                            params.open_files.remove_fd(source_fd_num);
+                        }
                     } else if fd_num == 1 && !dash {
                         // Special case for compatibility: redirect stdout and stderr to the file
                         // given by `expanded`.
@@ -1946,11 +1959,6 @@ pub(crate) async fn setup_redirect(
                         )?;
                     } else {
                         return Err(error::ErrorKind::InvalidRedirection.into());
-                    }
-
-                    if dash {
-                        // Close the specified fd. Ignore it if it's not valid.
-                        params.open_files.remove_fd(fd_num);
                     }
                 }
 
@@ -2072,6 +2080,11 @@ fn setup_process_substitution(
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
 ) -> Result<(ShellFd, OpenFile), error::Error> {
+    let candidate_fd_num = (3..=63)
+        .rev()
+        .find(|&fd| params.fd_ref(shell, fd).is_none())
+        .ok_or(error::ErrorKind::TooManyOpenFiles)?;
+
     // TODO(execute): Don't execute synchronously!
     // Execute in a subshell.
     let mut subshell = shell.clone();
@@ -2105,16 +2118,6 @@ fn setup_process_substitution(
             .execute(&mut subshell, &child_params)
             .await;
     });
-
-    // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
-    // available fd.
-    let mut candidate_fd_num = 63;
-    while params.open_files.contains_fd(candidate_fd_num) {
-        candidate_fd_num -= 1;
-        if candidate_fd_num == 0 {
-            return error::unimp("no available file descriptors");
-        }
-    }
 
     Ok((candidate_fd_num, target_file))
 }
