@@ -24,13 +24,10 @@ use tokio::task::JoinSet;
 
 #[cfg(unix)]
 mod agent;
-mod channel_io;
 mod environment;
 mod supervisor;
 #[cfg(unix)]
 mod terminal;
-
-use channel_io::{ChannelInput, InputEnd};
 
 const NO_SHELL_EXECUTABLE: &str = "sshd: cannot locate AXE executable for shell sessions";
 const DEFAULT_SSH_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -525,7 +522,7 @@ async fn run(
     let config = Arc::new(server::Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         auth_rejection_time: Duration::from_secs(1),
-        maximum_packet_size: channel_io::MAX_PACKET_SIZE,
+        channel_input_flow_control: true,
         auth_rejection_time_initial: Some(Duration::ZERO),
         server_id: russh::SshId::Standard("SSH-2.0-axe".into()),
         keys: vec![host_key],
@@ -1362,16 +1359,16 @@ impl server::Handler for SshServer {
                 (*self.home_dir).clone(),
             );
 
+            let channel_states = Arc::downgrade(&self.channels);
             let task = tokio::spawn(async move {
-                let (reader, writer) = ssh_channel.split();
-                let (input, receive) = ChannelInput::new(reader);
+                let (input, writer) = ssh_channel
+                    .into_windowed_parts()
+                    .expect("sshd channel input");
+                let closed = input.closed();
                 let stream = tokio::io::join(input, writer.make_writer());
                 let status = tokio::select! {
                     biased;
-                    end = receive => match end {
-                        InputEnd::Closed => return,
-                        InputEnd::Overflow => 1,
-                    },
+                    () = closed => return,
                     result = super::sftp::run(stream, filesystem) => match result {
                         Ok(()) => 0,
                         Err(error) => {
@@ -1383,6 +1380,9 @@ impl server::Handler for SshServer {
                 let _ = writer.exit_status(status).await;
                 let _ = writer.eof().await;
                 let _ = writer.close().await;
+                if let Some(channels) = channel_states.upgrade() {
+                    channels.lock().await.remove(&channel);
+                }
             });
             if let Some(state) = channels.get_mut(&channel) {
                 state.started = true;
@@ -1671,8 +1671,11 @@ impl SshServer {
         let (signals, mut pending_signals) = mpsc::channel(16);
         state.started = true;
         state.signals = Some(signals);
-        let (reader, writer) = state.unclaimed.take().expect("unstarted session").split();
-        let (input, receive) = ChannelInput::new(reader);
+        let (mut input, writer) = state
+            .unclaimed
+            .take()
+            .and_then(Channel::into_windowed_parts)
+            .expect("unstarted sshd session");
         state.child = Some(cancel);
         #[cfg(unix)]
         {
@@ -1699,7 +1702,7 @@ impl SshServer {
             };
             tokio::pin!(shutdown);
 
-            let (status, drain_output) = {
+            let status = {
                 let wait = async {
                     #[cfg(unix)]
                     loop {
@@ -1721,52 +1724,39 @@ impl SshServer {
                     }
                     child.wait().await
                 };
-                let input = async {
-                    tokio::pin!(receive);
+                let pump_stdin = async {
+                    let mut destination = spawned.input;
+                    let _ = tokio::io::copy(&mut input, &mut destination).await;
+                };
+                let run = async {
+                    tokio::pin!(wait);
                     tokio::select! {
-                        end = &mut receive => end,
-                        () = input.copy_to(spawned.input) => receive.await,
+                        status = &mut wait => status,
+                        () = pump_stdin => wait.await,
                     }
                 };
-                let outcome = tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = &mut shutdown => Err(InputEnd::Closed),
-                    _ = &mut cancelled => Err(InputEnd::Closed),
-                    end = input => Err(end),
-                    status = wait => Ok(status),
-                };
-                match outcome {
-                    Ok(status) => (status, true),
-                    Err(end) => {
-                        #[cfg(unix)]
-                        let _ = signal_process_group(child_pid, libc::SIGKILL);
-                        if let Err(error) = child.start_kill() {
-                            eprintln!("sshd: child termination failed: {error}");
-                        }
-                        let status = child.wait().await;
-                        if matches!(end, InputEnd::Closed) {
-                            if let Err(error) = status {
-                                eprintln!("sshd: child wait failed: {error}");
-                            }
-                            return;
-                        }
-                        // A rejected input stream must not report a successful command.
-                        (
-                            Err(io::Error::other("SSH channel input buffer exceeded")),
-                            false,
-                        )
-                    }
+                    _ = &mut shutdown => None,
+                    _ = &mut cancelled => None,
+                    status = run => Some(status),
                 }
+            };
+            let Some(status) = status else {
+                #[cfg(unix)]
+                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                if let Err(error) = child.start_kill() {
+                    eprintln!("sshd: child termination failed: {error}");
+                }
+                if let Err(error) = child.wait().await {
+                    eprintln!("sshd: child wait failed: {error}");
+                }
+                return;
             };
 
             let finish = async {
-                if !drain_output {
-                    pumps.abort_all();
-                }
                 while let Some(result) = pumps.join_next().await {
-                    if let Err(error) = result
-                        && !error.is_cancelled()
-                    {
+                    if let Err(error) = result {
                         eprintln!("sshd: shell output forwarding task failed: {error}");
                     }
                 }
@@ -2108,15 +2098,12 @@ async fn forward_stream(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     kind: &'static str,
 ) {
-    let (reader, writer) = channel.split();
-    let (input, receive) = ChannelInput::new(reader);
+    let (input, writer) = channel.into_windowed_parts().expect("sshd channel input");
+    let closed = input.closed();
     let mut ssh = tokio::io::join(input, writer.make_writer());
     tokio::select! {
         biased;
-        end = receive => match end {
-            InputEnd::Closed => return,
-            InputEnd::Overflow => eprintln!("sshd: {kind} channel input buffer exceeded"),
-        },
+        () = closed => return,
         result = tokio::io::copy_bidirectional(&mut ssh, &mut stream) => {
             if let Err(error) = result {
                 eprintln!("sshd: {kind} stream failed: {error}");
@@ -2646,11 +2633,14 @@ mod tests {
             let reply = tokio::time::timeout(Duration::from_secs(5), channel.wait())
                 .await
                 .expect("environment reply timeout");
-            assert!(matches!(
-                (reply, accepted),
-                (Some(russh::ChannelMsg::Success), true)
-                    | (Some(russh::ChannelMsg::Failure), false)
-            ));
+            assert!(
+                matches!(
+                    (reply.as_ref(), accepted),
+                    (Some(russh::ChannelMsg::Success), true)
+                        | (Some(russh::ChannelMsg::Failure), false)
+                ),
+                "unexpected reply for {name}: {reply:?}"
+            );
         }
         let directory =
             std::env::temp_dir().join(format!("axe-sshd-env-signal-{}", std::process::id()));
@@ -2681,7 +2671,7 @@ mod tests {
         channel
             .exec(
                 true,
-                b"printf '%s\\n' \"$LC_AXE_SESSION_TEST\"; /bin/sleep 30".as_slice(),
+                b"printf '%s\\n' \"$LC_AXE_SESSION_TEST\"; sleep 30".as_slice(),
             )
             .await
             .expect("start blocking command");
@@ -2760,6 +2750,108 @@ mod tests {
         .expect("SSH signal did not terminate command with stalled stdin");
         close_test_connection(client, server).await;
         std::fs::remove_dir_all(directory).expect("remove session fixture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn blocked_stdin_applies_wire_backpressure_without_dropping_bulk_upload() {
+        use bytes::Bytes;
+        use std::io::Write as _;
+
+        let directory =
+            std::env::temp_dir().join(format!("axe-sshd-stdin-credit-{}", std::process::id()));
+        std::fs::create_dir(&directory).expect("create SSH upload fixture directory");
+        let gate = directory.join("gate");
+        nix::unistd::mkfifo(&gate, nix::sys::stat::Mode::S_IRWXU).expect("create upload gate");
+        let mut gate = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(gate)
+            .expect("open upload gate");
+        let axe = std::env::current_exe()
+            .expect("locate test executable")
+            .parent()
+            .expect("locate test binary directory")
+            .with_file_name("axe");
+        let (client, _, server) = test_connection_with_store_mode(
+            directory.clone(),
+            None,
+            Some(axe),
+            crate::registry::StoreMode::Off,
+        )
+        .await;
+
+        let data = Bytes::from((0..6 * 1024 * 1024).map(|i| i as u8).collect::<Vec<_>>());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let channel = client
+                .channel_open_session()
+                .await
+                .expect("open upload channel");
+            channel
+                .exec(true, "read -r ready < gate; cat > artifact")
+                .await
+                .expect("start gated stdin reader");
+            let (mut reader, writer) = channel.split();
+
+            let window = server::Config::default().window_size as usize;
+            for i in 0..512 {
+                writer
+                    .data_bytes(data.slice(i..i + 1))
+                    .await
+                    .expect("send short packet");
+            }
+            writer
+                .data_bytes(data.slice(512..window))
+                .await
+                .expect("fill receive window");
+            assert_eq!(
+                writer.writable_packet_size().await,
+                0,
+                "peer must wait for reads"
+            );
+
+            let mut sibling = client
+                .channel_open_session()
+                .await
+                .expect("open sibling channel");
+            sibling
+                .exec(true, "exit 17")
+                .await
+                .expect("start sibling command");
+            loop {
+                match sibling.wait().await {
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        assert_eq!(exit_status, 17);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => panic!("missing sibling exit status"),
+                }
+            }
+
+            gate.write_all(b"start\n").expect("release stdin reader");
+            writer
+                .data_bytes(data.slice(window..))
+                .await
+                .expect("send rest of the upload");
+            writer.eof().await.expect("half-close upload input");
+            loop {
+                match reader.wait().await {
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        assert_eq!(exit_status, 0);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => panic!("missing upload exit status"),
+                }
+            }
+        })
+        .await
+        .expect("SSH upload and its sibling make independent progress");
+        assert_eq!(std::fs::read(directory.join("artifact")).unwrap(), data);
+
+        close_test_connection(client, server).await;
+        std::fs::remove_dir_all(directory).expect("remove SSH upload fixture directory");
     }
 
     enum ForwardedChannel {
@@ -2901,6 +2993,7 @@ mod tests {
         let address = listener.local_addr().expect("read SSH server address");
 
         let config = Arc::new(server::Config {
+            channel_input_flow_control: true,
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys: vec![
@@ -3409,6 +3502,7 @@ mod tests {
             .expect("bind test SSH server");
         let address = listener.local_addr().expect("read SSH server address");
         let config = Arc::new(server::Config {
+            channel_input_flow_control: true,
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys: vec![
@@ -3802,15 +3896,14 @@ mod tests {
             .await
             .expect("start SFTP subsystem");
 
+        let payload = (0..6 * 1024 * 1024).map(|i| i as u8).collect::<Vec<_>>();
         let mut file = sftp.create("artifact").await.expect("create SFTP file");
-        file.write_all(b"scp-compatible payload")
-            .await
-            .unwrap_or_else(|error| {
-                panic!(
-                    "write SFTP file {}: {error}",
-                    directory.join("artifact").display()
-                )
-            });
+        file.write_all(&payload).await.unwrap_or_else(|error| {
+            panic!(
+                "write SFTP file {}: {error}",
+                directory.join("artifact").display()
+            )
+        });
         file.close().await.unwrap_or_else(|error| {
             panic!(
                 "close SFTP file {}: {error}",
@@ -3820,7 +3913,7 @@ mod tests {
 
         assert_eq!(
             sftp.read("artifact").await.expect("read SFTP file"),
-            b"scp-compatible payload"
+            payload
         );
 
         drop(sftp);
@@ -3828,7 +3921,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(directory.join("artifact")).expect("read transferred artifact"),
-            b"scp-compatible payload"
+            payload
         );
         std::fs::remove_dir_all(directory).expect("remove SFTP directory");
     }
