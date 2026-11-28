@@ -150,6 +150,7 @@ impl MapFileCommand {
         };
 
         let mut buf = [0u8; 1];
+        let mut readiness = brush_core::sys::poll::InputReadiness::default();
 
         while max_count == 0 || entries.len() < max_count {
             let mut line = vec![];
@@ -169,10 +170,9 @@ impl MapFileCommand {
                         }
                     }
                     Ok(_) => unreachable!("input can only be 0, 1, or error"),
-                    // Nothing to read yet, but more may come (e.g., an empty in-memory pipe
-                    // on wasm whose writer, another task, hasn't finished): let it run.
+                    // Wait without changing the flags of a descriptor shared with other commands.
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        tokio::task::yield_now().await;
+                        readiness.wait(&input_file, None).await?;
                     }
                     Err(e) => return Err(e.into()),
                 }

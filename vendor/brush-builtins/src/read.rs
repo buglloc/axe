@@ -6,6 +6,7 @@ use brush_core::{ErrorKind, builtins, env, error, variables};
 
 use std::io::{Read, Write};
 use utf8_chars::BufReadCharsExt;
+use brush_core::sys::poll::InputReadiness;
 
 /// Exit code returned when `read` times out.
 /// This is 128 + SIGALRM (14) = 142, matching bash behavior.
@@ -308,6 +309,7 @@ struct InputReader {
     input: std::io::BufReader<PolledInput>,
     /// Bytes from a malformed UTF-8 sequence, still owed to the caller one at a time.
     pending: VecDeque<char>,
+    readiness: InputReadiness,
     /// Terminal mode guard - kept alive for RAII cleanup on drop.
     /// The guard restores original terminal settings when dropped, even though
     /// we don't access the field directly after construction.
@@ -345,6 +347,7 @@ impl InputReader {
             input: std::io::BufReader::with_capacity(
                 1,
                 PolledInput {
+                    nonblocking: timeout.is_some() && brush_core::sys::poll::is_nonblocking(&input),
                     input,
                     // A deadline too far off to represent is no deadline at all.
                     deadline: timeout.and_then(|t| Instant::now().checked_add(t)),
@@ -352,6 +355,7 @@ impl InputReader {
                 },
             ),
             pending: VecDeque::new(),
+            readiness: InputReadiness::default(),
             _term_mode: term_mode,
         }
     }
@@ -417,6 +421,7 @@ struct PolledInput {
     input: brush_core::openfiles::OpenFile,
     /// Optional deadline for timeout.
     deadline: Option<Instant>,
+    nonblocking: bool,
     /// Bytes given back after a read that would have blocked, to read again first.
     unread: VecDeque<u8>,
 }
@@ -429,7 +434,8 @@ impl Read for PolledInput {
         if let Some(deadline) = self.deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero()
-                || !brush_core::sys::poll::poll_for_input(&self.input, remaining)?
+                || (!self.nonblocking
+                    && !brush_core::sys::poll::poll_for_input(&self.input, remaining)?)
             {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
@@ -468,7 +474,14 @@ async fn read_line_with_reader(
     let mut pending_backslash = false;
 
     loop {
-        let event = reader.read_event()?;
+        let mut event = reader.read_event()?;
+        if matches!(event, InputEvent::WouldBlock) {
+            let input = reader.input.get_ref();
+            if reader.readiness.wait(&input.input, input.deadline).await? {
+                continue;
+            }
+            event = InputEvent::Timeout;
+        }
 
         match event {
             InputEvent::Eof => {
@@ -496,9 +509,7 @@ async fn read_line_with_reader(
                 return Ok(ReadResult::Interrupted);
             }
 
-            // Let whatever feeds the input (on wasm, another task writing to the
-            // pipe) run, then try again.
-            InputEvent::WouldBlock => tokio::task::yield_now().await,
+            InputEvent::WouldBlock => unreachable!("handled before processing the input event"),
 
             InputEvent::CtrlD => {
                 // At line start = EOF, mid-input = flush current input.

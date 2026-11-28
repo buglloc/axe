@@ -1,11 +1,56 @@
 //! File descriptor polling utilities for timeout support.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 
 use crate::openfiles::OpenFile;
+
+/// Lazily registers a nonblocking input descriptor after its first `WouldBlock`.
+#[derive(Default)]
+pub struct InputReadiness(Option<tokio::io::unix::AsyncFd<OwnedFd>>);
+
+impl InputReadiness {
+    /// Waits until a `WouldBlock` read should be retried, or returns `false` at the deadline.
+    pub async fn wait(&mut self, file: &OpenFile, deadline: Option<Instant>) -> std::io::Result<bool> {
+        let input = match &mut self.0 {
+            Some(input) => input,
+            slot @ None => {
+                let Ok(fd) = file.try_borrow_as_fd() else {
+                    // An in-memory stream can only be made ready by its writer.
+                    tokio::task::yield_now().await;
+                    return Ok(deadline.is_none_or(|deadline| Instant::now() < deadline));
+                };
+                // Two shell contexts may wait on the same open file independently.
+                slot.insert(tokio::io::unix::AsyncFd::new(fd.try_clone_to_owned()?)?)
+            }
+        };
+
+        let ready = input.readable();
+        let mut guard = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline.into(), ready).await {
+                Ok(result) => result?,
+                Err(_) => return Ok(false),
+            }
+        } else {
+            ready.await?
+        };
+        // A retry must re-arm registration even if a second reader drained the input.
+        guard.clear_ready();
+        Ok(true)
+    }
+}
+
+/// Checks whether reads on the file return `WouldBlock` instead of blocking.
+pub fn is_nonblocking(file: &OpenFile) -> bool {
+    file.try_borrow_as_fd()
+        .ok()
+        .and_then(|fd| nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFL).ok())
+        .is_some_and(|flags| {
+            nix::fcntl::OFlag::from_bits_truncate(flags).contains(nix::fcntl::OFlag::O_NONBLOCK)
+        })
+}
 
 /// Polls an open file for input readability with a timeout.
 ///
