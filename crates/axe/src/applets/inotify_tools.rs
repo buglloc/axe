@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
+use jiff::Zoned;
 use regex::bytes::{Regex, RegexBuilder};
+
+use super::date_format::write_watch_timestamp;
 
 pub fn inotifywait(args: Vec<OsString>) -> i32 {
     if super::fanotify_tools::uses_fanotify(&args) {
@@ -304,7 +306,7 @@ fn run_wait(options: WaitOptions) -> Result<WaitOutcome, String> {
                         &names,
                         event.cookie,
                         &options.time_format,
-                    )
+                    )?
                 } else if options.csv {
                     let mut rendered = csv_field(&watched);
                     rendered.push(b',');
@@ -887,7 +889,7 @@ fn render_format(
     events: &str,
     cookie: u32,
     time_format: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     let mut chars = format.chars().peekable();
     while let Some(character) = chars.next() {
@@ -901,9 +903,7 @@ fn render_format(
             Some('f') => output.extend_from_slice(filename),
             Some('e') => output.extend_from_slice(events.as_bytes()),
             Some('c') => output.extend_from_slice(cookie.to_string().as_bytes()),
-            Some('T') => {
-                output.extend_from_slice(Local::now().format(time_format).to_string().as_bytes())
-            }
+            Some('T') => write_watch_timestamp(&mut output, &Zoned::now(), time_format)?,
             Some('0') => output.push(0),
             Some('n') => output.push(b'\n'),
             Some('%') => output.push(b'%'),
@@ -919,7 +919,7 @@ fn render_format(
             None => output.push(b'%'),
         }
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -929,7 +929,7 @@ mod tests {
     #[test]
     fn format_conversions_match_inotifywait() {
         assert_eq!(
-            render_format("%w%f %e %Xe%n", b"/tmp/", b"file", "CREATE,CLOSE", 0, "%s"),
+            render_format("%w%f %e %Xe%n", b"/tmp/", b"file", "CREATE,CLOSE", 0, "%s").unwrap(),
             b"/tmp/file CREATE,CLOSE CREATEXCLOSE\n"
         );
     }

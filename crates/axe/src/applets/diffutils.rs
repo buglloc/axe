@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local};
 use diffutilslib::params::{self, Format};
 use gix_imara_diff::{Algorithm, Diff, NoSliderHeuristic, Token};
+use jiff::{Timestamp, tz::TimeZone};
 use onig::{
     EncodedBytes, MatchParam, Regex, RegexOptions, SearchOptions, Syntax, SyntaxBehavior,
     SyntaxOperator,
 };
 #[cfg(not(unix))]
 use unicode_width::UnicodeWidthChar;
+
+use super::date_format::write_minute_offset;
 
 #[derive(Default)]
 struct DiffOptions {
@@ -1161,7 +1163,7 @@ fn compare_diff_files(
                 options.initial_tab,
             ),
             Format::Unified | Format::Context => {
-                render_headers(&mut output, options, from_name, to_name);
+                render_headers(&mut output, options, from_name, to_name)?;
                 render_contextual(
                     &mut output,
                     &from_lines,
@@ -1276,7 +1278,12 @@ fn render_normal(
     }
 }
 
-fn render_headers(output: &mut Vec<u8>, options: &DiffOptions, from: &OsStr, to: &OsStr) {
+fn render_headers(
+    output: &mut Vec<u8>,
+    options: &DiffOptions,
+    from: &OsStr,
+    to: &OsStr,
+) -> Result<(), String> {
     let context = options.params.format == Format::Context;
     for (index, (name, prefix)) in [
         (from, if context { b"*** " } else { b"--- " }),
@@ -1294,20 +1301,20 @@ fn render_headers(output: &mut Vec<u8>, options: &DiffOptions, from: &OsStr, to:
             let modified = fs::metadata(name)
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            let date: DateTime<Local> = modified.into();
-            write!(
-                output,
-                "{}",
-                date.format(if context {
-                    "%a %b %e %T %Y"
-                } else {
-                    "%Y-%m-%d %H:%M:%S%.9f %z"
-                })
-            )
-            .unwrap();
+            let timestamp = Timestamp::try_from(modified)
+                .map_err(|error| format!("{}: {error}", name.to_string_lossy()))?;
+            let offset = TimeZone::system().to_offset(timestamp);
+            let date = offset.to_datetime(timestamp);
+            if context {
+                write!(output, "{}", date.strftime("%a %b %e %T %Y")).unwrap();
+            } else {
+                write!(output, "{} ", date.strftime("%Y-%m-%d %H:%M:%S%.9f")).unwrap();
+                write_minute_offset(output, offset, "");
+            }
         }
         output.push(b'\n');
     }
+    Ok(())
 }
 
 fn unified_range(range: &Range<usize>) -> String {

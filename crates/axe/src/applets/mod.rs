@@ -2,6 +2,7 @@ pub(crate) mod admin_coreutils;
 mod awk;
 mod commands;
 mod compression;
+mod date_format;
 mod diffutils;
 #[cfg(target_os = "linux")]
 mod dns;

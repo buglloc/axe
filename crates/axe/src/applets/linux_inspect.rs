@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
+use jiff::{Timestamp, tz::TimeZone};
 use lzma_rust2::XzReader;
 use object::{Object, ObjectSection};
 use vzik::procfs;
@@ -332,16 +333,13 @@ fn read_ipc_entries(kind: IpcKind) -> Result<Vec<IpcEntry>, String> {
 }
 
 fn ipc_time(timestamp: i64, short: bool) -> Result<String, String> {
-    use chrono::TimeZone;
     if timestamp == 0 {
         return Ok("Not set".into());
     }
-    let time = chrono::Local
-        .timestamp_opt(timestamp, 0)
-        .single()
-        .ok_or("IPC timestamp out of range")?;
+    let timestamp = Timestamp::from_second(timestamp).map_err(|_| "IPC timestamp out of range")?;
+    let time = TimeZone::system().to_datetime(timestamp);
     Ok(time
-        .format(if short { "%b %e %T " } else { "%a %b %e %T %Y" })
+        .strftime(if short { "%b %e %T " } else { "%a %b %e %T %Y" })
         .to_string())
 }
 
@@ -930,11 +928,12 @@ fn print_iostat_banner(cpu_count: usize) -> Result<(), String> {
     } else {
         "%m/%d/%y"
     };
-    let date = if std::env::var("S_TIME_DEF_TIME").is_ok_and(|value| value == "UTC") {
-        chrono::Utc::now().format(format).to_string()
+    let zone = if std::env::var("S_TIME_DEF_TIME").is_ok_and(|value| value == "UTC") {
+        TimeZone::UTC
     } else {
-        chrono::Local::now().format(format).to_string()
+        TimeZone::system()
     };
+    let date = zone.to_datetime(Timestamp::now()).date().strftime(format);
     println!(
         "{} {} ({}) \t{date} \t_{}_\t({cpu_count} CPU)\n",
         system.to_string_lossy(),

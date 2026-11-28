@@ -22,7 +22,6 @@ bytes.workspace = true
 brush-shell = { version = "=0.4.0", default-features = false, features = ["minimal", "reedline"] }
 brush-coreutils-builtins = { version = "=0.1.0", features = ["coreutils.all"] }
 bzip2.workspace = true
-chrono.workspace = true
 clap.workspace = true
 diffutils = { version = "0.6.0" }
 findutils = { version = "0.11.0" }
@@ -35,6 +34,7 @@ regex.workspace = true
 goblin.workspace = true
 onig = { version = "6.5.3", default-features = false }
 jaq-all.workspace = true
+jiff.workspace = true
 memmap2 = "0.9"
 sed-rs = { version = "2.0.0" }
 gix-imara-diff.workspace = true

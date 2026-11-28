@@ -15,10 +15,10 @@ use std::time::{Duration, UNIX_EPOCH};
 use bzip2::Compression as Bzip2Compression;
 use bzip2::read::MultiBzDecoder;
 use bzip2::write::BzEncoder;
-use chrono::{Local, TimeZone};
 use flate2::Compression as GzipCompression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
+use jiff::{Timestamp, tz::TimeZone};
 use lzma_rust2::{XzOptions, XzReader, XzWriter};
 
 pub fn tar(args: Vec<OsString>) -> i32 {
@@ -1284,14 +1284,22 @@ fn member_selected(
     selected
 }
 
-fn local_datetime(seconds: u64) -> String {
-    i64::try_from(seconds)
-        .ok()
-        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-        .map_or_else(
-            || seconds.to_string(),
-            |time| time.format("%Y-%m-%d %H:%M").to_string(),
-        )
+fn local_datetime(seconds: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |formatter| {
+        let time = i64::try_from(seconds)
+            .ok()
+            .and_then(|seconds| Timestamp::from_second(seconds).ok());
+        match time {
+            Some(time) => write!(
+                formatter,
+                "{}",
+                TimeZone::system()
+                    .to_datetime(time)
+                    .strftime("%Y-%m-%d %H:%M")
+            ),
+            None => write!(formatter, "{seconds}"),
+        }
+    })
 }
 
 fn long_argument(

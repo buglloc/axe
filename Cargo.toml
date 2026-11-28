@@ -49,7 +49,6 @@ bytes = "1.11"
 ciborium = "0.2"
 clap = { version = "4.6", features = ["derive", "env"] }
 clap_builder = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
-chrono = "0.4"
 ed25519-dalek = { version = "3.0", features = ["digest", "rand_core"] }
 bzip2 = "0.6"
 futures-util = "0.3"
@@ -57,6 +56,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 goblin = "=0.10.7"
 hex = { version = "0.4", features = ["serde"] }
 jaq-all = { version = "0.4.0", default-features = false, features = ["std-all"] }
+jiff = "0.2"
 libc = "0.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.14.5"

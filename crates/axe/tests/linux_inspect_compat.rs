@@ -12,6 +12,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -633,9 +635,9 @@ fn private_proc_sysfs_and_ipc_formats() {
     scratch.file("dev/sg0", b"not a character node");
     mounts.bind(&scratch.0.join("dev"), Path::new("/dev"));
 
-    let date_before = chrono::Utc::now().date_naive();
+    let date_before = TimeZone::UTC.to_datetime(Timestamp::now()).date();
     let output = axe("iostat", &["-cd", "sda", "2", "1"], &[]);
-    let date_after = chrono::Utc::now().date_naive();
+    let date_after = TimeZone::UTC.to_datetime(Timestamp::now()).date();
     let text = success(&output);
     let banner = text.lines().next().unwrap().split('\t').collect::<Vec<_>>();
     assert_eq!(banner.len(), 4, "{text}");
@@ -662,7 +664,7 @@ fn private_proc_sysfs_and_ipc_formats() {
             host.to_string_lossy()
         )
     );
-    let date = chrono::NaiveDate::parse_from_str(banner[1].trim(), "%m/%d/%y").unwrap();
+    let date = Date::strptime("%m/%d/%y", banner[1].trim()).unwrap();
     assert!(date == date_before || date == date_after);
     assert_eq!(banner[2], format!("_{}_", machine.to_string_lossy()));
     assert_eq!(banner[3], "(1 CPU)");
