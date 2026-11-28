@@ -471,7 +471,8 @@ impl Client {
             && stale;
 
         let mut remote = None;
-        let mut refresh_error = cached_error;
+        let mut cache_error = cached_error;
+        let mut refresh_error = None;
         let mut freshness = cache_state;
         if should_fetch {
             match self.fetch_index(freshness.as_ref().and_then(|state| state.etag.as_deref())) {
@@ -502,7 +503,7 @@ impl Client {
                                     "remote Index generation decreased",
                                 ));
                             } else {
-                                refresh_error = None;
+                                cache_error = None;
                                 let metadata_state = MetadataState {
                                     etag,
                                     checked_at: now_secs(),
@@ -528,7 +529,11 @@ impl Client {
 
         let verified = remote.or(cached_index);
         let index = merge_indexes(&self.embedded, verified.as_ref());
-        let blocking_error = refresh_error.filter(|error| error.class != FailureClass::Transient);
+        let blocking_error = refresh_error
+            .as_ref()
+            .filter(|error| error.class != FailureClass::Transient)
+            .cloned()
+            .or(cache_error);
         let result = IndexResult {
             index,
             blocking_error,
@@ -538,6 +543,9 @@ impl Client {
             result: result.clone(),
             freshness,
         });
+        if force && let Some(error) = refresh_error {
+            return Err(error);
+        }
         Ok(result)
     }
 
@@ -1852,6 +1860,46 @@ mod tests {
             assert!(result.index.tools.contains_key("repair"));
         });
         fs::remove_dir_all(directory).expect("remove repair fixture");
+    }
+
+    #[test]
+    fn explicit_refresh_reports_http_failure_without_blocking_verified_cache() {
+        let directory = std::env::temp_dir()
+            .join(format!("axe-store-refresh-failure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
+        let url = format!(
+            "http://{}/",
+            listener.local_addr().expect("read loopback address")
+        );
+        let target = Target::detect().expect("supported target");
+        let index = index_with_target("cached", 2, target);
+        let mut config = empty_embedded_client(&index, url, NetworkPolicy::Offline).config;
+        config.metadata_timeout = Duration::from_secs(2);
+        let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
+        client.storage_roots_override = Some(vec![directory.clone()]);
+        cache_signed_index(&client, &index);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = index_request(&listener);
+                index_response(stream, "503 Service Unavailable", "", b"");
+            });
+            let error = client
+                .refresh_index()
+                .expect_err("explicit refresh must fail");
+            assert_eq!(
+                (error.stage, error.class),
+                (StoreStage::Index, FailureClass::Transient)
+            );
+            assert_eq!(error.source, "HTTP 503");
+        });
+        let result = client
+            .index(CachePolicy::CacheOnly)
+            .expect("load offline Index");
+        assert!(result.blocking_error.is_none());
+        assert_eq!(result.index.generation, 2);
+        assert!(result.index.tools.contains_key("cached"));
+        fs::remove_dir_all(directory).expect("remove refresh fixture");
     }
 
     fn index_with_target(name: &str, generation: u64, target: Target) -> StoreIndex {

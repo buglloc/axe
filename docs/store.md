@@ -14,7 +14,7 @@ Set the mode with `AXE_STORE_MODE` or `sshd --store-mode`:
 
 In `auto` and `cache-only`, AXE may fall back to `PATH` if delivery fails temporarily or a tool is unavailable. It does not fall back on signature, integrity, or configuration errors. `sshd` passes its mode to shell and exec sessions; child sessions cannot relax an inherited restriction.
 
-`axe refresh-tools` requires `auto` mode and fetches and verifies the current Index. `axe clean-tools` removes metadata for the current Store identity but keeps tool payloads that other identities can share. It skips inaccessible roots it discovers automatically but reports permission errors for an explicit `AXE_STORE_DIR`.
+`axe refresh-tools` requires `auto` mode and fetches and verifies the current Index. It exits with status 126 if the refresh fails, even if AXE can still use a verified Index from the cache. `axe clean-tools` removes metadata for the current Store identity but keeps tool payloads that other identities can share. It skips inaccessible roots it discovers automatically but reports permission errors for an explicit `AXE_STORE_DIR`.
 
 ## Package inventory
 

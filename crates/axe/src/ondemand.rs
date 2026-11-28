@@ -222,7 +222,9 @@ pub fn clean(args: Vec<OsString>) -> i32 {
 
 pub fn refresh(args: Vec<OsString>) -> i32 {
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
-        println!("Usage: refresh-tools\n\nFetch and verify the current AXE Store Index.");
+        println!(
+            "Usage: refresh-tools\n\nFetch and verify the current AXE Store Index. An unsuccessful refresh returns an error."
+        );
         return 0;
     }
     if args.len() != 1 {
