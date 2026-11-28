@@ -985,6 +985,80 @@ fn process_inspect_missing_pid_returns_a_valid_unavailable_stream() {
 }
 
 #[test]
+fn file_read_round_trips_json_expanding_utf8_and_binary_chunks() {
+    use base64::Engine as _;
+
+    let scratch = CaptureScratch::new();
+    let path = scratch.0.join("mixed");
+    let mut expected = vec![0_u8; 24 << 10];
+    expected.extend(std::iter::repeat_n(b'x', 72 << 10));
+    expected.extend_from_slice(b"\xff\x01");
+    fs::write(&path, &expected).expect("write mixed file");
+    let output = vzik()
+        .args(["file", "read"])
+        .arg(path)
+        .output()
+        .expect("read mixed file");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(output.stdout.ends_with(b"\n"));
+    assert!(
+        output
+            .stdout
+            .split_inclusive(|byte| *byte == b'\n')
+            .all(|line| line.len() as u64 <= vzik::GlobalLimits::targeted().max_line_bytes)
+    );
+    let records = json_lines(&output.stdout);
+    let mut chunks = records
+        .iter()
+        .filter(|record| record["data_kind"] == "file_chunk")
+        .map(|record| &record["data"])
+        .peekable();
+    let mut actual = Vec::new();
+    let mut saw_eof = false;
+    let mut encodings = std::collections::BTreeSet::new();
+    while let Some(chunk) = chunks.next() {
+        assert_eq!(chunk["offset"], actual.len());
+        let content = chunk["content"].as_str().expect("chunk content");
+        if chunk["eof"] == true {
+            assert!(content.is_empty());
+            assert_eq!(chunk["bytes"], 0);
+            assert!(chunks.peek().is_none());
+            saw_eof = true;
+            break;
+        }
+        let start = actual.len();
+        let encoding = chunk["encoding"].as_str().expect("encoding");
+        match encoding {
+            "utf-8" => actual.extend_from_slice(content.as_bytes()),
+            "base64" => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content)
+                    .expect("base64 chunk");
+                actual.extend_from_slice(&bytes);
+            }
+            _ => panic!("unexpected encoding: {encoding}"),
+        }
+        assert_eq!(chunk["bytes"], actual.len() - start);
+        encodings.insert(encoding);
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(encodings, ["base64", "utf-8"].into());
+    assert!(saw_eof);
+    let end = &records[records.len() - 2];
+    assert_eq!(end["type"], "capability_end");
+    assert_eq!(end["outcome"], "complete");
+    let terminal = records.last().expect("stream end");
+    assert_eq!(terminal["type"], "stream_end");
+    assert_eq!(terminal["collection_outcome"], "complete");
+    assert_eq!(terminal["truncated"], false);
+}
+
+#[test]
 fn source_failure_at_record_budget_preserves_coverage_and_closes_the_stream() {
     use std::os::unix::net::UnixListener;
 

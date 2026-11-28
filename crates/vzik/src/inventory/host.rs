@@ -32,6 +32,7 @@ const PROCESS_ANCESTRY_MAX: usize = 32;
 const MOUNT_SOURCE_BYTES: u64 = 16 << 20;
 const RESOLVER_SOURCE_BYTES: u64 = 256 << 10;
 const FILE_CHUNK_BYTES: usize = 48 << 10;
+const FILE_CONTENT_JSON_BYTES: usize = crate::cli::MAX_LINE_BYTES as usize / 2;
 
 pub fn run<W: Write>(
     invocation: &Invocation,
@@ -1690,8 +1691,8 @@ fn file_read<W: Write>(
 
         let bytes = &buffer[..read];
         let (encoding, content) = match std::str::from_utf8(bytes) {
-            Ok(text) => ("utf-8", text.to_owned()),
-            Err(_) => (
+            Ok(text) if file_chunk_text_fits(text)? => ("utf-8", text.to_owned()),
+            _ => (
                 "base64",
                 base64::engine::general_purpose::STANDARD.encode(bytes),
             ),
@@ -1740,6 +1741,16 @@ fn file_read<W: Write>(
     }
 
     Ok(finish(coverage, !eof, (!eof).then_some("max_bytes")))
+}
+
+fn file_chunk_text_fits(text: &str) -> Result<bool, ProtocolError> {
+    if text.len() <= (FILE_CONTENT_JSON_BYTES - 2) / 6 {
+        return Ok(true);
+    }
+    let size = json_bytes(text).map_err(|error| {
+        ProtocolError::Internal(format!("serialize file chunk text: {error}"))
+    })?;
+    Ok(size <= FILE_CONTENT_JSON_BYTES)
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
