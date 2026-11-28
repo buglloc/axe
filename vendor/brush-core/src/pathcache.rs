@@ -9,9 +9,23 @@ use std::path::PathBuf;
 pub struct PathCache {
     /// The cache itself.
     cache: std::collections::HashMap<String, PathBuf>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    path_revision: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    relative_cwd: Option<PathBuf>,
 }
 
 impl PathCache {
+    pub(crate) fn is_current(&self, path_revision: u64, cwd: &std::path::Path) -> bool {
+        self.path_revision == path_revision && self.relative_cwd.as_deref().is_none_or(|old| old == cwd)
+    }
+
+    pub(crate) fn update_context(&mut self, path_revision: u64, relative_cwd: Option<PathBuf>) {
+        self.reset();
+        self.path_revision = path_revision;
+        self.relative_cwd = relative_cwd;
+    }
+
     /// Clears all elements from the cache.
     pub fn reset(&mut self) {
         self.cache.clear();

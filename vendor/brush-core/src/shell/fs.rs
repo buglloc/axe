@@ -1,16 +1,20 @@
 //! Filesystem interaction in the shell.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use normalize_path::NormalizePath as _;
 
 use crate::{
     ExecutionParameters, ShellFd,
     env::{EnvironmentLookup, EnvironmentScope},
-    error, openfiles, pathsearch,
+    error, openfiles, pathcache, pathsearch,
     sys::users,
     variables,
 };
+
+static EMPTY_PATH_CACHE: LazyLock<pathcache::PathCache> = LazyLock::new(pathcache::PathCache::default);
 
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Sets the shell's current working directory to the given path.
@@ -83,6 +87,45 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
     }
 
+    fn path_value(&self) -> Option<Cow<'_, str>> {
+        let (_, var) = self.env.get("PATH")?;
+        (!matches!(var.value(), variables::ShellValue::Unset(_)))
+            .then(|| var.value().to_cow_str(self))
+    }
+
+    fn path_dirs<'a>(&'a self, value: Option<&'a str>) -> impl Iterator<Item = PathBuf> + 'a {
+        value
+            .into_iter()
+            .flat_map(crate::sys::fs::split_paths)
+            .map(|dir| if dir.is_relative() { self.working_dir().join(dir) } else { dir })
+    }
+
+    fn path_is_temporary(&self) -> bool {
+        self.env
+            .get("PATH")
+            .is_some_and(|(scope, _)| scope == EnvironmentScope::Command)
+    }
+
+    pub(crate) fn current_path_cache(&self) -> &pathcache::PathCache {
+        if self.program_location_cache.is_current(self.env.path_revision(), self.working_dir()) {
+            &self.program_location_cache
+        } else {
+            &EMPTY_PATH_CACHE
+        }
+    }
+
+    pub(crate) fn current_path_cache_mut(&mut self) -> &mut pathcache::PathCache {
+        let generation = self.env.path_revision();
+        if !self.program_location_cache.is_current(generation, self.working_dir()) {
+            let relative = self.path_is_temporary() || self.path_value().is_some_and(|path| {
+                crate::sys::fs::split_paths(path.as_ref()).any(|dir| dir.is_relative())
+            });
+            let cwd = relative.then(|| self.working_dir().to_owned());
+            self.program_location_cache.update_context(generation, cwd);
+        }
+        &mut self.program_location_cache
+    }
+
     /// Finds executables with the given name in the shell's current PATH, yielding each match
     /// in search order.
     ///
@@ -93,10 +136,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         &'a self,
         filename: &'a str,
     ) -> impl Iterator<Item = PathBuf> + 'a {
-        let path_var = self.env.get_str("PATH", self).unwrap_or_default();
-        let paths = crate::sys::fs::split_paths(path_var.as_ref());
-
-        pathsearch::search_for_executable(paths, filename)
+        let path = self.path_value();
+        pathsearch::search_for_executable(self.path_dirs(path.as_deref()), filename)
     }
 
     /// Finds executables in the shell's current default PATH, with filenames matching the
@@ -110,10 +151,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         filename_prefix: &str,
         case_insensitive: bool,
     ) -> impl Iterator<Item = PathBuf> {
-        let path_var = self.env.get_str("PATH", self).unwrap_or_default();
-        let paths = crate::sys::fs::split_paths(path_var.as_ref());
-
-        pathsearch::search_for_executable_with_prefix(paths, filename_prefix, case_insensitive)
+        let path = self.path_value();
+        pathsearch::search_for_executable_with_prefix(
+            self.path_dirs(path.as_deref()),
+            filename_prefix,
+            case_insensitive,
+        )
     }
 
     /// Determines whether the given filename is the name of an executable in one of the
@@ -144,15 +187,16 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     where
         String: From<S>,
     {
-        if let Some(cached_path) = self.program_location_cache.get(&candidate_name) {
-            Some(cached_path)
-        } else if let Some(found_path) = self.find_first_executable_in_path(&candidate_name) {
-            self.program_location_cache
-                .set(candidate_name, found_path.clone());
-            Some(found_path)
-        } else {
-            None
+        if self.path_is_temporary() {
+            return self.find_first_executable_in_path(candidate_name);
         }
+        if let Some(path) = self.current_path_cache().get(&candidate_name) {
+            return Some(path);
+        }
+
+        let path = self.find_first_executable_in_path(&candidate_name)?;
+        self.current_path_cache_mut().set(candidate_name, path.clone());
+        Some(path)
     }
 
     /// Resolves a command name by searching the shell's current PATH.
@@ -165,9 +209,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     ///
     /// * `candidate_name` - The name of the command to resolve.
     pub fn resolve_command_in_path<S: AsRef<str>>(&self, candidate_name: S) -> Option<PathBuf> {
-        let path_var = self.env.get_str("PATH", self).unwrap_or_default();
-        let paths = crate::sys::fs::split_paths(path_var.as_ref());
-        pathsearch::resolve_command(paths, candidate_name.as_ref())
+        let path = self.path_value();
+        pathsearch::resolve_command(self.path_dirs(path.as_deref()), candidate_name.as_ref())
     }
 
     /// Like [`Self::resolve_command_in_path`], but consults the shell's hash-based path cache
@@ -183,13 +226,15 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     where
         String: From<S>,
     {
-        if let Some(cached_path) = self.program_location_cache.get(&candidate_name) {
+        if self.path_is_temporary() {
+            return self.resolve_command_in_path(candidate_name);
+        }
+        if let Some(cached_path) = self.current_path_cache().get(&candidate_name) {
             return Some(cached_path);
         }
 
         let found_path = self.resolve_command_in_path(candidate_name.as_ref())?;
-        self.program_location_cache
-            .set(candidate_name, found_path.clone());
+        self.current_path_cache_mut().set(candidate_name, found_path.clone());
 
         Some(found_path)
     }
@@ -210,6 +255,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             ))
         } else {
             self.resolve_command_in_path_using_cache(name)
+                .map(|path| if path.is_relative() { self.working_dir().join(path) } else { path })
         }
     }
 

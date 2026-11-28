@@ -73,6 +73,8 @@ pub struct ShellEnvironment {
     export_variables_on_modification: bool,
     /// Count of total entries (may include duplicates with shadowed variables).
     entry_count: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    path_revision: u64,
 }
 
 impl Default for ShellEnvironment {
@@ -88,7 +90,12 @@ impl ShellEnvironment {
             scopes: vec![(EnvironmentScope::Global, ShellVariableMap::default())],
             export_variables_on_modification: false,
             entry_count: 0,
+            path_revision: 0,
         }
+    }
+
+    pub(crate) const fn path_revision(&self) -> u64 {
+        self.path_revision
     }
 
     /// Returns how many scopes deep the environment is.
@@ -114,7 +121,10 @@ impl ShellEnvironment {
         // TODO(env): Should we panic instead on failure? It's effectively a broken invariant.
         // Either way, don't pop a scope that isn't the one expected.
         match self.scopes.last() {
-            Some((actual_scope_type, _)) if *actual_scope_type == expected_scope_type => {
+            Some((actual_scope_type, vars)) if *actual_scope_type == expected_scope_type => {
+                if expected_scope_type != EnvironmentScope::Command && vars.get("PATH").is_some() {
+                    self.path_revision = self.path_revision.wrapping_add(1);
+                }
                 self.scopes.pop();
                 Ok(())
             }
@@ -213,6 +223,9 @@ impl ShellEnvironment {
         // Look through scopes, from the top of the stack on down.
         for (scope_type, map) in self.scopes.iter_mut().rev() {
             if let Some(var) = map.get_mut(name.as_ref()) {
+                if name.as_ref() == "PATH" {
+                    self.path_revision = self.path_revision.wrapping_add(1);
+                }
                 return Some((*scope_type, var));
             }
         }
@@ -269,6 +282,9 @@ impl ShellEnvironment {
             let unset_result = Self::try_unset_in_map(map, name)?;
 
             if unset_result.is_some() {
+                if name == "PATH" {
+                    self.path_revision = self.path_revision.wrapping_add(1);
+                }
                 // If we end up finding a local in the top-most local frame, then we replace
                 // it with a placeholder.
                 if matches!(scope_type, EnvironmentScope::Local) && local_count == 1 {
@@ -347,11 +363,15 @@ impl ShellEnvironment {
         lookup_policy: EnvironmentLookup,
     ) -> Option<&mut ShellVariable> {
         let mut looks_in = lookup_policy.scope_filter();
-        self.scopes
-            .iter_mut()
-            .rev()
-            .filter(|(t, _)| looks_in(*t))
-            .find_map(|(_, var_map)| var_map.get_mut(name.as_ref()))
+        for (_, vars) in self.scopes.iter_mut().rev().filter(|(t, _)| looks_in(*t)) {
+            if let Some(var) = vars.get_mut(name.as_ref()) {
+                if name.as_ref() == "PATH" {
+                    self.path_revision = self.path_revision.wrapping_add(1);
+                }
+                return Some(var);
+            }
+        }
+        None
     }
 
     /// Update a variable in the environment, or add it if it doesn't already exist.
@@ -447,9 +467,13 @@ impl ShellEnvironment {
         if self.export_variables_on_modification {
             var.export();
         }
+        let name = name.into();
 
         for (scope_type, map) in self.scopes.iter_mut().rev() {
             if *scope_type == target_scope {
+                if name == "PATH" {
+                    self.path_revision = self.path_revision.wrapping_add(1);
+                }
                 let prev_var = map.set(name, var);
                 if prev_var.is_none() {
                     self.entry_count += 1;

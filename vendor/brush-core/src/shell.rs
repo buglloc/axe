@@ -521,12 +521,12 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
 
     /// Returns the shell's program location cache.
     pub fn program_location_cache(&self) -> &pathcache::PathCache {
-        &self.program_location_cache
+        self.current_path_cache()
     }
 
     /// Returns a mutable reference to the shell's program location cache.
     pub fn program_location_cache_mut(&mut self) -> &mut pathcache::PathCache {
-        &mut self.program_location_cache
+        self.current_path_cache_mut()
     }
 
     /// Returns the shell's completion configuration.
