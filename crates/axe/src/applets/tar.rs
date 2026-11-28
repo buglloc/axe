@@ -1505,10 +1505,9 @@ impl Mtime {
         use nix::sys::stat::{UtimensatFlags, utimensat};
         use nix::sys::time::TimeSpec;
 
-        let seconds = self.seconds as libc::time_t;
-        if i128::from(seconds) != i128::from(self.seconds) {
-            return Err(invalid("modification time is out of range"));
-        }
+        let seconds = i128::from(self.seconds)
+            .try_into()
+            .map_err(|_| invalid("modification time is out of range"))?;
         utimensat(
             AT_FDCWD,
             path,
