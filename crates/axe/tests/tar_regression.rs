@@ -1084,10 +1084,7 @@ fn creation_excludes_the_output_inode_but_keeps_unfollowed_symlinks() {
         let mut members: Vec<_> = text.lines().collect();
         members.sort_unstable();
         assert_eq!(members, expected);
-        let extracted = run_tar(
-            scratch.path(),
-            &["xzOf", "tree/backup.tgz", "tree/member"],
-        );
+        let extracted = run_tar(scratch.path(), &["xzOf", "tree/backup.tgz", "tree/member"]);
         assert_status(&extracted, 0);
         assert_eq!(extracted.stdout, b"payload\n");
     }
