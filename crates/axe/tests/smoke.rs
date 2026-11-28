@@ -1419,6 +1419,59 @@ fn shell_large_here_string_has_all_bytes_and_final_newline() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "2097153");
 }
 
+#[cfg(unix)]
+#[test]
+fn shell_moves_fds_without_closing_the_destination() {
+    let scratch = Scratch::new("shell-fd-move");
+    let output = run_with_input_before_deadline(
+        offline_axe(&scratch).args([
+            "--no-config",
+            "--norc",
+            "--noprofile",
+            "-c",
+            r#"
+            echo moved 3>&1- >&3
+            exec 3<<< $'inside\noutside'
+            {
+                read -r value <&4
+                printf '%s\n' "$value"
+                read -r unused 2>/dev/null <&3 && printf 'source still open\n'
+            } 4<&3-
+            read -r value <&3
+            printf '%s\n' "$value"
+            "#,
+        ]),
+        b"",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"moved\ninside\noutside\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shell_process_substitution_preserves_persistent_high_fds() {
+    let scratch = Scratch::new("shell-fd-allocation");
+    let output = run_with_input_before_deadline(
+        offline_axe(&scratch).args([
+            "--no-config",
+            "--norc",
+            "--noprofile",
+            "-c",
+            r#"
+            exec 63<<< persistent
+            cat /dev/fd/63 <(printf 'substitution\n')
+            "#,
+        ]),
+        b"",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"persistent\nsubstitution\n");
+}
+
 #[test]
 fn xargs_replace_processes_one_logical_line_per_command() {
     let output = run_with_input(
