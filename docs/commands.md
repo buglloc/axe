@@ -63,6 +63,10 @@ then a new line and `$` for a regular user or `#` for root. The blank line
 appears even before the first prompt. The executable's filename does not
 affect the prompt.
 
+Prompt date escapes and `HISTTIMEFORMAT` use the time zone AXE starts with.
+To choose another zone, set `TZ` before launching AXE; changing it inside the
+shell does not affect these formats.
+
 AXE does not automatically load `~/.bashrc` or `~/.brushrc`. An inherited
 `PS1`, including an empty value, still takes precedence over the default.
 `--rcfile` is also ignored because AXE supplies `--norc`. A login shell

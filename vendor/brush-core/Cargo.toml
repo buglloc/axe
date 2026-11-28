@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "brush-core"
-version = "0.5.0"
+version = "0.6.0"
 build = false
 autolib = false
 autobins = false
@@ -43,7 +43,7 @@ serde = [
     "dep:serde",
     "brush-parser/serde",
     "rpds/serde",
-    "chrono/serde",
+    "jiff/serde",
 ]
 
 [lib]
@@ -93,16 +93,13 @@ version = "0.1.89"
 version = "3.9.1"
 
 [dependencies.brush-parser]
-version = "^0.4.0"
+version = "^0.5.0"
 
 [dependencies.cached]
 version = "2.0.2"
 
 [dependencies.cfg-if]
 version = "1.0.4"
-
-[dependencies.chrono]
-version = "0.4.44"
 
 [dependencies.color-print]
 version = "0.3.7"
@@ -115,6 +112,9 @@ version = "0.3.32"
 
 [dependencies.inherent]
 version = "1.0.13"
+
+[dependencies.jiff]
+version = "0.2.43"
 
 [dependencies.itertools]
 version = "0.15.0"
@@ -220,6 +220,10 @@ version = "2.1.1"
 [target.wasm32-unknown-unknown.dependencies.getrandom]
 version = "0.4.2"
 features = ["wasm_js"]
+
+[target.wasm32-unknown-unknown.dependencies.jiff]
+version = "0.2.43"
+features = ["js"]
 
 [target.wasm32-unknown-unknown.dependencies.uuid]
 version = "1"

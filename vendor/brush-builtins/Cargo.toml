@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88.0"
 name = "brush-builtins"
-version = "0.2.0"
+version = "0.3.0"
 build = false
 autolib = false
 autobins = false
@@ -171,16 +171,13 @@ path = "tests/task_spawner_tests.rs"
 version = "^0.1.0"
 
 [dependencies.brush-core]
-version = "^0.5.0"
+version = "^0.6.0"
 
 [dependencies.brush-parser]
-version = "^0.4.0"
+version = "^0.5.0"
 
 [dependencies.cfg-if]
 version = "1.0.4"
-
-[dependencies.chrono]
-version = "0.4.44"
 
 [dependencies.fancy-regex]
 version = "0.20.0"
@@ -217,6 +214,7 @@ features = ["unstable"]
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.procfs]
 version = "0.18.0"
+default-features = false
 
 [target."cfg(any(unix, windows))".dependencies.tokio]
 version = "1.52.3"

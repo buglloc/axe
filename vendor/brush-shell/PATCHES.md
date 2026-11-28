@@ -1,7 +1,7 @@
 # brush-shell patches
 
-Source: the `brush-shell` 0.4.0 package from the `reubeno/brush` git
-repository, revision `6a688f192455f65ece4cfd7dd26300d06804d5ae` (path
+Source: the `brush-shell` 0.5.0 package from the `reubeno/brush` git
+repository, revision `c10a42388bced8949a905fb784040ca31eb1ae93` (path
 `brush-shell`; the same fork revision is recorded in the root
 `[workspace.metadata.brush-fork]`). Everything not listed below is upstream
 source at that revision.
@@ -23,8 +23,8 @@ source at that revision.
   Basic and Reedline keep a two-worker multi-thread runtime because
   Reedline uses `block_in_place`. Upstream always builds a multi-thread
   runtime on Unix.
-- `human_panic` handler removed: panics print the standard Rust diagnostic to
-  stderr instead of writing a report file; terminal reset is kept.
+- Uses the standard Rust panic diagnostic on stderr without writing a report
+  file or depending on `human-panic`. Keeps terminal reset on panic.
 - Standalone manifest without upstream workspace lockfiles or CI metadata; AXE
   owns the workspace lock and command registration.
 
