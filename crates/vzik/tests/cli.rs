@@ -1019,6 +1019,91 @@ fn capture_directory_preserves_byte_paths_and_seals_degraded_evidence() {
 }
 
 #[test]
+fn capture_artifact_write_failure_has_its_own_status_and_path() {
+    use std::os::unix::process::CommandExt as _;
+
+    let scratch = CaptureScratch::new();
+    let input = scratch.0.join("input");
+    fs::write(&input, vec![b'x'; 4096]).expect("fixture file");
+    let bundle = scratch.0.join("too-small");
+    let mut cmd = vzik();
+    cmd.args(["capture", "file", "read"])
+        .arg(&input)
+        .arg("--output-dir")
+        .arg(&bundle);
+    // SAFETY: Both functions are async-signal-safe and modify only the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().expect("capture with file size limit");
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.stderr);
+    assert!(output.stdout.is_empty());
+    assert!(!bundle.join("receipt.json").exists());
+    let diagnostic = &json_lines(&output.stderr)[0];
+    assert_eq!(diagnostic["code"], "capture_io_failed");
+    assert_eq!(diagnostic["details"]["io_operation"], "write capture");
+    let capture = fs::canonicalize(bundle.join("capture.jsonl")).expect("partial capture");
+    assert_eq!(
+        diagnostic["details"]["path"],
+        capture.to_str().expect("UTF-8 path")
+    );
+    let saved = fs::read(bundle.join("stderr.jsonl")).expect("saved diagnostic");
+    let diagnostic = &json_lines(&saved)[0];
+    assert_eq!(diagnostic["code"], "capture_io_failed");
+    assert_eq!(
+        diagnostic["details"]["path"],
+        capture.to_str().expect("UTF-8 path")
+    );
+}
+
+#[test]
+fn real_stdout_write_failure_remains_status_five_and_preserves_sealed_capture() {
+    let scratch = CaptureScratch::new();
+    let input = scratch.0.join("input");
+    fs::write(&input, b"data").expect("fixture file");
+    let bundle = scratch.0.join("sealed");
+
+    for capture in [false, true] {
+        let mut cmd = vzik();
+        if capture {
+            cmd.arg("capture").arg("--output-dir").arg(&bundle);
+        }
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open failing stdout");
+        let output = cmd
+            .args(["file", "stat"])
+            .arg(&input)
+            .stdout(Stdio::from(full))
+            .output()
+            .expect("run with failing stdout");
+        assert_eq!(output.status.code(), Some(5), "{:?}", output.stderr);
+        assert_eq!(json_lines(&output.stderr)[0]["code"], "stdout_write_failed");
+    }
+
+    assert!(bundle.join("receipt.json").is_file());
+    let validated = vzik()
+        .arg("validate")
+        .arg(bundle.join("capture.jsonl"))
+        .output()
+        .expect("validate sealed capture");
+    assert!(validated.status.success(), "{:?}", validated.stderr);
+}
+
+#[test]
 fn capture_directory_refuses_existing_directories_files_and_symlinks() {
     use std::os::unix::fs::symlink;
 

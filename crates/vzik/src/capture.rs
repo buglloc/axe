@@ -20,9 +20,10 @@ const RECEIPT_SCHEMA: &str = "raskop/vzik-capture-receipt";
 pub enum Error {
     Collector(protocol::ProtocolError),
     Stream(stream::Error),
+    Stdout(io::Error),
     Io {
         operation: &'static str,
-        path: Option<PathBuf>,
+        path: PathBuf,
         source: io::Error,
     },
     Invalid(String),
@@ -33,7 +34,7 @@ impl Error {
         match self {
             Self::Collector(error) => error.exit_code(),
             Self::Stream(error) => error.exit_code(),
-            Self::Io { operation, .. } if *operation == "write summary" => 5,
+            Self::Stdout(_) => 5,
             Self::Io { .. } | Self::Invalid(_) => 4,
         }
     }
@@ -42,6 +43,7 @@ impl Error {
         match self {
             Self::Collector(error) => error.event_code(),
             Self::Stream(error) => error.event_code(),
+            Self::Stdout(_) => "stdout_write_failed",
             Self::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
                 "capture_path_exists"
             }
@@ -54,7 +56,7 @@ impl Error {
         match self {
             Self::Collector(error) => error.retryable(),
             Self::Stream(error) => error.retryable(),
-            Self::Io { source, .. } => crate::retryable_io(source),
+            Self::Stdout(source) | Self::Io { source, .. } => crate::retryable_io(source),
             Self::Invalid(_) => false,
         }
     }
@@ -63,13 +65,17 @@ impl Error {
         match self {
             Self::Collector(error) => error.details(),
             Self::Stream(error) => error.details(),
+            Self::Stdout(source) => json!({
+                "io_operation":"write summary",
+                "io_kind":format!("{:?}", source.kind()).to_ascii_lowercase(),
+            }),
             Self::Io {
                 operation,
                 path,
                 source,
             } => json!({
                 "io_operation":operation,
-                "path":path.as_deref().map(linux_path),
+                "path":linux_path(path),
                 "io_kind":format!("{:?}", source.kind()).to_ascii_lowercase(),
             }),
             Self::Invalid(_) => json!({}),
@@ -82,16 +88,12 @@ impl fmt::Display for Error {
         match self {
             Self::Collector(error) => write!(formatter, "collect evidence: {error}"),
             Self::Stream(error) => write!(formatter, "validate capture: {error}"),
+            Self::Stdout(source) => write!(formatter, "write summary: {source}"),
             Self::Io {
                 operation,
-                path: Some(path),
+                path,
                 source,
             } => write!(formatter, "{operation} {}: {source}", path.display()),
-            Self::Io {
-                operation,
-                path: None,
-                source,
-            } => write!(formatter, "{operation}: {source}"),
             Self::Invalid(message) => formatter.write_str(message),
         }
     }
@@ -141,6 +143,12 @@ pub fn execute(
     {
         Ok(completion) => completion,
         Err(error) => {
+            let error = match error {
+                protocol::ProtocolError::Write(source) => {
+                    io_path_error("write capture", &capture_path, source)
+                }
+                error => Error::Collector(error),
+            };
             crate::write_telemetry(
                 &mut saved_stderr,
                 error.event_code(),
@@ -153,22 +161,22 @@ pub fn execute(
             let _ = saved_stderr.sync_all();
             let _ = capture_file.flush();
             let _ = capture_file.sync_all();
-            return Err(Error::Collector(error));
+            return Err(error);
         }
     };
 
     capture_file
         .flush()
-        .map_err(|source| io_error("flush capture", source))?;
+        .map_err(|source| io_path_error("flush capture", &capture_path, source))?;
     capture_file
         .sync_all()
-        .map_err(|source| io_error("sync capture", source))?;
+        .map_err(|source| io_path_error("sync capture", &capture_path, source))?;
     saved_stderr
         .flush()
-        .map_err(|source| io_error("flush saved stderr", source))?;
+        .map_err(|source| io_path_error("flush saved stderr", &stderr_path, source))?;
     saved_stderr
         .sync_all()
-        .map_err(|source| io_error("sync saved stderr", source))?;
+        .map_err(|source| io_path_error("sync saved stderr", &stderr_path, source))?;
     drop(capture_file);
     drop(saved_stderr);
 
@@ -201,10 +209,11 @@ pub fn execute(
         },
     });
     serde_json::to_writer_pretty(&mut *stdout, &result)
-        .map_err(|source| io_error("write summary", io::Error::other(source)))?;
+        .map_err(|source| Error::Stdout(source.into()))?;
     stdout
         .write_all(b"\n")
-        .map_err(|source| io_error("write summary", source))?;
+        .and_then(|_| stdout.flush())
+        .map_err(Error::Stdout)?;
     Ok(completion)
 }
 
@@ -277,11 +286,11 @@ fn write_receipt(path: &Path, requested_path: &Path, receipt: &Value) -> Result<
     let mut file = create_new(path, requested_path, "create receipt")?;
     let result = (|| {
         serde_json::to_writer_pretty(&mut file, receipt)
-            .map_err(|source| io_error("encode receipt", io::Error::other(source)))?;
+            .map_err(|source| io_path_error("write receipt", path, source.into()))?;
         file.write_all(b"\n")
-            .map_err(|source| io_error("write receipt", source))?;
+            .map_err(|source| io_path_error("write receipt", path, source))?;
         file.sync_all()
-            .map_err(|source| io_error("sync receipt", source))
+            .map_err(|source| io_path_error("sync receipt", path, source))
     })();
 
     drop(file);
@@ -297,7 +306,8 @@ fn verify_receipt(
     stderr_path: &Path,
     expected: &Value,
 ) -> Result<(), Error> {
-    let encoded = fs::read(receipt_path).map_err(|source| io_error("read receipt", source))?;
+    let encoded = fs::read(receipt_path)
+        .map_err(|source| io_path_error("read receipt", receipt_path, source))?;
     let observed: Value = serde_json::from_slice(&encoded)
         .map_err(|source| Error::Invalid(format!("decode receipt: {source}")))?;
 
@@ -376,18 +386,10 @@ fn create_new(path: &Path, requested_path: &Path, operation: &'static str) -> Re
         .map_err(|source| io_path_error(operation, requested_path, source))
 }
 
-fn io_error(operation: &'static str, source: io::Error) -> Error {
-    Error::Io {
-        operation,
-        path: None,
-        source,
-    }
-}
-
 fn io_path_error(operation: &'static str, path: &Path, source: io::Error) -> Error {
     Error::Io {
         operation,
-        path: Some(path.to_path_buf()),
+        path: path.to_path_buf(),
         source,
     }
 }
