@@ -268,7 +268,10 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
     }
 
     let staged_index = read_index(&options.input.join("index.cbor.zst"), &trusted)?;
-    let manifests = read_staged_manifests(options.input, &staged_index, &trusted)?;
+    let StagedManifests {
+        files: manifests,
+        objects: mut required,
+    } = read_staged_manifests(options.input, &staged_index, &trusted)?;
 
     eprintln!("axe-store: publish: reading current remote Index");
     let remote = sink.get("index.cbor.zst")?;
@@ -301,11 +304,22 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
             .ok_or_else(|| format!("invalid object path {relative}"))?
             .parse::<Digest>()
             .map_err(|error| error.to_string())?;
+        if relative != expected.object_path() {
+            return Err(format!("noncanonical staged CAS key {relative}"));
+        }
         let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
         if Digest::of(&bytes) != expected {
             return Err(format!(
                 "staged object {} does not match its CAS key",
                 path.display()
+            ));
+        }
+        if let Some(size) = required.remove(&expected)
+            && u64::try_from(bytes.len()) != Ok(size)
+        {
+            return Err(format!(
+                "staged object {relative} has {} bytes, manifest expects {size}",
+                bytes.len()
             ));
         }
 
@@ -316,6 +330,14 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
             bytes.len()
         );
         sink.put_immutable(&relative, &bytes)?;
+    }
+    for (digest, size) in required {
+        let key = digest.object_path();
+        match sink.object_matches(&key, size, digest)? {
+            Some(true) => {}
+            Some(false) => return Err(format!("required object {key} has different bytes")),
+            None => return Err(format!("required object {key} is missing")),
+        }
     }
 
     let manifest_count = manifests.len();
@@ -342,11 +364,16 @@ fn publish_to(options: &PublishOptions<'_>, sink: &mut dyn ObjectSink) -> Result
     Ok(generation)
 }
 
+struct StagedManifests {
+    files: Vec<(String, Vec<u8>)>,
+    objects: BTreeMap<Digest, u64>,
+}
+
 fn read_staged_manifests(
     input: &Path,
     index: &StoreIndex,
     trusted: &TrustedKeys,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<StagedManifests, String> {
     let mut expected = BTreeMap::new();
     for (name, entry) in &index.tools {
         let path = entry.manifest_path();
@@ -359,6 +386,7 @@ fn read_staged_manifests(
     }
 
     let mut manifests = Vec::with_capacity(expected.len());
+    let mut objects = BTreeMap::new();
     for path in files_under(&input.join("tools"))? {
         let relative = relative_key(input, &path)?;
         let (name, entry) = expected
@@ -380,13 +408,33 @@ fn read_staged_manifests(
             .validate()
             .and_then(|()| manifest.validate_index_identity(name, entry))
             .map_err(|error| format!("validate staged manifest {}: {error}", path.display()))?;
+        for artifact in manifest
+            .versions
+            .values()
+            .flat_map(|version| version.targets.values())
+        {
+            let digest = artifact.object_sha256;
+            let size = artifact.compressed_size;
+            if objects
+                .insert(digest, size)
+                .is_some_and(|previous| previous != size)
+            {
+                return Err(format!(
+                    "staged manifests disagree on size of object {}",
+                    digest.object_path()
+                ));
+            }
+        }
         manifests.push((relative, bytes));
     }
 
     if let Some((path, _)) = expected.first_key_value() {
         return Err(format!("Index references missing staged manifest {path}"));
     }
-    Ok(manifests)
+    Ok(StagedManifests {
+        files: manifests,
+        objects,
+    })
 }
 
 fn reject_target_removals(current: &StoreIndex, staged: &StoreIndex) -> Result<(), String> {
@@ -438,8 +486,15 @@ struct RemoteObject {
     etag: String,
 }
 
+fn digest_matches(reader: impl Read, size: u64, digest: Digest) -> io::Result<bool> {
+    let mut reader = reader.take(size);
+    let actual = Digest::from_reader(&mut reader)?;
+    Ok(reader.limit() == 0 && actual == digest && reader.into_inner().read(&mut [0])? == 0)
+}
+
 trait ObjectSink {
     fn get(&mut self, key: &str) -> Result<Option<RemoteObject>, String>;
+    fn object_matches(&self, key: &str, size: u64, digest: Digest) -> Result<Option<bool>, String>;
     fn put_immutable(&mut self, key: &str, bytes: &[u8]) -> Result<(), String>;
     fn compare_and_swap_index(&mut self, bytes: &[u8], etag: Option<&str>) -> Result<(), String>;
 }
@@ -489,6 +544,18 @@ impl ObjectSink for DirectorySink {
             etag: format!("{}", Digest::of(&bytes)),
             bytes,
         }))
+    }
+
+    fn object_matches(&self, key: &str, size: u64, digest: Digest) -> Result<Option<bool>, String> {
+        let path = self.path(key);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("open {}: {error}", path.display())),
+        };
+        digest_matches(file, size, digest)
+            .map(Some)
+            .map_err(|error| format!("read {}: {error}", path.display()))
     }
 
     fn put_immutable(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
@@ -999,13 +1066,13 @@ impl S3Sink {
         expected_size: u64,
         expected_digest: Digest,
     ) -> Result<Option<bool>, String> {
-        self.get_limited(key, expected_size.saturating_add(1))
-            .map(|object| {
-                object.map(|object| {
-                    u64::try_from(object.bytes.len()) == Ok(expected_size)
-                        && Digest::of(&object.bytes) == expected_digest
-                })
-            })
+        let Some(mut response) = self.get_response(key)? else {
+            return Ok(None);
+        };
+        let reader = response.body_mut().as_reader();
+        digest_matches(reader, expected_size, expected_digest)
+            .map(Some)
+            .map_err(|error| format!("read s3://{}/{key}: {error}", self.bucket.name()))
     }
 
     fn complete_multipart_immutable(
@@ -1182,7 +1249,7 @@ impl S3Sink {
         })
     }
 
-    fn get_limited(&self, key: &str, limit: u64) -> Result<Option<RemoteObject>, String> {
+    fn get_response(&self, key: &str) -> Result<Option<ureq::http::Response<ureq::Body>>, String> {
         let object = self.key(key);
         let action = self.bucket.get_object(Some(&self.credentials), &object);
         let url = action.sign(S3_SIGNED_URL_TTL);
@@ -1198,6 +1265,13 @@ impl S3Sink {
         if !response.status().is_success() {
             return Err(self.response_error("GET", key, &mut response));
         }
+        Ok(Some(response))
+    }
+
+    fn get_limited(&self, key: &str, limit: u64) -> Result<Option<RemoteObject>, String> {
+        let Some(mut response) = self.get_response(key)? else {
+            return Ok(None);
+        };
 
         let etag = response
             .headers()
@@ -1338,6 +1412,10 @@ impl S3Sink {
 impl ObjectSink for S3Sink {
     fn get(&mut self, key: &str) -> Result<Option<RemoteObject>, String> {
         self.get_limited(key, self.max_metadata_bytes)
+    }
+
+    fn object_matches(&self, key: &str, size: u64, digest: Digest) -> Result<Option<bool>, String> {
+        self.remote_digest_matches(key, size, digest)
     }
 
     fn put_immutable(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1812,6 +1890,11 @@ mod tests {
         let input = workspace.join(name);
         fs::create_dir(&input).expect("create test stage");
         let version = format!("1.0.{variant}");
+        let payload = [variant];
+        let digest = Digest::of(&payload);
+        let object = input.join(digest.object_path());
+        fs::create_dir_all(object.parent().unwrap()).expect("create object directory");
+        fs::write(object, payload).expect("stage object");
         let manifest = axe_artifact::ToolManifest {
             schema_version: axe_artifact::SCHEMA_VERSION,
             id: "test/tool".into(),
@@ -1825,7 +1908,7 @@ mod tests {
                         axe_artifact::Target::X86_64Linux.to_string(),
                         axe_artifact::Artifact {
                             kind: axe_artifact::ArtifactKind::SingleBinary,
-                            object_sha256: Digest([variant; 32]),
+                            object_sha256: digest,
                             compressed_size: 1,
                             unpacked_size: 1,
                             unpacked_sha256: Digest([variant; 32]),
@@ -1928,6 +2011,48 @@ mod tests {
         assert!(sink.get("index.cbor.zst").unwrap().is_none());
     }
 
+    #[test]
+    fn publication_requires_all_manifest_objects_before_changing_index() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[45; 32]);
+        let workspace = TempWorkspace::new(&signing);
+        let (initial, _, _) = stage_test_index(&workspace.0, &signing, "initial", 1);
+        let (update, _, _) = stage_test_index(&workspace.0, &signing, "update", 2);
+        let options = |input| PublishOptions {
+            workspace: &workspace.0,
+            input,
+            backend: Backend::Directory,
+            directory: None,
+            config: Path::new("unused"),
+            allow_target_removal: false,
+        };
+        let mut sink = DirectorySink::new(&workspace.0.join("published"), "tools").unwrap();
+        publish_to(&options(&initial), &mut sink).expect("publish initial Index");
+        let index_path = sink.path("index.cbor.zst");
+        let original = fs::read(&index_path).unwrap();
+
+        let object_key = Digest::of(&[2]).object_path();
+        fs::remove_file(update.join(&object_key)).unwrap();
+        assert!(
+            publish_to(&options(&update), &mut sink)
+                .unwrap_err()
+                .contains("is missing")
+        );
+        assert_eq!(fs::read(&index_path).unwrap(), original);
+
+        let remote_object = sink.path(&object_key);
+        fs::create_dir_all(remote_object.parent().unwrap()).unwrap();
+        fs::write(&remote_object, [3]).unwrap();
+        assert!(
+            publish_to(&options(&update), &mut sink)
+                .unwrap_err()
+                .contains("different bytes")
+        );
+        assert_eq!(fs::read(&index_path).unwrap(), original);
+
+        fs::write(&remote_object, [2]).unwrap();
+        assert_eq!(publish_to(&options(&update), &mut sink).unwrap(), 2);
+    }
+
     struct RacingSink<'a> {
         inner: DirectorySink,
         winner: PublishOptions<'a>,
@@ -1936,6 +2061,15 @@ mod tests {
     impl ObjectSink for RacingSink<'_> {
         fn get(&mut self, key: &str) -> Result<Option<RemoteObject>, String> {
             self.inner.get(key)
+        }
+
+        fn object_matches(
+            &self,
+            key: &str,
+            size: u64,
+            digest: Digest,
+        ) -> Result<Option<bool>, String> {
+            self.inner.object_matches(key, size, digest)
         }
 
         fn put_immutable(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
