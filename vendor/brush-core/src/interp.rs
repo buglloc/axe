@@ -823,14 +823,15 @@ impl Execute for ast::CoprocessCommand {
         let (stdin_reader, stdin_writer) = sys::pipes::pipe()?;
         let (stdout_reader, stdout_writer) = sys::pipes::pipe()?;
 
+        // Clone before installing the parent endpoints so the coprocess can't
+        // keep its own input open after the parent closes the write end.
+        let mut child_shell = shell.clone();
+        child_shell.options_mut().interactive = false;
+
         // Allocate new fds in the (parent) shell for the read end of the coprocess's stdout
         // and the write end of the coprocess's stdin.
         let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
         let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
-
-        // Crete a subshell that the coprocess will own and run in.
-        let mut child_shell = shell.clone();
-        child_shell.options_mut().interactive = false;
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
@@ -841,20 +842,7 @@ impl Execute for ast::CoprocessCommand {
             .open_files
             .set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
-        let body = self.body.clone();
-        let join_handle = shell.task_spawner().spawn(async move {
-            let pipeline_context = PipelineExecutionContext {
-                shell: commands::ShellForCommand::ParentShell(&mut child_shell),
-                process_group_id: None,
-            };
-            let spawn_result = body
-                .execute_in_pipeline(pipeline_context, child_params)
-                .await?;
-            match spawn_result.wait().await? {
-                ExecutionWaitResult::Completed(result) => Ok(result),
-                ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
-            }
-        });
+        let join_handle = spawn_coprocess(child_shell, self.body.clone(), child_params).await;
 
         let job = shell.jobs_mut().add_as_current(jobs::Job::new(
             [jobs::JobTask::Internal(join_handle)],
@@ -877,6 +865,27 @@ impl Execute for ast::CoprocessCommand {
 
         Ok(ExecutionResult::success())
     }
+}
+
+fn spawn_coprocess<SE: extensions::ShellExtensions>(
+    mut shell: Shell<SE>,
+    body: ast::Command,
+    params: ExecutionParameters,
+) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
+    let spawner = shell.task_spawner().clone();
+    spawner.spawn_blocking(async move {
+        let stderr = params.try_stderr(&shell);
+        let context = PipelineExecutionContext {
+            shell: commands::ShellForCommand::ParentShell(&mut shell),
+            process_group_id: None,
+        };
+        let result = async {
+            let child = body.execute_in_pipeline(context, params).await?;
+            Ok(child.wait().await?.into())
+        }
+        .await;
+        Ok(shell.end_subshell(result, || stderr))
+    })
 }
 
 #[async_trait::async_trait]
@@ -1260,12 +1269,13 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
-                    let (installed_fd_num, substitution_file) = setup_process_substitution(
+                    let (installed_fd_num, substitution_file, task) = setup_process_substitution(
                         &context.shell,
                         &params,
                         kind,
                         subshell_command,
                     )?;
+                    drop(task.await);
 
                     params
                         .open_files
@@ -1969,12 +1979,9 @@ pub(crate) async fn setup_redirect(
                         | ast::IoFileRedirectKind::Append
                         | ast::IoFileRedirectKind::ReadAndWrite
                         | ast::IoFileRedirectKind::Clobber => {
-                            let (substitution_fd, substitution_file) = setup_process_substitution(
-                                shell,
-                                params,
-                                substitution_kind,
-                                subshell_cmd,
-                            )?;
+                            let (substitution_fd, substitution_file, task) =
+                                setup_process_substitution(shell, params, substitution_kind, subshell_cmd)?;
+                            drop(task.await);
 
                             let target_file = substitution_file.clone();
                             params.open_files.set_fd(substitution_fd, substitution_file);
@@ -2074,24 +2081,23 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
     }
 }
 
-fn setup_process_substitution(
-    shell: &Shell<impl extensions::ShellExtensions>,
+fn setup_process_substitution<SE: extensions::ShellExtensions>(
+    shell: &Shell<SE>,
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
-) -> Result<(ShellFd, OpenFile), error::Error> {
+) -> Result<(ShellFd, OpenFile, impl Future<Output = tasks::TaskHandle<()>> + use<SE>), error::Error> {
     let candidate_fd_num = (3..=63)
         .rev()
         .find(|&fd| params.fd_ref(shell, fd).is_none())
         .ok_or(error::ErrorKind::TooManyOpenFiles)?;
 
-    // TODO(execute): Don't execute synchronously!
-    // Execute in a subshell.
     let mut subshell = shell.clone();
 
     // Set up execution parameters for the child execution.
     let mut child_params = params.clone();
     child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+    child_params.background_pid_sender = None;
 
     // Set up pipe so we can connect to the command.
     let (reader, writer) = sys::pipes::pipe()?;
@@ -2108,18 +2114,14 @@ fn setup_process_substitution(
         }
     };
 
-    // Asynchronously spawn off the subshell; we intentionally don't block on its
-    // completion.
     let subshell_cmd = subshell_cmd.to_owned();
-    shell.task_spawner().spawn(async move {
-        // Intentionally ignore the result of the subshell command.
-        let _ = subshell_cmd
-            .list
-            .execute(&mut subshell, &child_params)
-            .await;
+    let spawner = shell.task_spawner().clone();
+    let task = spawner.spawn_blocking(async move {
+        let result = subshell_cmd.list.execute(&mut subshell, &child_params).await;
+        subshell.end_subshell(result, || child_params.try_stderr(&subshell));
     });
 
-    Ok((candidate_fd_num, target_file))
+    Ok((candidate_fd_num, target_file, task))
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {

@@ -33,9 +33,22 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let handle =
-        tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(future));
-    let task = TaskHandle::from_future(handle.map(|r| r.map_err(join_error)));
+    let handle = tokio::task::spawn_blocking(move || {
+        let caller = tokio::runtime::Handle::current();
+        if caller.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Ok(caller.block_on(future));
+        }
+
+        // Handle::block_on can't drive I/O on a current-thread runtime. Its
+        // only driver may be blocked reading from a pipe produced by this task.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(future);
+        runtime.shutdown_background();
+        Ok(result)
+    });
+    let task = TaskHandle::from_future(handle.map(|r| r.map_err(join_error)?));
     std::future::ready(task)
 }
 
