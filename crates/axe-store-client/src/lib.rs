@@ -448,15 +448,26 @@ impl Client {
             return Ok(memo.result.clone());
         }
 
-        let root = self.writable_metadata_storage();
-        let (mut snapshot, mut cache_error) = match root
-            .as_ref()
-            .map(|root| self.read_cached_index(&self.metadata_path(root).join("index")))
-            .transpose()
-        {
-            Ok(snapshot) => (snapshot.flatten(), None),
-            Err(error) => (None, Some(error)),
-        };
+        let mut snapshot: Option<IndexSnapshot> = None;
+        let mut cache_error = None;
+        for root in self.storage_roots() {
+            match self.read_cached_index(&self.metadata_path(&root).join("index")) {
+                Ok(Some(candidate))
+                    if snapshot
+                        .as_ref()
+                        .is_none_or(|current| candidate.priority() > current.priority()) =>
+                {
+                    snapshot = Some(candidate);
+                }
+                Err(error) => {
+                    cache_error.get_or_insert(error);
+                }
+                Ok(_) => {}
+            }
+        }
+        if snapshot.is_some() {
+            cache_error = None;
+        }
         let stale = force
             || snapshot
                 .as_ref()
@@ -466,7 +477,7 @@ impl Client {
             && stale;
 
         let refresh_error = if should_fetch {
-            match self.refresh_index_snapshot(root.as_deref(), &mut snapshot) {
+            match self.refresh_index_snapshot(&mut snapshot) {
                 Ok(()) => {
                     cache_error = None;
                     None
@@ -585,67 +596,61 @@ impl Client {
     }
 
     fn load_manifest(&self, entry: &StoreIndexEntry) -> Result<ToolManifest, StoreError> {
-        let cache = self.metadata_root().map(|root| {
-            root.join("tools")
-                .join(&entry.id)
-                .join("manifests")
-                .join(entry.manifest_sha256.to_string())
-        });
-        let cached = cache
-            .as_deref()
-            .map(|directory| self.read_cached_manifest(directory, entry))
-            .transpose();
-        let (cached_manifest, cache_state, corruption) = match cached {
-            Ok(Some(Some((manifest, state)))) => (Some(manifest), Some(state), None),
-            Ok(Some(None) | None) => (None, None, None),
-            Err(error) => {
-                if let Some(directory) = &cache {
-                    remove_metadata_cache(directory);
+        let relative = Path::new("tools")
+            .join(&entry.id)
+            .join("manifests")
+            .join(entry.manifest_sha256.to_string());
+        let mut cached = None;
+        let mut corruption = None;
+        for root in self.storage_roots() {
+            let directory = self.metadata_path(&root).join(&relative);
+            match self.read_cached_manifest(&directory, entry) {
+                Ok(Some((manifest, state))) if !state.is_stale() => return Ok(manifest),
+                Ok(Some((manifest, state))) if cached.is_none() => {
+                    cached = Some((manifest, state, directory));
                 }
-                (None, None, Some(error))
+                Err(error) => {
+                    corruption.get_or_insert(error);
+                }
+                Ok(_) => {}
             }
-        };
-
-        if cache_state.as_ref().is_some_and(|state| !state.is_stale()) {
-            return cached_manifest.ok_or_else(|| {
-                StoreError::integrity(
-                    StoreStage::Manifest,
-                    "fresh manifest cache is missing content",
-                )
-            });
         }
         if self.network_policy == NetworkPolicy::Offline {
-            return corruption.map_or_else(
-                || {
-                    cached_manifest.ok_or_else(|| {
-                        StoreError::transient(
-                            StoreStage::Manifest,
-                            "manifest is not cached and network access is disabled by AXE_STORE_MODE=cache-only",
-                        )
-                    })
-                },
-                Err,
-            );
+            if let Some((manifest, _, _)) = cached {
+                return Ok(manifest);
+            }
+            return Err(corruption.unwrap_or_else(|| {
+                StoreError::transient(
+                    StoreStage::Manifest,
+                    "manifest is not cached and network access is disabled by AXE_STORE_MODE=cache-only",
+                )
+            }));
         }
 
         let manifest_path = entry.manifest_path();
         let fetched = self.fetch(
             &manifest_path,
-            cache_state.as_ref().and_then(|state| state.etag.as_deref()),
+            cached
+                .as_ref()
+                .and_then(|(_, state, _)| state.etag.as_deref()),
             StoreStage::Manifest,
             self.config.max_metadata_bytes,
         );
         match fetched {
             Ok(Fetch::NotModified) => {
-                let manifest = cached_manifest.ok_or_else(|| {
-                    StoreError::integrity(
-                        StoreStage::Manifest,
-                        "server returned 304 without cached manifest",
-                    )
-                })?;
-                if let (Some(directory), Some(mut state)) = (&cache, cache_state) {
-                    state.checked_at = now_secs();
-                    write_state(directory, &state)?;
+                let (manifest, mut state, directory) = cached
+                    .filter(|(_, state, _)| state.etag.is_some())
+                    .ok_or_else(|| {
+                        StoreError::integrity(
+                            StoreStage::Manifest,
+                            "server returned 304 without a conditional manifest request",
+                        )
+                    })?;
+                state.checked_at = now_secs();
+                if let Err(error) = write_state(&directory, &state)
+                    && error.stage != StoreStage::Storage
+                {
+                    return Err(error);
                 }
                 Ok(manifest)
             }
@@ -665,9 +670,9 @@ impl Client {
                     ));
                 }
 
-                if let Some(directory) = &cache {
+                if let Some(directory) = self.metadata_root().map(|root| root.join(relative)) {
                     write_metadata(
-                        directory,
+                        &directory,
                         &bytes,
                         &MetadataState {
                             etag,
@@ -678,23 +683,14 @@ impl Client {
                 }
                 Ok(manifest)
             }
-            Err(error) => {
-                if let Some(corruption) = corruption {
-                    Err(corruption)
-                } else if error.class == FailureClass::Transient {
-                    cached_manifest.ok_or(error)
-                } else {
-                    Err(error)
-                }
-            }
+            Err(error) if error.class == FailureClass::Transient => cached
+                .map(|(manifest, _, _)| manifest)
+                .ok_or_else(|| corruption.unwrap_or(error)),
+            Err(error) => Err(error),
         }
     }
 
-    fn refresh_index_snapshot(
-        &self,
-        root: Option<&Path>,
-        snapshot: &mut Option<IndexSnapshot>,
-    ) -> Result<(), StoreError> {
+    fn refresh_index_snapshot(&self, snapshot: &mut Option<IndexSnapshot>) -> Result<(), StoreError> {
         let etag = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.freshness.etag.as_deref());
@@ -744,8 +740,8 @@ impl Client {
             }
         }
 
-        if let Some(root) = root {
-            match self.publish_index_snapshot(root, candidate, not_modified) {
+        if let Some(root) = self.writable_metadata_storage() {
+            match self.publish_index_snapshot(&root, candidate, not_modified) {
                 Ok(Some(current)) => *snapshot = Some(current),
                 Ok(None) => {}
                 Err(error) if error.class == FailureClass::Transient => {}
@@ -1079,6 +1075,16 @@ struct IndexSnapshot {
     bytes: Vec<u8>,
 }
 
+impl IndexSnapshot {
+    fn priority(&self) -> (u64, bool, u64) {
+        (
+            self.index.generation,
+            !self.freshness.is_stale(),
+            self.freshness.checked_at,
+        )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MetadataState {
@@ -1253,6 +1259,9 @@ fn read_index_snapshot(
         {
             return Ok(None);
         }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !path.exists() => {
+            return Ok(None);
+        }
         Err(error) => return Err(read_error(error)),
     };
     let mut reader = BufReader::new(file);
@@ -1328,11 +1337,6 @@ fn write_atomic(path: &Path, parts: &[&[u8]]) -> Result<(), StoreError> {
         let _ = fs::remove_file(&temporary);
     }
     result.map_err(|error| storage_error(path, error))
-}
-
-fn remove_metadata_cache(directory: &Path) {
-    let _ = fs::remove_file(directory.join("content"));
-    let _ = fs::remove_file(directory.join("state.json"));
 }
 
 pub(crate) fn storage_error(path: &Path, error: io::Error) -> StoreError {
@@ -2057,6 +2061,69 @@ mod tests {
             previous_etag = current_etag;
         }
         fs::remove_dir_all(directory).expect("remove concurrent cache fixture");
+    }
+
+    #[test]
+    fn restored_preferred_root_keeps_verified_fallback_metadata_available_offline() {
+        let directory =
+            std::env::temp_dir().join(format!("axe-store-root-recovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create recovery fixture");
+        let preferred = directory.join("preferred");
+        fs::write(&preferred, b"not a directory").expect("block preferred cache root");
+        let fallback = directory.join("fallback");
+        let target = Target::detect().expect("supported target");
+        let manifest = sign_document(
+            &manifest_with_targets("fallback", &[target]),
+            &SigningKey::from_bytes(&[17; 32]),
+        )
+        .expect("sign fallback manifest");
+        let mut index = index_with_target("fallback", 3, target);
+        index
+            .tools
+            .get_mut("fallback")
+            .expect("fallback tool")
+            .manifest_sha256 = Digest::of(&manifest);
+        let mut writer = empty_embedded_client(
+            &index,
+            "http://127.0.0.1:9/".into(),
+            NetworkPolicy::Offline,
+        );
+        writer.storage_roots_override = Some(vec![preferred.clone(), fallback.clone()]);
+        cache_signed_index(&writer, &index);
+        cache_signed_manifest(&writer, &index.tools["fallback"], &manifest);
+
+        fs::remove_file(&preferred).expect("restore preferred cache root");
+        fs::create_dir(&preferred).expect("make preferred root writable");
+        let restart = || {
+            let mut client =
+                Client::new(writer.config.clone(), NetworkPolicy::Offline).expect("restart client");
+            client.storage_roots_override = Some(vec![preferred.clone(), fallback.clone()]);
+            let resolved = client
+                .resolve("fallback", "stable")
+                .expect("use verified Index and manifest from fallback");
+            assert_eq!(resolved.version, "1.0.0");
+            assert_eq!(
+                client
+                    .index(CachePolicy::CacheOnly)
+                    .expect("read Index")
+                    .index
+                    .generation,
+                3
+            );
+        };
+        restart();
+        assert!(
+            fs::read_dir(&preferred)
+                .expect("read preferred root")
+                .next()
+                .is_none()
+        );
+
+        cache_signed_index(&writer, &index_with_target("old", 2, target));
+        cache_signed_manifest(&writer, &index.tools["fallback"], b"corrupt copy");
+        restart();
+        fs::remove_dir_all(directory).expect("remove recovery fixture");
     }
 
     #[test]

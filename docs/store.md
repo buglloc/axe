@@ -4,6 +4,8 @@ AXE Store delivers tools on demand. Nix builds the packages; `axe-store` signs t
 
 `AXE_STORE_DIR` sets the preferred cache root. AXE tries configured roots and the platform cache before searching writable persistent mounts, tmpfs, and the temporary directory. For package execution, AXE tries roots that permit execution before `noexec` roots, where Linux uses a sealed `memfd` for a static entrypoint.
 
+AXE can read verified metadata from any candidate root, even if a different root is preferred for new writes.
+
 Store metadata is isolated by URL, trust keys, and channel. Use separate roots for co-installed editions.
 
 Set the mode with `AXE_STORE_MODE` or `sshd --store-mode`:
