@@ -285,8 +285,10 @@ fn scan(mut input: impl BufRead) -> Result<Summary, Error> {
             }
             "data" => {
                 require_capability(object, open_capability.as_deref(), line_number)?;
-                if object.get("data").is_none() {
-                    return invalid(line_number, "data record lacks data");
+                required_string(object.get("data_kind"), line_number, "data_kind")?;
+                required_string(object.get("provider"), line_number, "provider")?;
+                if !object.get("data").is_some_and(Value::is_object) {
+                    return invalid(line_number, "data must be an object");
                 }
                 summary.data_records = summary.data_records.saturating_add(1);
             }
@@ -467,7 +469,11 @@ fn read_record(
     loop {
         let available = input.fill_buf().map_err(Error::Read)?;
         if available.is_empty() {
-            return Ok(!line.is_empty());
+            return if line.is_empty() {
+                Ok(false)
+            } else {
+                invalid(line_number, "record must end with LF")
+            };
         }
         let end = available
             .iter()
@@ -678,6 +684,53 @@ mod tests {
         assert_eq!(summary.command_id, "fixture");
         assert_eq!(summary.planned_capabilities.len(), 4);
         assert!(summary.not_started_capabilities.is_empty());
+    }
+
+    #[test]
+    fn rejects_record_without_final_lf() {
+        let mut fixture = encode_fixture(&mut stream_fixture());
+        assert_eq!(fixture.pop(), Some(b'\n'));
+        let error = scan(Cursor::new(fixture)).err().expect("missing LF");
+        assert_eq!(error.details()["line"], 11);
+        assert!(error.to_string().contains("record must end with LF"));
+    }
+
+    #[test]
+    fn validates_the_data_envelope_without_requiring_a_provider_schema() {
+        let data = json!({
+            "type":"data",
+            "capability":"fixture.complete",
+            "data_kind":"test_data",
+            "provider":"test_provider",
+            "data":{},
+        });
+        let mut records = stream_fixture();
+        records.insert(2, data.clone());
+        let summary =
+            scan(Cursor::new(encode_fixture(&mut records))).expect("valid data envelope");
+        assert_eq!(summary.data_records, 1);
+
+        for (field, invalid_value, message) in [
+            ("data_kind", None, "data_kind must be a string"),
+            ("data_kind", Some(json!(1)), "data_kind must be a string"),
+            ("provider", None, "provider must be a string"),
+            ("provider", Some(json!([])), "provider must be a string"),
+            ("data", None, "data must be an object"),
+            ("data", Some(Value::Null), "data must be an object"),
+            ("data", Some(json!([])), "data must be an object"),
+        ] {
+            records[2] = data.clone();
+            if let Some(invalid_value) = invalid_value {
+                records[2][field] = invalid_value;
+            } else {
+                records[2].as_object_mut().expect("data record").remove(field);
+            }
+            let error = scan(Cursor::new(encode_fixture(&mut records)))
+                .err()
+                .expect("invalid data envelope");
+            assert_eq!(error.details()["line"], 3, "{field}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]
