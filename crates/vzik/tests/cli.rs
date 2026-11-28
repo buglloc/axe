@@ -972,6 +972,33 @@ fn capture_directory_seals_complete_evidence_and_keeps_literal_option_paths() {
 }
 
 #[test]
+fn capture_relative_file_destinations_report_the_sealed_paths() {
+    let scratch = CaptureScratch::new();
+    fs::write(scratch.0.join("input"), b"evidence").expect("fixture file");
+    let output = vzik()
+        .current_dir(&scratch.0)
+        .args([
+            "capture", "--output", "a", "--receipt", "r", "file", "stat", "input",
+        ])
+        .output()
+        .expect("capture to relative files");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("capture summary");
+    let canonical = fs::canonicalize(&scratch.0).expect("canonical directory");
+    let receipt_path = canonical.join("r");
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt")).expect("receipt");
+    assert_eq!(summary["receipt"], receipt_path.to_str().expect("UTF-8 path"));
+    for (section, filename) in [("capture", "a"), ("stderr", "a.stderr")] {
+        assert_eq!(summary[section], receipt[section]["path"]);
+        assert_eq!(
+            summary[section],
+            canonical.join(filename).to_str().expect("UTF-8 path")
+        );
+    }
+}
+
+#[test]
 fn capture_directory_preserves_byte_paths_and_seals_degraded_evidence() {
     use base64::Engine as _;
     use std::ffi::OsString;

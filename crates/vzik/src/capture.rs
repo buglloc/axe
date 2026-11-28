@@ -194,9 +194,9 @@ pub fn execute(
         "schema_version": protocol::SCHEMA_VERSION,
         "collection_outcome": completion.outcome,
         "artifact_status": "sealed",
-        "receipt": linux_path(&receipt_requested),
-        "capture": linux_path(&capture_requested),
-        "stderr": linux_path(&stderr_requested),
+        "receipt": linux_path(&receipt_path),
+        "capture": capture["path"],
+        "stderr": receipt["stderr"]["path"],
         "command_id": capture["command_id"],
         "coverage_summary": {
             "stream_truncated": capture["stream_truncated"],
