@@ -565,6 +565,21 @@ fn store_mode_off_omits_store_commands_without_network_or_storage() {
             .iter()
             .all(|command| command["source"] != "store")
     );
+    let list = offline_axe(&scratch)
+        .env("AXE_STORE_MODE", "off")
+        .arg("--list")
+        .output()
+        .expect("list command names with Store disabled");
+    assert!(list.status.success(), "{list:?}");
+    let list = std::str::from_utf8(&list.stdout).expect("command names are UTF-8");
+    let names: Vec<_> = inventory["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(list.lines().collect::<Vec<_>>(), names);
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
     let lookup = Command::new(env!("CARGO_BIN_EXE_axe"))
         .env_clear()
         .env("HOME", scratch.path())

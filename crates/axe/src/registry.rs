@@ -72,7 +72,6 @@ impl std::str::FromStr for StoreMode {
 
 pub struct Registry {
     pub commands: HashMap<String, BundledCommand>,
-    pub visible_names: Vec<String>,
     pub blocking_index_error: Option<String>,
 }
 
@@ -128,76 +127,87 @@ impl StoreInfo {
 }
 
 pub(crate) fn bridge_command_names(store_mode: StoreMode) -> Vec<String> {
-    command_info()
-        .iter()
-        .filter(|command| {
-            store_mode != StoreMode::Off || matches!(command.source, CommandSource::Bundled)
+    let metadata = metadata();
+    let mut names: Vec<_> = installed_commands()
+        .keys()
+        .filter(|name| {
+            store_mode != StoreMode::Off
+                || !matches!(metadata.get(*name), Some(CommandMetadata::Store { .. }))
         })
-        .map(|command| command.name.clone())
-        .collect()
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names
 }
 
-#[derive(Clone)]
-struct RegisteredCommand {
-    entry: BundledFn,
-    shell_execution: ShellExecution,
-    info: CommandInfo,
+enum CommandMetadata {
+    Bundled {
+        canonical_name: Option<&'static str>,
+        alias_of: Option<&'static str>,
+        synopsis: Option<&'static str>,
+    },
+    Store {
+        canonical_name: Option<String>,
+        category: String,
+        synopsis: Option<String>,
+    },
 }
 
 #[derive(Default)]
 pub(crate) struct RegistryBuilder {
-    commands: HashMap<String, RegisteredCommand>,
+    commands: HashMap<String, BundledCommand>,
+    metadata: HashMap<String, CommandMetadata>,
 }
 
 impl RegistryBuilder {
     pub(crate) fn insert_bundled(
         &mut self,
         name: impl Into<String>,
-        synopsis: Option<&str>,
+        synopsis: Option<&'static str>,
         entry: BundledFn,
     ) {
-        let name = name.into();
-        let synopsis = synopsis.unwrap_or_else(|| bundled_synopsis(&name));
-        let info = CommandInfo {
-            canonical_name: name.clone(),
-            name: name.clone(),
-            source: CommandSource::Bundled,
-            category: bundled_category(&name).to_owned(),
-            alias_of: None,
-            synopsis: synopsis.to_owned(),
-        };
-        self.commands.insert(
-            name,
-            RegisteredCommand {
-                entry,
-                shell_execution: ShellExecution::Spawn,
-                info,
-            },
-        );
+        self.insert_local(name.into(), synopsis, entry, ShellExecution::Spawn);
     }
 
     pub(crate) fn insert_builtin_bundled(
         &mut self,
         name: impl Into<String>,
-        synopsis: &str,
+        synopsis: &'static str,
         entry: BundledFn,
         callback: InProcessFn,
     ) {
-        let name = name.into();
-        let info = CommandInfo {
-            canonical_name: name.clone(),
-            name: name.clone(),
-            source: CommandSource::Bundled,
-            category: bundled_category(&name).to_owned(),
-            alias_of: None,
-            synopsis: synopsis.to_owned(),
-        };
+        self.insert_local(
+            name.into(),
+            Some(synopsis),
+            entry,
+            ShellExecution::Builtin(callback),
+        );
+    }
+
+    fn insert_local(
+        &mut self,
+        name: String,
+        synopsis: Option<&'static str>,
+        entry: BundledFn,
+        shell_execution: ShellExecution,
+    ) {
+        if let Some(synopsis) = synopsis {
+            self.metadata.insert(
+                name.clone(),
+                CommandMetadata::Bundled {
+                    canonical_name: None,
+                    alias_of: None,
+                    synopsis: Some(synopsis),
+                },
+            );
+        } else {
+            self.metadata.remove(&name);
+        }
         self.commands.insert(
             name,
-            RegisteredCommand {
+            BundledCommand {
                 entry,
-                shell_execution: ShellExecution::Builtin(callback),
-                info,
+                shell_execution,
             },
         );
     }
@@ -205,7 +215,7 @@ impl RegistryBuilder {
     pub(crate) fn insert_bundled_if_vacant(
         &mut self,
         name: &str,
-        synopsis: Option<&str>,
+        synopsis: Option<&'static str>,
         entry: BundledFn,
     ) {
         if !self.commands.contains_key(name) {
@@ -231,86 +241,57 @@ impl RegistryBuilder {
             return;
         }
 
-        let synopsis = synopsis
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Run the {name} AXE Store tool"));
-        let info = CommandInfo {
-            name: name.to_owned(),
-            canonical_name: canonical_name.to_owned(),
-            source: CommandSource::Store,
-            category: category.to_owned(),
-            alias_of: (name != canonical_name).then(|| canonical_name.to_owned()),
-            synopsis,
-        };
-        self.commands.insert(
+        self.metadata.insert(
             name.to_owned(),
-            RegisteredCommand {
-                entry,
-                shell_execution: ShellExecution::Spawn,
-                info,
+            CommandMetadata::Store {
+                canonical_name: (name != canonical_name).then(|| canonical_name.to_owned()),
+                category: category.to_owned(),
+                synopsis: synopsis.map(str::to_owned),
             },
         );
+        self.commands
+            .insert(name.to_owned(), BundledCommand::spawn(entry));
     }
 
     fn contains_key(&self, name: &str) -> bool {
         self.commands.contains_key(name)
     }
 
-    fn local_command_requires_store(&self, name: &str) -> bool {
-        self.commands.get(name).is_some_and(|command| {
-            matches!(command.info.canonical_name.as_str(), "commands" | "sshd")
-        })
-    }
-
-    fn local_command_uses_store_cache_only(&self, name: &str) -> bool {
-        self.commands
-            .get(name)
-            .is_some_and(|command| command.info.canonical_name == "sshd")
+    fn canonical_name<'a>(&self, name: &'a str) -> &'a str {
+        match self.metadata.get(name) {
+            Some(CommandMetadata::Bundled {
+                canonical_name: Some(canonical),
+                ..
+            }) => canonical,
+            _ => name,
+        }
     }
 
     fn entry(&self, name: &str) -> Option<BundledFn> {
         self.commands.get(name).map(|command| command.entry)
     }
 
-    fn insert_alias(&mut self, name: String, target: &str, synopsis: Option<&str>) {
-        let target = self
-            .commands
-            .get(target)
-            .expect("alias target was checked before insertion");
-        let info = CommandInfo {
-            name: name.clone(),
-            canonical_name: target.info.canonical_name.clone(),
-            source: target.info.source,
-            category: target.info.category.clone(),
-            alias_of: Some(target.info.name.clone()),
-            synopsis: synopsis.unwrap_or(&target.info.synopsis).to_owned(),
+    fn insert_alias(&mut self, name: &str, target: &'static str, synopsis: Option<&'static str>) {
+        let inherited_synopsis = match self.metadata.get(target) {
+            Some(CommandMetadata::Bundled { synopsis, .. }) => *synopsis,
+            _ => None,
         };
-        self.commands.insert(
-            name,
-            RegisteredCommand {
-                entry: alias_entry as BundledFn,
-                shell_execution: target.shell_execution,
-                info,
+        let shell_execution = self.commands[target].shell_execution;
+        self.metadata.insert(
+            name.to_owned(),
+            CommandMetadata::Bundled {
+                canonical_name: Some(self.canonical_name(target)),
+                alias_of: Some(target),
+                synopsis: synopsis.or(inherited_synopsis),
             },
         );
-    }
-
-    fn finish(self) -> (HashMap<String, BundledCommand>, Vec<CommandInfo>) {
-        let mut entries = HashMap::with_capacity(self.commands.len());
-        let mut info = Vec::with_capacity(self.commands.len());
-        for (name, command) in self.commands {
-            entries.insert(
-                name,
-                BundledCommand {
-                    entry: command.entry,
-                    shell_execution: command.shell_execution,
-                },
-            );
-            info.push(command.info);
-        }
-        info.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-
-        (entries, info)
+        self.commands.insert(
+            name.to_owned(),
+            BundledCommand {
+                entry: alias_entry as BundledFn,
+                shell_execution,
+            },
+        );
     }
 }
 
@@ -540,12 +521,64 @@ struct RuntimeAlias {
 }
 
 static ALIASES: OnceLock<HashMap<String, RuntimeAlias>> = OnceLock::new();
+static COMMAND_METADATA: OnceLock<HashMap<String, CommandMetadata>> = OnceLock::new();
 static COMMAND_INFO: OnceLock<Vec<CommandInfo>> = OnceLock::new();
 
-pub(crate) fn command_info() -> &'static [CommandInfo] {
-    COMMAND_INFO
+fn metadata() -> &'static HashMap<String, CommandMetadata> {
+    COMMAND_METADATA
         .get()
-        .expect("command information is initialized with the registry")
+        .expect("command metadata is initialized with the registry")
+}
+
+fn installed_commands() -> &'static HashMap<String, BundledCommand> {
+    brush_shell::bundled::registry().expect("applet registry is installed")
+}
+
+pub(crate) fn command_info() -> &'static [CommandInfo] {
+    COMMAND_INFO.get_or_init(|| {
+        let metadata = metadata();
+        let mut info: Vec<_> = installed_commands()
+            .keys()
+            .map(|name| match metadata.get(name) {
+                Some(CommandMetadata::Store {
+                    canonical_name,
+                    category,
+                    synopsis,
+                }) => CommandInfo {
+                    name: name.clone(),
+                    canonical_name: canonical_name.as_ref().unwrap_or(name).clone(),
+                    source: CommandSource::Store,
+                    category: category.clone(),
+                    alias_of: canonical_name.clone(),
+                    synopsis: synopsis
+                        .clone()
+                        .unwrap_or_else(|| format!("Run the {name} AXE Store tool")),
+                },
+                bundled => {
+                    let (canonical_name, alias_of, synopsis) = match bundled {
+                        Some(CommandMetadata::Bundled {
+                            canonical_name,
+                            alias_of,
+                            synopsis,
+                        }) => (canonical_name.unwrap_or(name), *alias_of, *synopsis),
+                        _ => (name.as_str(), None, None),
+                    };
+                    CommandInfo {
+                        name: name.clone(),
+                        canonical_name: canonical_name.to_owned(),
+                        source: CommandSource::Bundled,
+                        category: bundled_category(canonical_name).to_owned(),
+                        alias_of: alias_of.map(str::to_owned),
+                        synopsis: synopsis
+                            .unwrap_or_else(|| bundled_synopsis(canonical_name))
+                            .to_owned(),
+                    }
+                }
+            })
+            .collect();
+        info.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        info
+    })
 }
 
 pub fn build(
@@ -690,7 +723,7 @@ pub fn build(
                 help: alias.help,
             },
         );
-        commands.insert_alias(name.to_owned(), target, alias.synopsis);
+        commands.insert_alias(name, target, alias.synopsis);
     }
     ALIASES
         .set(aliases)
@@ -700,31 +733,25 @@ pub fn build(
         StoreInfo::Disabled
     } else {
         let local = preferred_local.filter(|name| commands.contains_key(name));
-        if local.is_some_and(|name| !commands.local_command_requires_store(name)) {
+        let canonical = local.map(|name| commands.canonical_name(name));
+        if canonical.is_some_and(|name| !matches!(name, "commands" | "sshd")) {
             StoreInfo::Disabled
         } else {
-            let mode =
-                if local.is_some_and(|name| commands.local_command_uses_store_cache_only(name)) {
-                    BuildMode::CacheOnly
-                } else {
-                    mode
-                };
+            let mode = if canonical == Some("sshd") {
+                BuildMode::CacheOnly
+            } else {
+                mode
+            };
             crate::ondemand::register(&mut commands, mode)?
         }
     };
     let blocking_index_error = store_info.blocking_error();
-    let (commands, command_info) = commands.finish();
-    let visible_names = command_info
-        .iter()
-        .map(|command| command.name.clone())
-        .collect();
-    COMMAND_INFO
-        .set(command_info)
-        .map_err(|_| "command information was built more than once".to_string())?;
+    COMMAND_METADATA
+        .set(commands.metadata)
+        .map_err(|_| "command metadata was built more than once".to_string())?;
 
     Ok(Registry {
-        commands,
-        visible_names,
+        commands: commands.commands,
         blocking_index_error,
     })
 }

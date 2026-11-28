@@ -96,7 +96,7 @@ fn main() {
             eprintln!("axe: {error}");
             std::process::exit(126);
         }
-        for name in &registry.visible_names {
+        for name in registry::bridge_command_names(store_mode) {
             println!("{name}");
         }
         return;
@@ -113,7 +113,7 @@ fn main() {
     {
         let bridge_path = executable.bridge_path();
         if let Err(error) = path_bridge::install(
-            &registry.visible_names,
+            &registry::bridge_command_names(store_mode),
             bridge_path.as_deref(),
             executable.runtime_root(),
         ) {
