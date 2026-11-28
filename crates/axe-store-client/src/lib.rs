@@ -492,19 +492,26 @@ impl Client {
             &self.embedded,
             snapshot.as_ref().map(|snapshot| &snapshot.index),
         );
-        let blocking_error = refresh_error
-            .as_ref()
-            .filter(|error| error.class != FailureClass::Transient)
-            .cloned()
-            .or(cache_error);
+        let rejected_refresh = refresh_error.as_ref().and_then(|error| {
+            if error.class != FailureClass::Transient {
+                Some(error)
+            } else {
+                state
+                    .as_ref()
+                    .filter(|memo| memo.blocked_by_refresh)
+                    .and_then(|memo| memo.result.blocking_error.as_ref())
+            }
+        });
+        let blocked_by_refresh = rejected_refresh.is_some();
         let result = IndexResult {
             index,
-            blocking_error,
+            blocking_error: rejected_refresh.cloned().or(cache_error),
         };
 
         *state = Some(IndexState {
             result: result.clone(),
             freshness: snapshot.map(|snapshot| snapshot.freshness),
+            blocked_by_refresh,
         });
         if force && let Some(error) = refresh_error {
             return Err(error);
@@ -1071,6 +1078,7 @@ struct IndexState {
     result: IndexResult,
     /// Freshness of the verified Index behind `result`, if any was verified.
     freshness: Option<MetadataState>,
+    blocked_by_refresh: bool,
 }
 
 struct IndexSnapshot {
@@ -2007,6 +2015,45 @@ mod tests {
             assert!(result.index.tools.contains_key("repair"));
         });
         fs::remove_dir_all(directory).expect("remove repair fixture");
+    }
+
+    #[test]
+    fn transient_retry_does_not_mask_a_rejected_index() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
+        let url = format!(
+            "http://{}/",
+            listener.local_addr().expect("read loopback address")
+        );
+        let target = Target::detect().expect("supported target");
+        let mut config = client_for(&index_with_target("embedded", 1, target), url).config;
+        config.metadata_timeout = Duration::from_secs(2);
+        config.transient_retry = Duration::ZERO;
+        let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
+        client.storage_roots_override = Some(Vec::new());
+        let repaired = index_bytes(&index_with_target("repair", 2, target));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for (status, body) in [
+                    ("200 OK", b"not an Index".as_slice()),
+                    ("503 Service Unavailable", b""),
+                    ("200 OK", repaired.as_slice()),
+                ] {
+                    let (stream, _) = index_request(&listener);
+                    index_response(stream, status, "", body);
+                }
+            });
+            let load = || {
+                client
+                    .index(CachePolicy::RevalidateIfStale)
+                    .expect("load Index")
+            };
+            let rejected = load().blocking_error.expect("invalid Index must block");
+            assert_eq!(rejected.class, FailureClass::Integrity);
+            assert_eq!(load().blocking_error, Some(rejected));
+            let result = load();
+            assert!(result.blocking_error.is_none());
+            assert_eq!(result.index.generation, 2);
+        });
     }
 
     #[test]
