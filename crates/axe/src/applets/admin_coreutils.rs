@@ -277,6 +277,14 @@ fn bracket(mut args: Vec<OsString>) -> i32 {
         return code;
     }
 
+    if uucore::util_name().ends_with('[') {
+        let code = uu_test::uumain(args.into_iter());
+        finish();
+        return code;
+    }
+
+    // Explicit and hidden AXE routes supply a synthetic argv to uu_test,
+    // but it selects bracket mode from the original process arguments.
     if args.len() == 2 && (args[1] == OsStr::new("--help") || args[1] == OsStr::new("--version")) {
         let code = match uu_test::uu_app().try_get_matches_from(args) {
             Ok(_) => 0,

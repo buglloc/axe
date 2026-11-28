@@ -948,6 +948,43 @@ fn applet_basename_dispatches_busybox_style() {
     assert_eq!(output.stdout, b"argv0\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn bracket_applet_checks_the_closing_bracket_on_every_entry_route() {
+    let scratch = Scratch::new("bracket");
+    let link = scratch.path().join("[");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_axe"), &link).expect("link bracket applet");
+    for (binary, prefix) in [
+        (Path::new(env!("CARGO_BIN_EXE_axe")), &["["][..]),
+        (Path::new(env!("CARGO_BIN_EXE_axe")), &["--applet", "["]),
+        (
+            Path::new(env!("CARGO_BIN_EXE_axe")),
+            &["--invoke-bundled", "["],
+        ),
+        (link.as_path(), &[]),
+    ] {
+        for (expression, expected) in [
+            (&["x", "]"][..], 0),
+            (&["", "]"][..], 1),
+            (&["x"][..], 2),
+            (&["--help"][..], 0),
+            (&["--version"][..], 0),
+        ] {
+            let output = Command::new(binary)
+                .env("AXE_STORE_MODE", "off")
+                .args(prefix)
+                .args(expression)
+                .output()
+                .expect("run bracket applet");
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{prefix:?} {expression:?}: {output:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn applet_links_answer_help_version_and_list_themselves() {
     const AXE_BANNER: &str = "AXE — Assume nothing";
