@@ -40,7 +40,7 @@ git push origin main
 just release-publish
 ```
 
-`release-publish` checks formatting, the project and Store inventory, Clippy, and smoke tests. It builds `axe`, `axe-relay`, and `vzik` for all three supported targets. It checks the runnable x86_64 `axe` binary's version, commit, and `oss` edition, generates `registry.json`, and stages the release. It reuses existing staged assets.
+`release-publish` checks formatting, the project and Store inventory, Clippy, and smoke tests. It builds `axe`, `axe-relay`, and `vzik` for all three supported targets. It checks the runnable x86_64 `axe` binary's version, commit, and `oss` edition, generates `registry.json`, and stages the release. A retry reuses staged assets only after checking their hashes and verifying that the staged release notes match the reviewed text.
 
 Build Darwin binaries only inside the development shell; its `cargo-zigbuild` is patched so `dyld` does not abort them at startup. Rebuild an affected binary with `just build-darwin-arm64`; copying or re-signing it does not help.
 

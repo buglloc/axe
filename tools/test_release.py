@@ -1,5 +1,8 @@
 import base64
 import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import release
@@ -27,6 +30,26 @@ class ChangelogTests(unittest.TestCase):
 
         with self.assertRaisesRegex(release.ReleaseError, "differs from reviewed notes"):
             release.changelog_with_release(result, "v0.2.0", "2026-10-02", "## Fixes\n\nDifferent claim.\n")
+
+
+class StagingTests(unittest.TestCase):
+    def test_retry_rejects_changed_staged_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "releases/v1.0.0"
+            stage.mkdir(parents=True)
+            index = root / "store/bootstrap-index.cbor.zst"
+            index.parent.mkdir()
+            index.write_bytes(b"snapshot")
+            page = root / "approved.md"
+            page.write_text("## Fixes\n\nReviewed.\n")
+            (stage / "notes.md").write_text("## Fixes\n\nDifferent.\n")
+            (stage / "manifest.json").write_text(json.dumps({
+                "version": "1.0.0", "commit": "abc",
+                "snapshot": release.sha256(index), "notes": release.sha256(page),
+            }))
+            with self.assertRaisesRegex(release.ReleaseError, "staged release notes"):
+                release.stage_assets("1.0.0", "abc", root, root, page)
 
 
 class DownloadTableTests(unittest.TestCase):

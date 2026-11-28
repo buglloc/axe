@@ -647,6 +647,8 @@ def stage_assets(version: str, commit: str, out: Path, edition: Path, page: Path
             or manifest["notes"] != hashlib.sha256(notes.encode()).hexdigest()
         ):
             raise ReleaseError("staged release inputs changed; do not reuse or move an existing tag")
+        if sha256(stage / "notes.md") != manifest["notes"]:
+            raise ReleaseError("staged release notes differ from reviewed notes")
         expected_assets = (
             {asset_name(binary, target) for binary in BINARIES for target in TARGETS}
             | bootstrap_asset_names()
