@@ -361,8 +361,14 @@ mod tests {
         assert!(result.get("outcome").is_none());
         assert!(result["coverage_summary"].get("stream_outcome").is_none());
         assert_eq!(result["command_id"], "filesystem.unix_sockets");
-        assert_eq!(result["capture"], capture_path.to_string_lossy().as_ref());
-        assert_eq!(result["receipt"], receipt_path.to_string_lossy().as_ref());
+        assert_eq!(
+            result["capture"],
+            cli::linux_path(&fs::canonicalize(&capture_path).expect("resolve capture"))
+        );
+        assert_eq!(
+            result["receipt"],
+            cli::linux_path(&fs::canonicalize(&receipt_path).expect("resolve receipt"))
+        );
         assert_eq!(
             result["coverage_summary"]["capabilities"][0]["outcome"],
             "complete"
