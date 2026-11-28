@@ -581,7 +581,7 @@ async fn run(
         let client = axe_relay::client::Client {
             relay,
             target: if options.relay_target.is_empty() {
-                loopback_address(local)
+                default_relay_target(local)
             } else {
                 options.relay_target
             },
@@ -2208,14 +2208,19 @@ fn load_host_key() -> io::Result<PrivateKey> {
     PrivateKey::from_openssh(crate::embedded::INPUTS.ssh_host_key).map_err(io::Error::other)
 }
 
-fn loopback_address(address: std::net::SocketAddr) -> String {
-    let host = if address.is_ipv4() {
-        "127.0.0.1"
-    } else {
-        "::1"
-    };
+fn default_relay_target(mut address: std::net::SocketAddr) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    format!("{host}:{}", address.port())
+    address = match address {
+        SocketAddr::V4(addr) if addr.ip().is_unspecified() => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()))
+        }
+        SocketAddr::V6(addr) if addr.ip().is_unspecified() => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, addr.port()))
+        }
+        address => address,
+    };
+    address.to_string()
 }
 
 #[cfg(test)]
@@ -2239,6 +2244,18 @@ mod tests {
             panic!("relay overrides must conflict");
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn default_relay_target_preserves_concrete_listener_addresses() {
+        for (listen, target) in [
+            ("0.0.0.0:12345", "127.0.0.1:12345"),
+            ("192.0.2.10:12345", "192.0.2.10:12345"),
+            ("[::]:12345", "[::1]:12345"),
+            ("[2001:db8::10]:12345", "[2001:db8::10]:12345"),
+        ] {
+            assert_eq!(default_relay_target(listen.parse().unwrap()), target);
+        }
     }
 
     #[test]
