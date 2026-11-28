@@ -18,7 +18,8 @@ use crate::procfs::{
     self, ascii_fields, hex_u64, ipv4_hex, ipv6_bytes, malformed, parse_u64, socket_inode,
 };
 use crate::protocol::{
-    CapabilityReport, Coverage, ExecutionContext, Outcome, ProtocolError, RecordSink, check_deadline,
+    CapabilityReport, Coverage, ExecutionContext, Outcome, ProtocolError, RecordSink,
+    check_deadline,
 };
 
 const SOURCE_LIMIT: u64 = 16 << 20;
@@ -1003,7 +1004,9 @@ mod tests {
         file.write_all(b" extra\n").expect("extend table fixture");
         let mut coverage = Coverage::default();
         let mut tables = TableReads::new(maximum);
-        let bytes = tables.read(path, &mut coverage).expect("read bounded table");
+        let bytes = tables
+            .read(path, &mut coverage)
+            .expect("read bounded table");
         assert_eq!(bytes, [header.as_slice(), first, b"\n"].concat());
         assert_eq!(coverage.scanned, maximum);
         let report = tables.report(finish(coverage, false, None));
