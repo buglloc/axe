@@ -544,6 +544,7 @@ async fn run(
 
     let index_refresher =
         (options.store_mode == crate::registry::StoreMode::Auto).then(IdleIndexRefresher::start);
+    let shell_tasks = Arc::new(ShellTasks::new());
     let mut factory = SshServer {
         principals,
         accept_env: options.accept_env.into(),
@@ -554,6 +555,7 @@ async fn run(
 
         store_mode: options.store_mode,
         index_activity: index_refresher.as_ref().map(IdleIndexRefresher::activity),
+        shell_tasks: shell_tasks.clone(),
         channels: Arc::default(),
         tcp_forwards: Arc::default(),
         #[cfg(unix)]
@@ -596,15 +598,13 @@ async fn run(
     };
 
     let result = tokio::select! {
-        result = &mut server => result.map_err(io::Error::other),
-        result = shutdown.recv() => match result {
-            Ok(()) => {
-                handle.shutdown("server shutting down".into());
-                server.await.map_err(io::Error::other)
-            }
-            Err(error) => Err(error),
-        },
+        result = &mut server => result,
+        result = shutdown.recv() => {
+            handle.shutdown("server shutting down".into());
+            result.and(server.await)
+        }
     };
+    shell_tasks.shutdown().await;
 
     if let Some((shutdown, mut relay_task)) = relay_task {
         let _ = shutdown.send(());
@@ -940,6 +940,33 @@ impl Drop for ConnectionLifecycle {
     }
 }
 
+struct ShellTasks {
+    // Taking the set closes admission before shutdown signals active commands.
+    tasks: std::sync::Mutex<Option<JoinSet<()>>>,
+    stopping: watch::Sender<bool>,
+}
+
+impl ShellTasks {
+    fn new() -> Self {
+        Self {
+            tasks: std::sync::Mutex::new(Some(JoinSet::new())),
+            stopping: watch::channel(false).0,
+        }
+    }
+
+    async fn shutdown(&self) {
+        let tasks = self.tasks.lock().unwrap().take();
+        self.stopping.send_replace(true);
+        if let Some(mut tasks) = tasks {
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    eprintln!("sshd: shell supervisor failed: {error}");
+                }
+            }
+        }
+    }
+}
+
 struct SshServer {
     principals: Arc<[String]>,
     accept_env: Arc<[String]>,
@@ -950,6 +977,7 @@ struct SshServer {
     store_dir: Arc<Option<PathBuf>>,
     store_mode: crate::registry::StoreMode,
     index_activity: Option<Arc<SessionActivity>>,
+    shell_tasks: Arc<ShellTasks>,
     channels: Channels,
     tcp_forwards: CancelMap<(String, u32)>,
     #[cfg(unix)]
@@ -981,6 +1009,7 @@ impl server::Server for SshServer {
             store_dir: self.store_dir.clone(),
             store_mode: self.store_mode,
             index_activity: self.index_activity.clone(),
+            shell_tasks: self.shell_tasks.clone(),
             executable: self.executable.clone(),
             channels: Arc::default(),
             tcp_forwards: Arc::default(),
@@ -1569,33 +1598,31 @@ impl SshServer {
             .env_remove("SSH_AGENT_PID")
             .kill_on_drop(true);
 
-        {
-            let channels = self.channels.lock().await;
-            let state = channels.get(&channel).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "session channel is closed")
-            })?;
-            if state.started {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "session already started",
-                ));
+        let mut channels = self.channels.lock().await;
+        let state = channels.get_mut(&channel).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "session channel is closed")
+        })?;
+        if state.started {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "session already started",
+            ));
+        }
+        for (name, value) in &state.environment {
+            process.env(name, value);
+        }
+        let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(|name| {
+            match state.environment.get(name) {
+                Some(value) => !value.is_empty(),
+                None => std::env::var_os(name).is_some_and(|value| !value.is_empty()),
             }
-            for (name, value) in &state.environment {
-                process.env(name, value);
-            }
-            let has_locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(|name| {
-                match state.environment.get(name) {
-                    Some(value) => !value.is_empty(),
-                    None => std::env::var_os(name).is_some_and(|value| !value.is_empty()),
-                }
-            });
-            if !has_locale {
-                process.env("LANG", "C.UTF-8");
-            }
-            #[cfg(unix)]
-            if let Some(agent) = &state.agent {
-                process.env("SSH_AUTH_SOCK", agent.socket());
-            }
+        });
+        if !has_locale {
+            process.env("LANG", "C.UTF-8");
+        }
+        #[cfg(unix)]
+        if let Some(agent) = &state.agent {
+            process.env("SSH_AUTH_SOCK", agent.socket());
         }
 
         // Session identity and Store policy remain server-owned even when all
@@ -1616,14 +1643,19 @@ impl SshServer {
             process.arg("-c").arg(command);
         }
 
+        let mut tasks = self.shell_tasks.tasks.lock().unwrap();
+        let tasks = tasks.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Interrupted, "SSH server is shutting down")
+        })?;
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                eprintln!("sshd: shell supervisor failed: {error}");
+            }
+        }
+        let mut stopping = self.shell_tasks.stopping.subscribe();
+
         #[cfg(unix)]
-        let requested_pty = match self
-            .channels
-            .lock()
-            .await
-            .get_mut(&channel)
-            .and_then(|state| state.pty.take())
-        {
+        let requested_pty = match state.pty.take() {
             Some(PtyState::Requested(request)) => Some(request),
             _ => None,
         };
@@ -1648,40 +1680,42 @@ impl SshServer {
 
         let (cancel, mut cancelled) = oneshot::channel();
         let (signals, mut pending_signals) = mpsc::channel(16);
+        state.started = true;
+        state.signals = Some(signals);
+        // russh also queues every data packet for this Channel before calling
+        // Handler::data. Drop the unused receiver to avoid blocking its queue.
+        drop(state.unclaimed.take());
+        state.input = Some(Arc::new(Mutex::new(spawned.input)));
+        state.child = Some(cancel);
+        #[cfg(unix)]
         {
-            let mut channels = self.channels.lock().await;
-            let state = channels.entry(channel).or_default();
-            state.started = true;
-            state.signals = Some(signals);
-            // russh also queues every data packet for this Channel before calling
-            // Handler::data. The shell reads through the handler, so leaving the
-            // unused receiver alive would block the connection once its queue fills.
-            drop(state.unclaimed.take());
-            state.input = Some(Arc::new(Mutex::new(spawned.input)));
-            state.child = Some(cancel);
-            #[cfg(unix)]
-            {
-                state.pty = spawned.pty.take().map(PtyState::Active);
-            }
+            state.pty = spawned.pty.take().map(PtyState::Active);
         }
+        drop(channels);
 
-        let stdout_handle = handle.clone();
-        let stdout_task = tokio::spawn(pump(
+        let mut pumps = JoinSet::new();
+        pumps.spawn(pump(
             spawned.stdout,
-            stdout_handle,
+            handle.clone(),
             channel,
             None,
             show_welcome.then_some(SHELL_WELCOME),
         ));
-        let stderr_task = spawned.stderr.map(|stderr| {
-            let stderr_handle = handle.clone();
-            tokio::spawn(pump(stderr, stderr_handle, channel, Some(1), None))
-        });
+        if let Some(stderr) = spawned.stderr {
+            pumps.spawn(pump(stderr, handle.clone(), channel, Some(1), None));
+        }
 
         let channels = Arc::downgrade(&self.channels);
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _active_session = active_session;
             let mut child = spawned.child;
+            let cancelled = async {
+                tokio::select! {
+                    _ = &mut cancelled => {}
+                    _ = stopping.wait_for(|stop| *stop) => {}
+                }
+            };
+            tokio::pin!(cancelled);
             #[cfg(unix)]
             let status = loop {
                 tokio::select! {
@@ -1705,7 +1739,10 @@ impl SshServer {
                         if let Err(error) = child.start_kill() {
                             eprintln!("sshd: child termination failed: {error}");
                         }
-                        break child.wait().await;
+                        if let Err(error) = child.wait().await {
+                            eprintln!("sshd: child wait failed: {error}");
+                        }
+                        return;
                     }
                 }
             };
@@ -1714,58 +1751,30 @@ impl SshServer {
                 status = child.wait() => status,
                 _ = &mut cancelled => {
                     let _ = child.start_kill();
-                    child.wait().await
+                    if let Err(error) = child.wait().await {
+                        eprintln!("sshd: child wait failed: {error}");
+                    }
+                    return;
                 }
             };
+
+            let finish = async {
+                while let Some(result) = pumps.join_next().await {
+                    if let Err(error) = result {
+                        eprintln!("sshd: shell output forwarding task failed: {error}");
+                    }
+                }
+                send_shell_status(&handle, channel, status).await;
+            };
+            tokio::select! {
+                _ = &mut cancelled => {}
+                _ = finish => {}
+            }
 
             if let Some(channels) = channels.upgrade() {
                 let state = channels.lock().await.remove(&channel);
                 drop(state);
             }
-
-            if let Err(error) = stdout_task.await {
-                eprintln!("sshd: stdout forwarding task failed: {error}");
-            }
-            if let Some(stderr_task) = stderr_task
-                && let Err(error) = stderr_task.await
-            {
-                eprintln!("sshd: stderr forwarding task failed: {error}");
-            }
-
-            match status {
-                Ok(status) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::process::ExitStatusExt;
-                        if let Some(signal) = status.signal() {
-                            let signal = signal_name(signal);
-                            let _ = handle
-                                .exit_signal_request(
-                                    channel,
-                                    signal,
-                                    status.core_dumped(),
-                                    String::new(),
-                                    String::new(),
-                                )
-                                .await;
-                        } else {
-                            let _ = handle
-                                .exit_status_request(channel, status.code().unwrap_or(255) as u32)
-                                .await;
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    let _ = handle
-                        .exit_status_request(channel, status.code().unwrap_or(255) as u32)
-                        .await;
-                }
-                Err(error) => {
-                    eprintln!("sshd: child wait failed: {error}");
-                    let _ = handle.exit_status_request(channel, 255).await;
-                }
-            }
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
         });
         Ok(())
     }
@@ -1848,6 +1857,46 @@ impl SshServer {
         ));
         Ok(())
     }
+}
+
+async fn send_shell_status(
+    handle: &server::Handle,
+    channel: ChannelId,
+    status: io::Result<std::process::ExitStatus>,
+) {
+    match status {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(signal) = status.signal() {
+                    let _ = handle
+                        .exit_signal_request(
+                            channel,
+                            signal_name(signal),
+                            status.core_dumped(),
+                            String::new(),
+                            String::new(),
+                        )
+                        .await;
+                } else {
+                    let _ = handle
+                        .exit_status_request(channel, status.code().unwrap_or(255) as u32)
+                        .await;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = handle
+                .exit_status_request(channel, status.code().unwrap_or(255) as u32)
+                .await;
+        }
+        Err(error) => {
+            eprintln!("sshd: child wait failed: {error}");
+            let _ = handle.exit_status_request(channel, 255).await;
+        }
+    }
+    let _ = handle.eof(channel).await;
+    let _ = handle.close(channel).await;
 }
 
 #[cfg(unix)]
@@ -2746,7 +2795,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ForwardedChannel>,
         tokio::task::JoinHandle<()>,
     ) {
-        test_connection_as(
+        let (client, forwarded, server, _) = test_connection_as(
             workdir,
             store_dir,
             executable,
@@ -2755,7 +2804,8 @@ mod tests {
             Arc::from([String::from("axe-user")]),
             None,
         )
-        .await
+        .await;
+        (client, forwarded, server)
     }
 
     async fn test_connection_as(
@@ -2770,6 +2820,7 @@ mod tests {
         russh::client::Handle<TestClient>,
         tokio::sync::mpsc::UnboundedReceiver<ForwardedChannel>,
         tokio::task::JoinHandle<()>,
+        Arc<ShellTasks>,
     ) {
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2819,6 +2870,7 @@ mod tests {
             prepare_session_home(&workdir).expect("prepare SSH test home directory")
         };
 
+        let shell_tasks = Arc::new(ShellTasks::new());
         let handler = SshServer {
             ca_fingerprints: Arc::new(vec![ca_key.public_key().fingerprint(HashAlg::Sha256)]),
             principals,
@@ -2828,6 +2880,7 @@ mod tests {
             store_dir: Arc::new(store_dir),
             store_mode,
             index_activity: None,
+            shell_tasks: shell_tasks.clone(),
             channels: Arc::default(),
             tcp_forwards: Arc::default(),
             #[cfg(unix)]
@@ -2876,7 +2929,7 @@ mod tests {
             .expect("authenticate SSH certificate");
         assert!(auth.success());
 
-        (client, receiver, server)
+        (client, receiver, server, shell_tasks)
     }
 
     #[tokio::test]
@@ -2887,7 +2940,7 @@ mod tests {
         let options =
             Options::try_parse_from(["sshd", "--principals", PRINCIPAL]).expect("parse CLI");
         let principals = Arc::from(options.principals.expect("CLI principals"));
-        let (client, _, server) = test_connection_as(
+        let (client, _, server, _) = test_connection_as(
             PathBuf::from("."),
             None,
             None,
@@ -2914,7 +2967,7 @@ mod tests {
                 PrivateKey::random(&mut rng, algorithm.clone()).expect("generate ECDSA CA");
             let user_key =
                 PrivateKey::random(&mut rng, algorithm).expect("generate ECDSA user key");
-            let (client, _, server) = test_connection_as(
+            let (client, _, server, _) = test_connection_as(
                 PathBuf::from("."),
                 None,
                 None,
@@ -3145,6 +3198,83 @@ mod tests {
         std::fs::remove_dir_all(directory).expect("remove channel close test directory");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shutdown_kills_the_active_command_group_and_reaps_its_leader() {
+        let directory = std::env::temp_dir().join(format!("axe-sshd-stop-{}", std::process::id()));
+        std::fs::create_dir(&directory).expect("create shutdown fixture directory");
+        let source = directory.join("fixture.c");
+        let executable = directory.join("fixture");
+        std::fs::write(
+            &source,
+            b"#include <stdio.h>\n#include <unistd.h>\nint main(void) {\n\
+              pid_t child = fork();\n if (child < 0) return 2;\n\
+              if (child > 0) { printf(\"%d %d\\n\", (int)getpid(), (int)child); fflush(stdout); }\n\
+              for (;;) pause();\n}\n",
+        )
+        .expect("write shutdown fixture");
+        assert!(
+            std::process::Command::new("cc")
+                .arg(&source)
+                .arg("-o")
+                .arg(&executable)
+                .status()
+                .expect("compile shutdown fixture")
+                .success()
+        );
+
+        let (client, _, server, tasks) = test_connection_as(
+            directory.clone(),
+            None,
+            Some(executable),
+            crate::registry::StoreMode::Off,
+            "axe-user",
+            Arc::from([String::from("axe-user")]),
+            None,
+        )
+        .await;
+        let mut channel = client.channel_open_session().await.expect("open session");
+        channel.exec(true, "fixture").await.expect("start command");
+        let pids = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stdout = Vec::new();
+            while let Some(message) = channel.wait().await {
+                if let russh::ChannelMsg::Data { data } = message {
+                    stdout.extend_from_slice(&data);
+                    if stdout.ends_with(b"\n") {
+                        return String::from_utf8(stdout).expect("read fixture PIDs");
+                    }
+                }
+            }
+            panic!("command did not report its process group");
+        })
+        .await
+        .expect("wait for command process group");
+        let (leader, descendant) = pids.trim().split_once(' ').expect("split fixture PIDs");
+        let leader = PathBuf::from(format!("/proc/{leader}"));
+        let descendant = PathBuf::from(format!("/proc/{descendant}/stat"));
+        assert!(leader.exists() && descendant.exists());
+
+        tokio::time::timeout(Duration::from_secs(5), tasks.shutdown())
+            .await
+            .expect("shutdown waits for the active shell supervisor");
+        assert!(!leader.exists(), "shell leader was not reaped");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match std::fs::read_to_string(&descendant) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Ok(stat) if stat.rsplit_once(") ").unwrap().1.starts_with('Z') => break,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(error) => panic!("inspect command descendant: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("shutdown left the command descendant running");
+
+        close_test_connection(client, server).await;
+        std::fs::remove_dir_all(directory).expect("remove shutdown fixture directory");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires a Docker-compatible container runtime"]
@@ -3250,6 +3380,7 @@ mod tests {
             store_dir: Arc::new(Some(store_dir.clone())),
             store_mode: crate::registry::StoreMode::CacheOnly,
             index_activity: None,
+            shell_tasks: Arc::new(ShellTasks::new()),
             channels: Arc::default(),
             tcp_forwards: Arc::default(),
             unix_forwards: Arc::default(),
