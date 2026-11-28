@@ -1069,6 +1069,13 @@ impl S3Sink {
         let Some(mut response) = self.get_response(key)? else {
             return Ok(None);
         };
+        if response
+            .body()
+            .content_length()
+            .is_some_and(|size| size != expected_size)
+        {
+            return Ok(Some(false));
+        }
         let reader = response.body_mut().as_reader();
         digest_matches(reader, expected_size, expected_digest)
             .map(Some)
@@ -1225,6 +1232,16 @@ impl S3Sink {
         }
     }
 
+    fn multipart_object_exists(&self, key: &str, size: u64, digest: Digest) -> Result<bool, String> {
+        match self.remote_digest_matches(key, size, digest)? {
+            Some(true) => Ok(true),
+            Some(false) => Err(format!(
+                "immutable object {key} already exists with different bytes"
+            )),
+            None => Ok(false),
+        }
+    }
+
     fn put_multipart_bytes_immutable(
         &self,
         key: &str,
@@ -1234,6 +1251,9 @@ impl S3Sink {
     ) -> Result<(), String> {
         let expected_size = u64::try_from(bytes.len())
             .map_err(|_| format!("immutable object {key} is too large"))?;
+        if self.multipart_object_exists(key, expected_size, digest)? {
+            return Ok(());
+        }
         let part_bytes = multipart_part_bytes(expected_size)?;
         let upload_id = self.create_multipart_upload(key, headers)?;
         let result = (|| {
@@ -1259,6 +1279,9 @@ impl S3Sink {
         digest: Digest,
         headers: &[(&str, &str)],
     ) -> Result<(), String> {
+        if self.multipart_object_exists(key, expected_size, digest)? {
+            return Ok(());
+        }
         let part_bytes = multipart_part_bytes(expected_size)?;
         let upload_id = self.create_multipart_upload(key, headers)?;
         let result = (|| {
@@ -1622,6 +1645,11 @@ mod tests {
     }
 
     fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let (headers, body) = read_http_request_with_headers(stream);
+        (headers.lines().next().unwrap().to_owned(), body)
+    }
+
+    fn read_http_request_with_headers(stream: &mut TcpStream) -> (String, Vec<u8>) {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("set request read timeout");
@@ -1650,13 +1678,8 @@ mod tests {
                 })
                 .unwrap_or(0);
             if request.len() >= header_end + content_length {
-                let request_line = headers
-                    .lines()
-                    .next()
-                    .expect("HTTP request line")
-                    .to_owned();
                 return (
-                    request_line,
+                    headers.to_owned(),
                     request[header_end..header_end + content_length].to_vec(),
                 );
             }
@@ -1772,6 +1795,12 @@ mod tests {
         let object = vec![0x5a; usize::try_from(S3_MULTIPART_MIN_PART_BYTES).unwrap() + 1024];
         let served_object = object.clone();
         let server = std::thread::spawn(move || {
+            let (mut probe, _) = listener.accept().expect("accept multipart preflight GET");
+            let (request, body) = read_http_request(&mut probe);
+            assert!(request.starts_with("GET "));
+            assert!(body.is_empty());
+            send_http_response(&mut probe, "404 Not Found", "", b"");
+
             let (mut create, _) = listener.accept().expect("accept multipart creation");
             let (request, body) = read_http_request(&mut create);
             assert!(request.starts_with("POST "));
@@ -1830,9 +1859,14 @@ mod tests {
                 .expect("write second part response");
 
             let (mut complete, _) = listener.accept().expect("accept multipart completion");
-            let (request, body) = read_http_request(&mut complete);
+            let (request, body) = read_http_request_with_headers(&mut complete);
             assert!(request.starts_with("POST "));
             assert!(request.contains("uploadId=upload-1"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\nif-none-match: *\r\n")
+            );
             let body = std::str::from_utf8(&body).expect("completion XML is UTF-8");
             assert!(body.contains("<ETag>&quot;part-1&quot;</ETag>"));
             assert!(body.contains("<PartNumber>1</PartNumber>"));
@@ -1883,6 +1917,7 @@ mod tests {
                 payload
             };
             exchange("GET ", "/index.cbor.zst?", "404 Not Found", "", b"");
+            exchange("GET ", &key, "404 Not Found", "", b"");
             exchange(
                 "POST ",
                 "uploads=1",
@@ -1966,6 +2001,81 @@ mod tests {
             assert_eq!(completion, MultipartCompletion::ExistingExact);
             server.join().expect("join test S3 server");
         }
+    }
+
+    #[test]
+    fn multipart_preflight_checks_existing_objects_without_uploading_parts() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[48; 32]);
+        let workspace = TempWorkspace::new(&signing);
+        let object = vec![0x5a; usize::try_from(S3_MULTIPART_MIN_PART_BYTES).unwrap() + 1];
+        let digest = Digest::of(&object);
+        let key = digest.object_path();
+        let file = workspace.0.join("release");
+        fs::write(&file, &object).unwrap();
+        let served_key = key.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (request, body) = read_http_request(&mut stream);
+                assert!(request.starts_with("GET "), "{request}");
+                assert!(request.contains(&served_key));
+                assert!(body.is_empty());
+                send_http_response(&mut stream, "200 OK", "", &object);
+            }
+            listener
+        });
+
+        let mut sink = sink(endpoint);
+        let input = fs::read(&file).unwrap();
+        sink.put_immutable(&key, &input).expect("reuse exact object");
+        sink.put_file_immutable(&key, &file, digest, IMMUTABLE_CACHE)
+            .expect("reuse exact release file");
+        let different = vec![0x55; input.len()];
+        let error = sink.put_immutable(&key, &different).unwrap_err();
+        assert!(error.contains("different bytes"), "{error}");
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn multipart_completion_checks_bytes_after_concurrent_creation() {
+        let object = b"concurrent object";
+        let digest = Digest::of(object);
+        let key = digest.object_path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut complete, _) = listener.accept().unwrap();
+            let (request, _) = read_http_request_with_headers(&mut complete);
+            assert!(request.starts_with("POST "));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\nif-none-match: *\r\n")
+            );
+            send_http_response(&mut complete, "412 Precondition Failed", "", b"");
+            let (mut get, _) = listener.accept().unwrap();
+            let (request, _) = read_http_request(&mut get);
+            assert!(request.starts_with("GET "));
+            send_http_response(&mut get, "200 OK", "", object);
+        });
+        let completion = sink(endpoint)
+            .complete_multipart_immutable(
+                &key,
+                "upload-1",
+                &["etag".into()],
+                object.len() as u64,
+                digest,
+            )
+            .expect("reconcile the concurrent write");
+        assert_eq!(completion, MultipartCompletion::ExistingExact);
+        server.join().unwrap();
     }
 
     #[test]
