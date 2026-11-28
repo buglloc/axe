@@ -10,3 +10,5 @@ pub mod entry;
 mod error_formatter;
 mod events;
 mod productinfo;
+
+pub use productinfo::PRODUCT_VERSION;

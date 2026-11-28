@@ -103,6 +103,17 @@ fn offline_axe(scratch: &Scratch) -> Command {
 }
 
 #[test]
+fn axe_version_reports_embedded_brush_product_version() {
+    let output = Command::new(env!("CARGO_BIN_EXE_axe"))
+        .arg("--version")
+        .output()
+        .expect("read AXE version");
+    assert!(output.status.success(), "{output:?}");
+    let version = std::str::from_utf8(&output.stdout).expect("AXE version is UTF-8");
+    assert!(version.ends_with(&format!("; Brush {})\n", brush_shell::PRODUCT_VERSION)));
+}
+
+#[test]
 fn shell_skips_user_rc_files() {
     let scratch = Scratch::new("prompt-without-rc");
     fs::write(scratch.path().join(".bashrc"), "AXE_RC_GUARD=bashrc\n")

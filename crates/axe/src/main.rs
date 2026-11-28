@@ -136,7 +136,7 @@ fn print_axe_info(args: &[OsString]) -> bool {
         println!(
             "axe {VERSION} (edition {}; Brush {})",
             embedded::INPUTS.edition_id,
-            brush_version()
+            brush_shell::PRODUCT_VERSION
         );
     } else {
         return false;
@@ -344,8 +344,4 @@ fn disable_persistent_shell_history() {
     unsafe {
         std::env::set_var("HISTFILE", "/dev/null");
     }
-}
-
-fn brush_version() -> &'static str {
-    "0.4.0"
 }
