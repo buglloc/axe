@@ -8,7 +8,7 @@ use axe_artifact::{
     Digest, KeyId, StorageConfig, StoreConfig, StoreIndex, TrustedKeys, sign_document,
     verify_document,
 };
-use rusty_s3::actions::CreateMultipartUpload;
+use rusty_s3::actions::{CompleteMultipartUploadResponse, CreateMultipartUpload};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 use crate::fs_atomic::{self, InstallMode};
@@ -1075,6 +1075,48 @@ impl S3Sink {
             .map_err(|error| format!("read s3://{}/{key}: {error}", self.bucket.name()))
     }
 
+    fn read_multipart_completion(
+        &self,
+        key: &str,
+        mut response: ureq::http::Response<ureq::Body>,
+    ) -> Result<(), (String, bool)> {
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(S3_ERROR_BODY_LIMIT)
+            .read_to_string()
+            .map_err(|error| {
+                let retryable = retryable_s3_request_error(&error);
+                (
+                    self.request_error("read multipart completion", key, error),
+                    retryable,
+                )
+            })?;
+        let invalid = |error: &dyn std::fmt::Display| {
+            (
+                format!(
+                    "invalid multipart completion s3://{}/{key}: {error}: {:?}",
+                    self.bucket.name(),
+                    body.trim()
+                ),
+                false,
+            )
+        };
+        let parsed = CompleteMultipartUploadResponse::parse(body.trim_ascii_start())
+            .map_err(|error| invalid(&error))?;
+        // The response parser can reach EOF after ETag but before the root closes.
+        let closed = body
+            .trim_ascii_end()
+            .strip_suffix('>')
+            .and_then(|body| body.rsplit_once("</"))
+            .and_then(|(_, tag)| tag.trim_ascii_end().rsplit(':').next())
+            == Some("CompleteMultipartUploadResult");
+        if !closed || parsed.etag().is_empty() {
+            return Err(invalid(&"incomplete success result"));
+        }
+        Ok(())
+    }
+
     fn complete_multipart_immutable(
         &self,
         key: &str,
@@ -1086,7 +1128,10 @@ impl S3Sink {
         for attempt in 1..=S3_IMMUTABLE_PUT_ATTEMPTS {
             let (failure, retryable) = match self.send_complete_multipart(key, upload_id, etags) {
                 Ok(response) if response.status().is_success() => {
-                    return Ok(MultipartCompletion::Completed);
+                    match self.read_multipart_completion(key, response) {
+                        Ok(()) => return Ok(MultipartCompletion::Completed),
+                        Err(failure) => failure,
+                    }
                 }
                 Ok(response)
                     if response.status() == ureq::http::StatusCode::PRECONDITION_FAILED =>
@@ -1793,9 +1838,12 @@ mod tests {
             assert!(body.contains("<PartNumber>1</PartNumber>"));
             assert!(body.contains("<ETag>&quot;part-2&quot;</ETag>"));
             assert!(body.contains("<PartNumber>2</PartNumber>"));
-            complete
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .expect("write multipart completion response");
+            let response = concat!(
+                "  \n<?xml version=\"1.0\"?>",
+                "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+                "<ETag>multipart-etag</ETag></CompleteMultipartUploadResult>"
+            );
+            send_http_response(&mut complete, "200 OK", "", response.as_bytes());
         });
 
         let mut sink = sink(endpoint);
@@ -1803,6 +1851,121 @@ mod tests {
         sink.put_immutable(key, &object)
             .expect("multipart PUT must retry only the disconnected part");
         server.join().expect("join test S3 server");
+    }
+
+    fn send_http_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .expect("write HTTP response headers");
+        stream.write_all(body).expect("write HTTP response body");
+    }
+
+    #[test]
+    fn multipart_embedded_error_cannot_commit_index_without_object() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[47; 32]);
+        let workspace = TempWorkspace::new(&signing);
+        let part_size = usize::try_from(S3_MULTIPART_MIN_PART_BYTES).unwrap();
+        let object = vec![0x5a; part_size + 1];
+        let (input, _, _) = stage_test_index_with_object(&workspace.0, &signing, "stage", 1, &object);
+        let key = Digest::of(&object).object_path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let exchange = |method: &str, path: &str, status, headers, body: &[u8]| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (request, payload) = read_http_request(&mut stream);
+                assert!(request.starts_with(method), "{request}");
+                assert!(request.contains(path), "{request}");
+                send_http_response(&mut stream, status, headers, body);
+                payload
+            };
+            exchange("GET ", "/index.cbor.zst?", "404 Not Found", "", b"");
+            exchange(
+                "POST ",
+                "uploads=1",
+                "200 OK",
+                "",
+                b"<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>",
+            );
+            for (query, part) in [
+                ("partNumber=1", &object[..part_size]),
+                ("partNumber=2", &object[part_size..]),
+            ] {
+                assert_eq!(
+                    exchange("PUT ", query, "200 OK", "ETag: \"part\"\r\n", b""),
+                    part
+                );
+            }
+            exchange(
+                "POST ",
+                "uploadId=upload-1",
+                "200 OK",
+                "",
+                b"<?xml version=\"1.0\"?><Error><Code>InvalidPart</Code><Message>Part not found</Message></Error>",
+            );
+            exchange("GET ", &key, "404 Not Found", "", b"");
+            exchange("DELETE ", "uploadId=upload-1", "204 No Content", "", b"");
+        });
+        let options = PublishOptions {
+            workspace: &workspace.0,
+            input: &input,
+            backend: Backend::S3,
+            directory: None,
+            config: Path::new("unused"),
+            allow_target_removal: false,
+        };
+        let error =
+            publish_to(&options, &mut sink(endpoint)).expect_err("missing object forbids commit");
+        assert!(error.contains("InvalidPart"), "{error}");
+        server.join().expect("join test S3 server");
+    }
+
+    #[test]
+    fn multipart_truncated_response_reconciles_committed_bytes() {
+        let object = b"completed object";
+        let key = Digest::of(object).object_path();
+        let incomplete = b"<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>etag</ETag>";
+        for interrupted in [true, false] {
+            let server_key = key.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut complete, _) = listener.accept().unwrap();
+                let (request, _) = read_http_request(&mut complete);
+                assert!(request.starts_with("POST "));
+                if interrupted {
+                    write!(
+                        complete,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 300\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    complete.write_all(incomplete).unwrap();
+                } else {
+                    send_http_response(&mut complete, "200 OK", "", incomplete);
+                }
+                drop(complete);
+
+                let (mut get, _) = listener.accept().unwrap();
+                let (request, _) = read_http_request(&mut get);
+                assert!(request.starts_with("GET "));
+                assert!(request.contains(&server_key));
+                send_http_response(&mut get, "200 OK", "", object);
+            });
+            let completion = sink(endpoint)
+                .complete_multipart_immutable(
+                    &key,
+                    "upload-1",
+                    &["etag".into()],
+                    object.len() as u64,
+                    Digest::of(object),
+                )
+                .expect("reconcile completed bytes");
+            assert_eq!(completion, MultipartCompletion::ExistingExact);
+            server.join().expect("join test S3 server");
+        }
     }
 
     #[test]
@@ -1887,11 +2050,20 @@ mod tests {
         name: &str,
         variant: u8,
     ) -> (PathBuf, StoreIndex, Vec<u8>) {
+        stage_test_index_with_object(workspace, signing, name, variant, &[variant])
+    }
+
+    fn stage_test_index_with_object(
+        workspace: &Path,
+        signing: &ed25519_dalek::SigningKey,
+        name: &str,
+        variant: u8,
+        payload: &[u8],
+    ) -> (PathBuf, StoreIndex, Vec<u8>) {
         let input = workspace.join(name);
         fs::create_dir(&input).expect("create test stage");
         let version = format!("1.0.{variant}");
-        let payload = [variant];
-        let digest = Digest::of(&payload);
+        let digest = Digest::of(payload);
         let object = input.join(digest.object_path());
         fs::create_dir_all(object.parent().unwrap()).expect("create object directory");
         fs::write(object, payload).expect("stage object");
@@ -1909,7 +2081,7 @@ mod tests {
                         axe_artifact::Artifact {
                             kind: axe_artifact::ArtifactKind::SingleBinary,
                             object_sha256: digest,
-                            compressed_size: 1,
+                            compressed_size: payload.len() as u64,
                             unpacked_size: 1,
                             unpacked_sha256: Digest([variant; 32]),
                             fully_static: true,
