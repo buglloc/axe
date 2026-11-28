@@ -539,13 +539,13 @@ fn filesystem<W: Write>(
                     reasons.push("group_writable_execution_path");
                 }
 
-                let mut capability_buffer = Vec::<u8>::with_capacity(256);
+                let mut capability_buffer = [0_u8; 256];
                 let file_capability = match rustix::fs::lgetxattr(
                     &current,
                     "security.capability",
                     &mut capability_buffer,
                 ) {
-                    Ok(length) if length > 0 => Some(capability_buffer),
+                    Ok(length) if length > 0 => Some(&capability_buffer[..length]),
                     _ => None,
                 };
                 if file_capability.is_some() {

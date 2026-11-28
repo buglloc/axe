@@ -956,6 +956,67 @@ impl Drop for CaptureScratch {
     }
 }
 
+#[test]
+fn filesystem_privilege_surfaces_preserve_the_actual_capability_xattr() {
+    use base64::Engine as _;
+    use rustix::fs::{XattrFlags, lgetxattr, lsetxattr};
+    use rustix::io::Errno;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+    const CAP_NET_BIND_SERVICE: u32 = 10;
+
+    let scratch = CaptureScratch::new();
+    let path = scratch.0.join("capability-only");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create capability fixture");
+    let attribute = "security.capability";
+    let mut value = [0_u8; 20];
+    value[..4].copy_from_slice(&VFS_CAP_REVISION_2.to_le_bytes());
+    value[4..8].copy_from_slice(&(1_u32 << CAP_NET_BIND_SERVICE).to_le_bytes());
+    match lsetxattr(&path, attribute, &value, XattrFlags::CREATE) {
+        Ok(()) => {}
+        Err(Errno::PERM | Errno::ACCES | Errno::NOTSUP) => {
+            eprintln!("security.capability unavailable on the fixture filesystem");
+            return;
+        }
+        Err(error) => panic!("set fixture capability: {error}"),
+    }
+    let mut actual = [0; 64];
+    let length = lgetxattr(&path, attribute, &mut actual).expect("read fixture capability");
+    assert_ne!(length, 0);
+
+    let output = vzik()
+        .args(["filesystem", "privilege-surfaces"])
+        .arg(&path)
+        .output()
+        .expect("collect capability-only file");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let records = json_lines(&output.stdout);
+    let record = records
+        .iter()
+        .find(|record| record["type"] == "data")
+        .expect("capability-only data");
+    assert_eq!(
+        record["data"]["reasons"],
+        serde_json::json!(["file_capability"])
+    );
+    let encoded = record["data"]["file_capability_base64"]
+        .as_str()
+        .expect("base64 capability");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("decode capability"),
+        actual[..length]
+    );
+    assert_eq!(records.last().expect("end stream")["type"], "stream_end");
+}
+
 fn verify_bundle(directory: &std::path::Path, output: &[u8], outcome: &str) -> Value {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
