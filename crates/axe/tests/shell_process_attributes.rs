@@ -55,7 +55,7 @@ fn top_level_exec_keeps_the_pid_and_applies_launch_attributes() {
         printf '%s\n' "$$"
         umask 077
         ulimit -S -n 64 || exit 1
-        exec /bin/sh -c 'printf "%s\n" "$$"; umask; ulimit -S -n'
+        exec /bin/sh -c 'printf "%s\n" "$$"; printf "%04o\n" "$(umask)"; ulimit -S -n'
         "#,
         )
         .output()
@@ -90,11 +90,11 @@ touch parent-applet
     printf 'child\n' &> child-combined
     printf 'continued\n' >> child-append
     exec 3<>child-readwrite
-    /bin/sh -c 'umask; ulimit -S -n; ulimit -H -n'
+    /bin/sh -c 'printf "%04o\n" "$(umask)"; ulimit -S -n; ulimit -H -n'
 ) || exit 1
 umask
 ulimit -S -n
-/bin/sh -c 'umask; ulimit -S -n'
+/bin/sh -c 'printf "%04o\n" "$(umask)"; ulimit -S -n'
 : > parent-after
 "#,
         )
