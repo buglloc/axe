@@ -2148,6 +2148,13 @@ fn spawn_process_substitution<SE: extensions::ShellExtensions>(
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {
+    // A fresh POSIX pipe can hold at least _POSIX_PIPE_BUF bytes.
+    if contents.len() <= 512 {
+        let (reader, mut writer) = sys::pipes::pipe()?;
+        writer.write_all(contents.as_bytes())?;
+        return Ok(reader.into());
+    }
+
     let mut file = tempfile::tempfile()?;
     file.write_all(contents.as_bytes())?;
     file.rewind()?;
