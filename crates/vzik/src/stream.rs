@@ -183,7 +183,6 @@ fn scan(mut input: impl BufRead) -> Result<Summary, Error> {
     let mut expected_seq = 0_u64;
     let mut bytes_before = 0_u64;
     let mut open_capability = None::<String>;
-    let mut seen_capabilities = BTreeSet::new();
     let mut saw_start = false;
     let mut saw_end = false;
     let mut abort_reason = None::<String>;
@@ -268,12 +267,11 @@ fn scan(mut input: impl BufRead) -> Result<Summary, Error> {
                 }
                 let capability =
                     required_string(object.get("capability"), line_number, "capability")?;
-                if !seen_capabilities.insert(capability.to_string()) {
-                    return invalid(line_number, format!("duplicate capability {capability}"));
-                }
-                if let Some(expected) = summary.planned_capabilities.get(summary.capabilities.len())
-                    && expected != capability
-                {
+                let Some(expected) = summary.planned_capabilities.get(summary.capabilities.len())
+                else {
+                    return invalid(line_number, "capability_start exceeds the declared plan");
+                };
+                if expected != capability {
                     return invalid(
                         line_number,
                         format!(
@@ -306,12 +304,17 @@ fn scan(mut input: impl BufRead) -> Result<Summary, Error> {
                         invalid_error(line_number, "diagnostic.count must be an integer")
                     })?;
 
-                summary.diagnostic_records += 1;
-                summary.diagnostic_count = summary.diagnostic_count.saturating_add(count);
-                *summary
+                let overflow = || invalid_error(line_number, "diagnostic count overflow");
+                summary.diagnostic_count = summary
+                    .diagnostic_count
+                    .checked_add(count)
+                    .ok_or_else(overflow)?;
+                let by_code = summary
                     .diagnostics_by_code
                     .entry(code.to_string())
-                    .or_default() += count;
+                    .or_default();
+                *by_code = by_code.checked_add(count).ok_or_else(overflow)?;
+                summary.diagnostic_records += 1;
             }
             "capability_end" => {
                 let capability =
@@ -385,13 +388,9 @@ fn scan(mut input: impl BufRead) -> Result<Summary, Error> {
                     "not_started_capabilities",
                 )?;
 
-                let observed_plan = summary
-                    .capabilities
-                    .iter()
-                    .map(|capability| capability.id.as_str())
-                    .chain(summary.not_started_capabilities.iter().map(String::as_str));
-
-                if !observed_plan.eq(summary.planned_capabilities.iter().map(String::as_str)) {
+                if summary.not_started_capabilities
+                    != summary.planned_capabilities[summary.capabilities.len()..]
+                {
                     return invalid(
                         line_number,
                         "started and not-started capabilities do not match the declared plan",
@@ -805,6 +804,43 @@ mod tests {
                     .to_string()
                     .contains("collection_outcome must be a string")
             );
+        }
+    }
+
+    #[test]
+    fn rejects_the_first_capability_start_beyond_the_plan() {
+        let mut records = stream_fixture();
+        records[0]["planned_capabilities"] = json!(["fixture.complete"]);
+        let error = scan(Cursor::new(encode_fixture(&mut records)))
+            .err()
+            .expect("extra capability after the planned section");
+        assert_eq!(error.details()["line"], 4);
+        assert!(error.to_string().contains("exceeds the declared plan"));
+    }
+
+    #[test]
+    fn rejects_diagnostic_count_overflow_with_same_or_distinct_codes() {
+        let mut records = stream_fixture();
+        let index = records
+            .iter()
+            .position(|record| record["type"] == "diagnostic")
+            .expect("diagnostic record");
+        records[index]["diagnostic"]["count"] = json!(u64::MAX);
+        let summary =
+            scan(Cursor::new(encode_fixture(&mut records))).expect("largest representable count");
+        assert_eq!(summary.diagnostic_count, u64::MAX);
+        assert_eq!(summary.diagnostics_by_code["permission_denied"], u64::MAX);
+
+        let mut extra = records[index].clone();
+        extra["diagnostic"]["count"] = json!(1);
+        records.insert(index + 1, extra);
+        for code in ["permission_denied", "io_error"] {
+            records[index + 1]["diagnostic"]["code"] = json!(code);
+            let error = scan(Cursor::new(encode_fixture(&mut records)))
+                .err()
+                .expect("diagnostic sum exceeds u64");
+            assert_eq!(error.details()["line"], index + 2);
+            assert!(error.to_string().contains("diagnostic count overflow"));
         }
     }
 
