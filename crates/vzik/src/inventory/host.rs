@@ -262,11 +262,13 @@ fn process_list<W: Write>(
     }
 
     let mut partial = coverage.truncated;
+    let mut cmdline_truncated = false;
     for pid in pids {
         check_deadline(deadline)?;
         match process_summary(pid, pid == self_pid) {
-            Ok((data, security_context_complete)) => {
+            Ok((data, security_context_complete, shortened_cmdline)) => {
                 partial |= !security_context_complete;
+                cmdline_truncated |= shortened_cmdline;
                 if !emit(sink, capability, data, &mut coverage)? {
                     return Ok(output_limit(coverage));
                 }
@@ -280,10 +282,15 @@ fn process_list<W: Write>(
     }
 
     let limit = coverage.truncated.then_some("max_items");
-    Ok(finish(coverage, partial, limit))
+    let mut report = finish(coverage, partial, limit);
+    if cmdline_truncated {
+        report.coverage.truncated = true;
+        report.limits_hit.push("max_line_bytes");
+    }
+    Ok(report)
 }
 
-fn process_summary(pid: u32, is_self: bool) -> io::Result<(Value, bool)> {
+fn process_summary(pid: u32, is_self: bool) -> io::Result<(Value, bool, bool)> {
     let root = PathBuf::from(format!("/proc/{pid}"));
     let (stat, truncated) = read_bounded(&root.join("stat"), PROCESS_SOURCE_BYTES)?;
     if truncated {
@@ -299,13 +306,6 @@ fn process_summary(pid: u32, is_self: bool) -> io::Result<(Value, bool)> {
 
     match read_bounded(&root.join("status"), PROCESS_SOURCE_BYTES) {
         Ok((status, false)) => add_process_status(&mut data, &status),
-        _ => complete = false,
-    }
-
-    match read_bounded(&root.join("cmdline"), PROCESS_SOURCE_BYTES) {
-        Ok((cmdline, false)) => {
-            data.insert("cmdline".into(), process_cmdline(&cmdline));
-        }
         _ => complete = false,
     }
 
@@ -339,9 +339,23 @@ fn process_summary(pid: u32, is_self: bool) -> io::Result<(Value, bool)> {
     }
     data.insert("namespaces".into(), Value::Object(namespaces));
 
+    let mut cmdline_truncated = false;
+    match read_bounded(&root.join("cmdline"), PROCESS_SOURCE_BYTES) {
+        Ok((cmdline, false)) => {
+            // Leave room for the record envelope and the cmdline and completeness keys.
+            let budget = (crate::cli::MAX_LINE_BYTES as usize)
+                .saturating_sub(json_bytes(&data)? + 512);
+            let (value, shortened) = process_cmdline(&cmdline, budget, |arg| (text(arg), false))?;
+            data.insert("cmdline".into(), value);
+            cmdline_truncated = shortened;
+            complete &= !shortened;
+        }
+        _ => complete = false,
+    }
+
     data.insert("security_context_complete".into(), json!(complete));
 
-    Ok((Value::Object(data), complete))
+    Ok((Value::Object(data), complete, cmdline_truncated))
 }
 
 fn process_summary_fields(
@@ -360,14 +374,12 @@ fn process_summary_fields(
     data
 }
 
-fn process_cmdline(bytes: &[u8]) -> Value {
-    Value::Array(
-        bytes
-            .split(|byte| *byte == 0)
-            .filter(|value| !value.is_empty())
-            .map(text)
-            .collect(),
-    )
+fn process_arguments(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut arguments = bytes.split(|byte| *byte == 0);
+    if bytes.is_empty() || bytes.ends_with(b"\0") {
+        let _ = arguments.next_back();
+    }
+    arguments
 }
 
 #[derive(Default)]
@@ -1406,16 +1418,21 @@ fn json_bytes(value: &(impl serde::Serialize + ?Sized)) -> io::Result<usize> {
 }
 
 fn process_detail_cmdline(bytes: &[u8]) -> io::Result<(Value, bool)> {
+    process_cmdline(bytes, PROCESS_DETAIL_VALUE_BYTES, process_detail_text)
+}
+
+fn process_cmdline(
+    bytes: &[u8],
+    budget: usize,
+    encode_argument: impl Fn(&[u8]) -> (Value, bool),
+) -> io::Result<(Value, bool)> {
     let mut values = Vec::new();
     let mut size = 2;
     let mut truncated = false;
-    for argument in bytes
-        .split(|byte| *byte == 0)
-        .filter(|value| !value.is_empty())
-    {
-        let (value, shortened) = process_detail_text(argument);
+    for argument in process_arguments(bytes) {
+        let (value, shortened) = encode_argument(argument);
         let added = json_bytes(&value)? + usize::from(!values.is_empty());
-        if size + added > PROCESS_DETAIL_VALUE_BYTES {
+        if size + added > budget {
             truncated = true;
             break;
         }
@@ -2520,6 +2537,21 @@ mod tests {
         assert!(!groups.is_empty());
         assert!(groups.len() < 4096);
         assert!(groups.iter().all(|group| group == &Value::from(u32::MAX)));
+    }
+
+    #[test]
+    fn process_cmdline_only_drops_the_final_delimiter() {
+        for (bytes, expected) in [
+            (b"".as_slice(), json!([])),
+            (b"\0", json!([""])),
+            (b"command\0\0tail\0\0", json!(["command", "", "tail", ""])),
+            (b"command\0\0tail", json!(["command", "", "tail"])),
+        ] {
+            assert_eq!(
+                process_detail_cmdline(bytes).expect("decode process arguments"),
+                (expected, false)
+            );
+        }
     }
 
     #[test]

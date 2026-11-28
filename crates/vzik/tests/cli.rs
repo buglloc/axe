@@ -815,7 +815,10 @@ fn process_inspect_bounds_fd_relationships_without_losing_the_process() {
         assert!(!entries.is_empty());
         assert!(serde_json::to_vec(entries).expect("encoded entries").len() <= 48 << 10);
         assert!(
-            fds["summary"]["by_kind"]["pipe"].as_u64().expect("pipe count") >= copies as u64
+            fds["summary"]["by_kind"]["pipe"]
+                .as_u64()
+                .expect("pipe count")
+                >= copies as u64
         );
 
         let end = &records[records.len() - 2];
@@ -976,6 +979,49 @@ fn process_inspect_zombie_retains_stat_and_reports_independent_missing_sources()
         records.last().expect("terminal")["collection_outcome"],
         "degraded"
     );
+}
+
+#[test]
+fn process_list_and_inspect_keep_empty_arguments_between_and_after_nonempty_ones() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "printf 'vzik-process-inspect-ready\\n'; read -r release",
+        "vzik-argv-fixture",
+        "",
+        "tail",
+        "",
+    ]);
+    let child = spawn_inspect_child(command);
+    let pid = child.child.id();
+    let inspect = vzik()
+        .args(["process", "inspect"])
+        .arg(pid.to_string())
+        .output()
+        .expect("inspect fixture command line");
+    let list = vzik()
+        .args(["process", "list", "--max-items", "32768"])
+        .output()
+        .expect("list fixture command line");
+
+    for output in [inspect, list] {
+        assert!(
+            matches!(output.status.code(), Some(0 | 3)),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let records = json_lines(&output.stdout);
+        let process = records
+            .iter()
+            .find(|record| record["type"] == "data" && record["data"]["pid"] == pid)
+            .expect("fixture process data");
+        assert_eq!(
+            &process["data"]["cmdline"].as_array().expect("cmdline")[3..],
+            &["vzik-argv-fixture", "", "tail", ""].map(Value::from),
+        );
+        assert_eq!(records[records.len() - 2]["type"], "capability_end");
+        assert_eq!(records.last().expect("stream end")["type"], "stream_end");
+    }
 }
 
 #[test]
