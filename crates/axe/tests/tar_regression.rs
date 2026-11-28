@@ -1073,8 +1073,8 @@ fn creation_excludes_the_output_inode_but_keeps_unfollowed_symlinks() {
     symlink("backup.tgz", tree.join("link")).unwrap();
 
     for (mode, expected) in [
-        ("czf", &["tree/", "tree/link", "tree/member"][..]),
-        ("czhf", &["tree/", "tree/member"][..]),
+        ("czf", &["tree", "tree/link", "tree/member"][..]),
+        ("czhf", &["tree", "tree/member"][..]),
     ] {
         let output = run_tar(scratch.path(), &[mode, "tree/backup.tgz", "tree"]);
         assert_status(&output, 0);
