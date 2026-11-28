@@ -1063,6 +1063,37 @@ fn creation_preserves_hardlink_groups_in_every_compression_mode() {
 }
 
 #[test]
+fn creation_excludes_the_output_inode_but_keeps_unfollowed_symlinks() {
+    let scratch = Scratch::new();
+    let tree = scratch.path().join("tree");
+    fs::create_dir(&tree).unwrap();
+    fs::write(tree.join("member"), b"payload\n").unwrap();
+    fs::write(tree.join("backup.tgz"), b"").unwrap();
+    fs::hard_link(tree.join("backup.tgz"), tree.join("alias")).unwrap();
+    symlink("backup.tgz", tree.join("link")).unwrap();
+
+    for (mode, expected) in [
+        ("czf", &["tree/", "tree/link", "tree/member"][..]),
+        ("czhf", &["tree/", "tree/member"][..]),
+    ] {
+        let output = run_tar(scratch.path(), &[mode, "tree/backup.tgz", "tree"]);
+        assert_status(&output, 0);
+        let listing = run_tar(scratch.path(), &["tzf", "tree/backup.tgz"]);
+        assert_status(&listing, 0);
+        let text = String::from_utf8(listing.stdout).unwrap();
+        let mut members: Vec<_> = text.lines().collect();
+        members.sort_unstable();
+        assert_eq!(members, expected);
+        let extracted = run_tar(
+            scratch.path(),
+            &["xzOf", "tree/backup.tgz", "tree/member"],
+        );
+        assert_status(&extracted, 0);
+        assert_eq!(extracted.stdout, b"payload\n");
+    }
+}
+
+#[test]
 fn directory_changes_are_positional_for_creation_and_selected_extraction() {
     let scratch = Scratch::new();
     for directory in ["one", "two", "out-one", "out-two"] {

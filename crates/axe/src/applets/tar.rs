@@ -416,37 +416,45 @@ impl Options {
     }
 
     fn create(self) -> io::Result<()> {
-        let output: Box<dyn Write> = match self.archive.as_deref() {
-            Some(path) if path != OsStr::new("-") => Box::new(File::create(path)?),
-            _ => Box::new(io::stdout().lock()),
+        let (output, identity): (Box<dyn Write>, _) = match self.archive.as_deref() {
+            Some(path) if path != OsStr::new("-") => {
+                let output = File::create(path)?;
+                let metadata = output.metadata()?;
+                let identity = metadata
+                    .is_file()
+                    .then(|| file_identity(Path::new(path), &metadata))
+                    .transpose()?;
+                (Box::new(output), identity)
+            }
+            _ => (Box::new(io::stdout().lock()), None),
         };
 
         match self.compression {
             Some(Compression::Gzip) => {
                 let encoder = GzEncoder::new(output, GzipCompression::default());
-                let mut encoder = build_archive(encoder, &self)?;
+                let mut encoder = build_archive(encoder, &self, identity)?;
                 encoder.try_finish()
             }
             Some(Compression::Bzip2) => {
                 let encoder = BzEncoder::new(output, Bzip2Compression::default());
-                let mut output = build_archive(encoder, &self)?.finish()?;
+                let mut output = build_archive(encoder, &self, identity)?.finish()?;
                 output.flush()
             }
             Some(Compression::Xz) => {
                 let encoder =
                     XzWriter::new(output, XzOptions::with_preset(6)).map_err(io::Error::other)?;
-                let mut output = build_archive(encoder, &self)?
+                let mut output = build_archive(encoder, &self, identity)?
                     .finish()
                     .map_err(io::Error::other)?;
                 output.flush()
             }
             Some(Compression::Zstd) => {
                 let encoder = zstd::stream::write::Encoder::new(output, 3)?;
-                let mut output = build_archive(encoder, &self)?.finish()?;
+                let mut output = build_archive(encoder, &self, identity)?.finish()?;
                 output.flush()
             }
             None => {
-                let mut output = build_archive(output, &self)?;
+                let mut output = build_archive(output, &self, identity)?;
                 output.flush()
             }
         }
@@ -634,7 +642,11 @@ impl Options {
     }
 }
 
-fn build_archive<W: Write>(output: W, options: &Options) -> io::Result<W> {
+fn build_archive<W: Write>(
+    output: W,
+    options: &Options,
+    archive_identity: Option<FileIdentity>,
+) -> io::Result<W> {
     let mut archive = tar::Builder::new(output);
     archive.follow_symlinks(options.dereference);
     let verbose: Option<Box<dyn Write>> = options.verbose.then(|| {
@@ -651,6 +663,7 @@ fn build_archive<W: Write>(output: W, options: &Options) -> io::Result<W> {
     let mut context = CreateContext {
         options,
         verbose,
+        archive_identity,
         #[cfg(unix)]
         hard_links: HashMap::new(),
         #[cfg(unix)]
@@ -674,6 +687,7 @@ type FileIdentity = PathBuf;
 struct CreateContext<'a> {
     options: &'a Options,
     verbose: Option<Box<dyn Write>>,
+    archive_identity: Option<FileIdentity>,
     #[cfg(unix)]
     hard_links: HashMap<FileIdentity, PathBuf>,
     #[cfg(unix)]
@@ -697,6 +711,16 @@ impl CreateContext<'_> {
         } else {
             fs::symlink_metadata(source)?
         };
+        if let Some(identity) = &self.archive_identity
+            && metadata.is_file()
+            && &file_identity(source, &metadata)? == identity
+        {
+            eprintln!(
+                "tar: {}: file is the archive; not dumped",
+                archive_path.display()
+            );
+            return Ok(());
+        }
         #[cfg(unix)]
         if let Some(identity) = self
             .hard_link_names
