@@ -1118,6 +1118,32 @@ fn bundled_pipeline_and_recursive_xargs_work_without_path() {
 }
 
 #[test]
+fn env_quotes_env0_entries_like_assignments() {
+    let scratch = Scratch::new("env0-quoting");
+    for (options, terminator) in [(&[][..], b'\n'), (&["--null"][..], 0)] {
+        let command = || {
+            let mut command = offline_axe(&scratch);
+            command
+                .env("AXE_STORE_MODE", "off")
+                .args(["env", "-i", "--quoting-style=shell-always"])
+                .args(options);
+            command
+        };
+        let ordinary = command()
+            .arg("VALUE=x y=z")
+            .output()
+            .expect("print assignment");
+        let from_file = run_with_input(command().arg("--env0-from=-"), b"VALUE=x y=z\0");
+        assert!(ordinary.status.success(), "{ordinary:?}");
+        assert!(from_file.status.success(), "{from_file:?}");
+        let mut expected = b"'VALUE'='x y=z'".to_vec();
+        expected.push(terminator);
+        assert_eq!(ordinary.stdout, expected);
+        assert_eq!(from_file.stdout, expected);
+    }
+}
+
+#[test]
 fn tar_extracts_relative_archive_after_changing_directory() {
     let scratch = Scratch::new("tar-directory");
     let source = scratch.path().join("source");

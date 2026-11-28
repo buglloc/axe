@@ -25,7 +25,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
 #[cfg(unix)]
 use nix::unistd::execvp;
 use std::borrow::Cow;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "fuchsia")))]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::env;
@@ -41,13 +41,13 @@ use std::mem::zeroed;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
-#[cfg(not(unix))]
-use uucore::display::print_all_env_vars;
-use uucore::display::{Quotable, print_all_env_vars_quoted};
+use uucore::display::{OsWrite, Quotable};
 use uucore::error::{ExitCode, UError, UResult, USimpleError, UUsageError, strip_errno};
-use uucore::i18n::get_ctype_encoding;
+use uucore::i18n::{UEncoding, get_ctype_encoding};
 use uucore::line_ending::LineEnding;
-use uucore::quoting_style::{QuotingStyle, parser as qs_parser, quoting_style_or_tty_env};
+use uucore::quoting_style::{
+    QuotingStyle, escape_name, parser as qs_parser, quoting_style_or_tty_env,
+};
 #[cfg(all(unix, not(target_os = "fuchsia")))]
 use uucore::signals::{
     realtime_signal_bounds, signal_by_name_or_value, signal_name_by_value,
@@ -259,6 +259,8 @@ fn build_signal_actions(
             let mut request = SignalRequest::default();
             if opt == SIGNAL_ALL {
                 request.apply_all = true;
+            } else if opt.is_empty() {
+                continue;
             } else {
                 parse_signal_opt(&mut request, opt)?;
             }
@@ -1063,53 +1065,7 @@ impl EnvAppData {
 
         apply_change_directory(&opts)?;
         if opts.program.is_empty() {
-            if let Some(ref entries) = custom_env {
-                let stdout = io::stdout().lock();
-                let mut writer = io::BufWriter::new(stdout);
-                for entry in entries {
-                    writer.write_all(entry).map_err(output_error)?;
-                    match opts.line_ending {
-                        LineEnding::Nul => writer.write_all(b"\0").map_err(output_error)?,
-                        LineEnding::Newline => writer.write_all(b"\n").map_err(output_error)?,
-                    }
-                }
-                writer.flush().map_err(output_error)?;
-            } else if let Some(style) = quoting_style_or_tty_env(opts.quoting_style) {
-                print_all_env_vars_quoted(
-                    io::stdout(),
-                    opts.line_ending,
-                    style,
-                    get_ctype_encoding(),
-                )
-                .map_err(output_error)?;
-            } else {
-                // no program provided, so just dump all env vars to stdout
-                #[cfg(unix)]
-                {
-                    let stdout = io::stdout().lock();
-                    let mut writer = io::BufWriter::new(stdout);
-                    // SAFETY: environ is a null-terminated array of C strings,
-                    // left untouched while it is printed.
-                    unsafe {
-                        let mut ptr = *environ();
-                        while !(*ptr).is_null() {
-                            let cstr = std::ffi::CStr::from_ptr(*ptr);
-                            writer.write_all(cstr.to_bytes()).map_err(output_error)?;
-                            match opts.line_ending {
-                                LineEnding::Nul => writer.write_all(b"\0").map_err(output_error)?,
-                                LineEnding::Newline => writer.write_all(b"\n").map_err(output_error)?,
-                            }
-                            ptr = ptr.add(1);
-                        }
-                    }
-                    writer.flush().map_err(output_error)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    print_all_env_vars(io::stdout(), opts.line_ending).map_err(output_error)?;
-                }
-            }
-            io::stdout().flush().map_err(output_error)?;
+            print_environment(&opts, custom_env.as_deref())?;
         } else {
             return self.run_program(&opts, self.do_debug_printing, custom_env.as_deref());
         }
@@ -1419,6 +1375,75 @@ fn apply_specified_env_vars(opts: &Options<'_>) {
             env::set_var(name, val);
         }
     }
+}
+
+fn print_environment(opts: &Options<'_>, entries: Option<&[Vec<u8>]>) -> UResult<()> {
+    let quoting =
+        quoting_style_or_tty_env(opts.quoting_style).map(|style| (style, get_ctype_encoding()));
+    let mut writer = io::BufWriter::new(io::stdout().lock());
+
+    if let Some(entries) = entries {
+        for entry in entries {
+            write_env_entry(&mut writer, entry, opts.line_ending, quoting)?;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            // SAFETY: environ is a null-terminated array of C strings,
+            // left untouched while it is printed.
+            unsafe {
+                let mut ptr = *environ();
+                while !ptr.is_null() && !(*ptr).is_null() {
+                    let entry = std::ffi::CStr::from_ptr(*ptr).to_bytes();
+                    write_env_entry(&mut writer, entry, opts.line_ending, quoting)?;
+                    ptr = ptr.add(1);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        for (name, value) in env::vars_os() {
+            write_env_var(&mut writer, &name, &value, opts.line_ending, quoting)
+                .map_err(output_error)?;
+        }
+    }
+    writer.flush().map_err(output_error)
+}
+
+fn write_env_entry(
+    writer: &mut impl OsWrite,
+    entry: &[u8],
+    ending: LineEnding,
+    quoting: Option<(QuotingStyle, UEncoding)>,
+) -> UResult<()> {
+    if quoting.is_some()
+        && let Some(key) = entry_key(entry)
+    {
+        let name = uucore::os_str_from_bytes(key)?;
+        let value = uucore::os_str_from_bytes(&entry[key.len() + 1..])?;
+        write_env_var(writer, name, value, ending, quoting).map_err(output_error)
+    } else {
+        writer.write_all(entry).map_err(output_error)?;
+        write!(writer, "{ending}").map_err(output_error)
+    }
+}
+
+fn write_env_var(
+    writer: &mut impl OsWrite,
+    name: &OsStr,
+    value: &OsStr,
+    ending: LineEnding,
+    quoting: Option<(QuotingStyle, UEncoding)>,
+) -> io::Result<()> {
+    if let Some((style, encoding)) = quoting {
+        writer.write_all_os(&escape_name(name, style, encoding))?;
+        writer.write_all(b"=")?;
+        writer.write_all_os(&escape_name(value, style, encoding))?;
+    } else {
+        writer.write_all_os(name)?;
+        writer.write_all(b"=")?;
+        writer.write_all_os(value)?;
+    }
+    write!(writer, "{ending}")
 }
 
 #[cfg(all(unix, not(target_os = "fuchsia")))]
