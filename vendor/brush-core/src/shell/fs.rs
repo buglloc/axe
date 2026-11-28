@@ -286,15 +286,39 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         path: impl AsRef<Path>,
         params: &ExecutionParameters,
     ) -> Result<openfiles::OpenFile, std::io::Error> {
+        self.open_file_with(path.as_ref(), params, |path| options.open(path))
+    }
+
+    pub(crate) fn open_redirect(
+        &self,
+        mode: crate::sys::fs::RedirectMode,
+        path: &Path,
+        params: &ExecutionParameters,
+    ) -> Result<openfiles::OpenFile, std::io::Error> {
+        self.open_file_with(path, params, |path| {
+            #[cfg(unix)]
+            if let Some(mask) = self.configured_umask() {
+                return crate::sys::fs::open_with_umask(path, mode, mask);
+            }
+            mode.open(path)
+        })
+    }
+
+    fn open_file_with(
+        &self,
+        path: &Path,
+        params: &ExecutionParameters,
+        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
+    ) -> Result<openfiles::OpenFile, std::io::Error> {
         // Give platform-specific code a chance to handle special files
         // (e.g. /dev/null on Windows, which needs to open NUL instead).
         // This is checked before absolute_path so that paths like /dev/null
         // are intercepted on platforms where they aren't valid native paths.
-        if let Some(result) = crate::sys::fs::try_open_special_file(path.as_ref()) {
+        if let Some(result) = crate::sys::fs::try_open_special_file(path) {
             return result.map(openfiles::OpenFile::from);
         }
 
-        let path_to_open = self.absolute_path(path.as_ref());
+        let path_to_open = self.absolute_path(path);
 
         // See if this is a reference to a file descriptor. These paths should
         // reflect the shell's current execution fds, which can differ from the
@@ -305,7 +329,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
             return Ok(open_file);
         }
 
-        Ok(options.open(path_to_open)?.into())
+        open(&path_to_open).map(Into::into)
     }
 
     /// Replaces the shell's currently configured open files with the given set.

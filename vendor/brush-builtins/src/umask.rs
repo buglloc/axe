@@ -1,7 +1,4 @@
-use brush_core::{ErrorKind, ExecutionResult, builtins};
-use cfg_if::cfg_if;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-use nix::sys::stat::Mode;
+use brush_core::{ExecutionResult, builtins};
 use std::io::Write;
 
 /// Manage the process umask.
@@ -34,7 +31,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
             if mode.starts_with(|c: char| c.is_ascii_digit()) {
                 // Like bash, take any mode that starts with a digit as octal, and refuse
                 // one with a digit that isn't octal or a value past 07777.
-                let parsed = brush_core::int_utils::parse::<nix::sys::stat::mode_t>(mode, 8)
+                let parsed = brush_core::int_utils::parse::<u32>(mode, 8)
                     .ok()
                     .filter(|value| *value <= 0o7777);
 
@@ -47,16 +44,11 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
                     return Ok(ExecutionResult::general_error());
                 };
 
-                set_umask(parsed)?;
+                context.shell.set_umask(parsed)?;
             } else {
-                let current = get_umask()?;
+                let current = context.shell.umask()?;
                 match apply_symbolic_mode(mode, current) {
-                    Ok(new_umask) => {
-                        // `mode_t` is `u32` on some platforms and narrower on others.
-                        #[allow(clippy::useless_conversion)]
-                        let new_umask = new_umask.try_into().unwrap_or(0o777);
-                        set_umask(new_umask)?;
-                    }
+                    Ok(new_umask) => context.shell.set_umask(new_umask)?,
                     Err(message) => {
                         writeln!(context.stderr(), "{}: {message}", context.command_name)?;
                         return Ok(ExecutionResult::general_error());
@@ -64,7 +56,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
                 }
             }
         } else {
-            let umask = get_umask()?;
+            let umask = context.shell.umask()?;
 
             let formatted = if self.symbolic_output {
                 let u = symbolic_mask_from_bits((!umask & 0o700) >> 6);
@@ -84,29 +76,6 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UmaskCommand {
 
         Ok(ExecutionResult::success())
     }
-}
-
-cfg_if! {
-    if #[cfg(any(target_os = "linux", target_os = "android"))] {
-        fn get_umask() -> Result<u32, brush_core::Error> {
-            let umask = procfs::process::Process::myself().ok().and_then(|me| me.status().ok()).and_then(|status| status.umask);
-            umask.ok_or_else(|| brush_core::ErrorKind::InvalidUmask.into())
-        }
-    } else {
-        #[expect(clippy::unnecessary_wraps)]
-        fn get_umask() -> Result<u32, brush_core::Error> {
-            let u = nix::sys::stat::umask(Mode::empty());
-            nix::sys::stat::umask(u);
-            Ok(u32::from(u.bits()))
-        }
-    }
-}
-
-fn set_umask(value: nix::sys::stat::mode_t) -> Result<(), brush_core::Error> {
-    // value of mode_t can be platform dependent
-    let mode = nix::sys::stat::Mode::from_bits(value).ok_or_else(|| ErrorKind::InvalidUmask)?;
-    nix::sys::stat::umask(mode);
-    Ok(())
 }
 
 /// Applies a symbolic mode (e.g., `g-w,o=rx`) to the given umask, returning the new umask.

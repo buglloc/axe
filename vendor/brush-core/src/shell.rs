@@ -41,6 +41,8 @@ mod job_control;
 mod parsing;
 mod prompts;
 mod readline;
+#[cfg(unix)]
+mod resources;
 mod state;
 mod traps;
 
@@ -78,6 +80,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
     /// Manages files opened and accessible via redirection operators.
     open_files: openfiles::OpenFiles,
+
+    #[cfg(unix)]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    process_attributes: crate::sys::resource::ProcessAttributes,
 
     /// The current working directory.
     working_dir: PathBuf,
@@ -172,6 +178,8 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             builtin_states: self.builtin_states.clone(),
             traps: self.traps.clone(),
             open_files: self.open_files.clone(),
+            #[cfg(unix)]
+            process_attributes: self.process_attributes.clone(),
             working_dir: self.working_dir.clone(),
             env: self.env.clone(),
             funcs: self.funcs.clone(),

@@ -114,6 +114,25 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
         ProcessGroup::NewSession => cmd.lead_session(),
     }
 
+    #[cfg(unix)]
+    if command.umask.is_some() || !command.resource_limits.is_empty() {
+        let umask = command.umask;
+        let resource_limits = command.resource_limits;
+        // SAFETY: the captured settings are immutable and only applied with
+        // async-signal-safe setrlimit and umask operations.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &(resource, soft, hard) in &resource_limits {
+                    resource.set(soft, hard)?;
+                }
+                if let Some(umask) = umask {
+                    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(umask));
+                }
+                Ok(())
+            });
+        }
+    }
+
     #[cfg(target_os = "linux")]
     if let Some(executable) = command.executable_descriptor {
         executable.prepare_command(&mut cmd, std::ffi::OsStr::new(&command.argv0))?;

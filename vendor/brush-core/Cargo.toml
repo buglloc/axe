@@ -199,9 +199,14 @@ features = [
     "process",
     "resource",
     "signal",
+    "socket",
     "term",
+    "uio",
     "user",
 ]
+
+[target."cfg(unix)".dependencies.rlimit]
+version = "0.11.0"
 
 [target."cfg(unix)".dependencies.terminal_size]
 version = "0.4.4"

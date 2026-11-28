@@ -172,9 +172,6 @@ nix = { version = "0.31.2", features = [
 ] }
 rlimit = "0.11.0"
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-procfs = { version = "0.18.0", default-features = false }
-
 [dev-dependencies]
 anyhow = "1.0.102"
 pretty_assertions = { version = "1.4.1", features = ["unstable"] }

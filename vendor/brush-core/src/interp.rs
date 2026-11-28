@@ -1839,8 +1839,6 @@ pub(crate) async fn setup_redirect(
         ast::IoRedirect::File(specified_fd_num, kind, target) => {
             match target {
                 ast::IoFileRedirectTarget::Filename(f) => {
-                    let mut options = std::fs::File::options();
-
                     let mut expanded_fields =
                         expansion::full_expand_and_split_word(shell, params, f).await?;
 
@@ -1852,57 +1850,33 @@ pub(crate) async fn setup_redirect(
                         shell.absolute_path(Path::new(expanded_fields.remove(0).as_str()));
 
                     let default_fd_if_unspecified = get_default_fd_for_redirect_kind(kind);
-                    match kind {
-                        ast::IoFileRedirectKind::Read => {
-                            options.read(true);
+                    use crate::sys::fs::RedirectMode;
+                    let mode = match kind {
+                        ast::IoFileRedirectKind::Read | ast::IoFileRedirectKind::DuplicateInput => {
+                            RedirectMode::Read
                         }
-                        ast::IoFileRedirectKind::Write => {
-                            if shell
-                                .options()
-                                .disallow_overwriting_regular_files_via_output_redirection
-                            {
-                                // First check to see if the path points to an existing regular
-                                // file.
-                                if !expanded_file_path.is_file() {
-                                    options.create(true);
-                                } else {
-                                    options.create_new(true);
-                                }
-                                options.write(true);
+                        ast::IoFileRedirectKind::Write
+                            if shell.options().disallow_overwriting_regular_files_via_output_redirection =>
+                        {
+                            if expanded_file_path.is_file() {
+                                RedirectMode::WriteNew
                             } else {
-                                options.create(true);
-                                options.write(true);
-                                options.truncate(true);
+                                RedirectMode::WriteWithoutTruncate
                             }
                         }
-                        ast::IoFileRedirectKind::Append => {
-                            options.create(true);
-                            options.append(true);
+                        ast::IoFileRedirectKind::Write | ast::IoFileRedirectKind::Clobber => {
+                            RedirectMode::Write
                         }
-                        ast::IoFileRedirectKind::ReadAndWrite => {
-                            options.create(true);
-                            options.read(true);
-                            options.write(true);
-                        }
-                        ast::IoFileRedirectKind::Clobber => {
-                            options.create(true);
-                            options.write(true);
-                            options.truncate(true);
-                        }
-                        ast::IoFileRedirectKind::DuplicateInput => {
-                            options.read(true);
-                        }
-                        ast::IoFileRedirectKind::DuplicateOutput => {
-                            options.create(true);
-                            options.write(true);
-                        }
-                    }
+                        ast::IoFileRedirectKind::Append => RedirectMode::Append,
+                        ast::IoFileRedirectKind::ReadAndWrite => RedirectMode::ReadWrite,
+                        ast::IoFileRedirectKind::DuplicateOutput => RedirectMode::WriteWithoutTruncate,
+                    };
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
                     params.report_background_pid(None);
                     let opened_file = shell
-                        .open_file(&options, &expanded_file_path, params)
+                        .open_redirect(mode, &expanded_file_path, params)
                         .map_err(|err| {
                             error::ErrorKind::RedirectionFailure(
                                 expanded_file_path.to_string_lossy().to_string(),
@@ -2061,16 +2035,12 @@ fn setup_redirect_output_and_error_to(
 ) -> Result<(), error::Error> {
     let abs_file_path: PathBuf = shell.absolute_path(Path::new(file_path));
 
-    let mut file_options = std::fs::File::options();
-    file_options
-        .create(true)
-        .write(true)
-        .truncate(!append)
-        .append(append);
+    use crate::sys::fs::RedirectMode;
+    let mode = if append { RedirectMode::Append } else { RedirectMode::Write };
 
     params.report_background_pid(None);
     let stdout_file = shell
-        .open_file(&file_options, &abs_file_path, params)
+        .open_redirect(mode, &abs_file_path, params)
         .map_err(|err| {
             error::ErrorKind::RedirectionFailure(
                 abs_file_path.to_string_lossy().to_string(),

@@ -155,6 +155,12 @@ pub struct LaunchRequest {
     pub env: Vec<(String, String)>,
     /// The working directory the process should start in.
     pub working_dir: PathBuf,
+    /// A replacement file creation mask to apply in the launched process.
+    #[cfg(unix)]
+    pub umask: Option<nix::libc::mode_t>,
+    /// Resource limits to apply in the launched process (resource, soft, hard).
+    #[cfg(unix)]
+    pub resource_limits: Vec<(rlimit::Resource, u64, u64)>,
     /// The process's file descriptors. A standard stream (0, 1, or 2) that isn't
     /// among them is closed; a launcher that can't start a process with one closed
     /// gives it the null device, as the default launcher does, never one of the

@@ -212,10 +212,6 @@ version = "1.0.102"
 version = "1.4.1"
 features = ["unstable"]
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies.procfs]
-version = "0.18.0"
-default-features = false
-
 [target."cfg(any(unix, windows))".dependencies.tokio]
 version = "1.52.3"
 features = [

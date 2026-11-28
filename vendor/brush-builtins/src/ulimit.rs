@@ -3,7 +3,7 @@ use std::{
     str::FromStr,
 };
 
-use brush_core::{ExecutionResult, builtins};
+use brush_core::{ExecutionResult, Shell, ShellExtensions, builtins};
 
 #[derive(Clone, Copy)]
 enum Unit {
@@ -33,7 +33,7 @@ enum Virtual {
 }
 
 impl Virtual {
-    fn get(self) -> std::io::Result<(u64, u64)> {
+    fn get(self, shell: &Shell<impl ShellExtensions>) -> std::io::Result<(u64, u64)> {
         match self {
             Self::Pipe => {
                 let lim = nix::unistd::pathconf("/", nix::unistd::PathconfVar::PIPE_BUF)?
@@ -41,17 +41,21 @@ impl Virtual {
                     .unwrap_or(rlimit::INFINITY);
                 Ok((lim, lim))
             }
-            Self::VMem => rlimit::Resource::AS
-                .get()
-                .or_else(|_| rlimit::Resource::VMEM.get()),
+            Self::VMem => shell.resource_limit(Self::vmem_resource()),
         }
     }
-    fn set(self, soft: u64, hard: u64) -> std::io::Result<()> {
+    fn set(self, shell: &mut Shell<impl ShellExtensions>, soft: u64, hard: u64) -> std::io::Result<()> {
         match self {
             Self::Pipe => Err(std::io::Error::from(ErrorKind::Unsupported)),
-            Self::VMem => rlimit::Resource::AS
-                .set(soft, hard)
-                .or_else(|_| rlimit::Resource::VMEM.set(soft, hard)),
+            Self::VMem => shell.set_resource_limit(Self::vmem_resource(), soft, hard),
+        }
+    }
+
+    const fn vmem_resource() -> rlimit::Resource {
+        if rlimit::Resource::AS.is_supported() {
+            rlimit::Resource::AS
+        } else {
+            rlimit::Resource::VMEM
         }
     }
     const fn is_supported(self) -> bool {
@@ -71,16 +75,16 @@ enum Resource {
 }
 
 impl Resource {
-    fn get(self) -> std::io::Result<(u64, u64)> {
+    fn get(self, shell: &Shell<impl ShellExtensions>) -> std::io::Result<(u64, u64)> {
         match self {
-            Self::Phy(res) => res.get(),
-            Self::Virt(res) => res.get(),
+            Self::Phy(res) => shell.resource_limit(res),
+            Self::Virt(res) => res.get(shell),
         }
     }
-    fn set(self, soft: u64, hard: u64) -> std::io::Result<()> {
+    fn set(self, shell: &mut Shell<impl ShellExtensions>, soft: u64, hard: u64) -> std::io::Result<()> {
         match self {
-            Self::Phy(res) => res.set(soft, hard),
-            Self::Virt(res) => res.set(soft, hard),
+            Self::Phy(res) => shell.set_resource_limit(res, soft, hard),
+            Self::Virt(res) => res.set(shell, soft, hard),
         }
     }
     const fn is_supported(self) -> bool {
@@ -227,8 +231,8 @@ impl ResourceDescription {
         unit: Unit::Number,
     };
 
-    fn get(&self, hard: bool) -> std::io::Result<String> {
-        let (soft_limit, hard_limit) = self.resource.get()?;
+    fn get(&self, shell: &Shell<impl ShellExtensions>, hard: bool) -> std::io::Result<String> {
+        let (soft_limit, hard_limit) = self.resource.get(shell)?;
         let val = if hard { hard_limit } else { soft_limit };
 
         if val == rlimit::INFINITY {
@@ -243,8 +247,14 @@ impl ResourceDescription {
         v.checked_mul(self.unit.scale())
     }
 
-    fn set(&self, set_hard: bool, value: &LimitValue) -> std::io::Result<()> {
-        let (soft, hard) = self.resource.get()?;
+    fn set(
+        &self,
+        shell: &mut Shell<impl ShellExtensions>,
+        set_soft: bool,
+        set_hard: bool,
+        value: &LimitValue,
+    ) -> std::io::Result<()> {
+        let (soft, hard) = self.resource.get(shell)?;
         let value = match value {
             LimitValue::Soft => soft,
             LimitValue::Hard => hard,
@@ -253,11 +263,11 @@ impl ResourceDescription {
             LimitValue::Unset | LimitValue::Invalid(_) => return Ok(()),
         };
 
-        if set_hard {
-            self.resource.set(soft, value)
-        } else {
-            self.resource.set(value, hard)
-        }
+        self.resource.set(
+            shell,
+            if set_soft { value } else { soft },
+            if set_hard { value } else { hard },
+        )
     }
 
     /// Print either soft or hard limit
@@ -278,7 +288,7 @@ impl ResourceDescription {
             Unit::Number => format!("(-{})", self.short),
             Unit::Seconds => format!("(seconds, -{})", self.short),
         };
-        let resource = self.get(hard).unwrap_or_else(|e| format!("{e}"));
+        let resource = self.get(context.shell, hard).unwrap_or_else(|e| format!("{e}"));
         writeln!(
             context.stdout(),
             "{:<26}{:>16} {}",
@@ -565,14 +575,15 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ULimitCommand {
                 )?;
                 return Ok(ExecutionResult::general_error());
             }
-            resource.set(self.hard, &value)?;
+            resource.set(context.shell, self.soft || !self.hard, self.hard || !self.soft, &value)?;
         }
 
+        let report_hard = self.hard && !self.soft;
         if resources_to_get.len() == 1 {
-            writeln!(context.stdout(), "{}", resources_to_get[0].get(self.hard)?)?;
+            writeln!(context.stdout(), "{}", resources_to_get[0].get(context.shell, report_hard)?)?;
         } else {
             for resource in resources_to_get {
-                resource.print(&context, self.hard)?;
+                resource.print(&context, report_hard)?;
             }
         }
 

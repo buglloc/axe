@@ -12,6 +12,7 @@ pub(crate) mod network;
 pub mod poll;
 use crate::error;
 pub use crate::sys::tokio_process as process;
+mod redirect;
 pub mod resource;
 pub mod signal;
 pub(crate) use crate::sys::tokio_tasks as tasks;

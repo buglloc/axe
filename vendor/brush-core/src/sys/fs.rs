@@ -2,6 +2,31 @@
 
 pub use super::platform::fs::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum RedirectMode {
+    Read,
+    Write,
+    WriteNew,
+    WriteWithoutTruncate,
+    Append,
+    ReadWrite,
+}
+
+impl RedirectMode {
+    pub(crate) fn open(self, path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::File::options();
+        match self {
+            Self::Read => options.read(true),
+            Self::Write => options.write(true).create(true).truncate(true),
+            Self::WriteNew => options.write(true).create_new(true),
+            Self::WriteWithoutTruncate => options.write(true).create(true),
+            Self::Append => options.append(true).create(true),
+            Self::ReadWrite => options.read(true).write(true).create(true),
+        }
+        .open(path)
+    }
+}
+
 /// Extension trait for path-related filesystem operations.
 pub trait PathExt {
     /// Returns true if the path exists and is readable by the current user.
