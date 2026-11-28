@@ -1452,17 +1452,11 @@ fn mount_list<W: Write>(
     max_items: usize,
 ) -> Result<CapabilityReport, ProtocolError> {
     let capability = CapabilityId::MountList;
-    let mut coverage = Coverage::default();
-    let file = match File::open("/proc/self/mountinfo") {
+    let source = Path::new("/proc/self/mountinfo");
+    let file = match File::open(source) {
         Ok(file) => file,
         Err(error) => {
-            return unavailable(
-                sink,
-                capability,
-                Path::new("/proc/self/mountinfo"),
-                error,
-                coverage,
-            );
+            return unavailable(sink, capability, source, error, Coverage::default());
         }
     };
 
@@ -1470,16 +1464,36 @@ fn mount_list<W: Write>(
         .ok()
         .map(|path| path_value(&path));
 
-    let mut reader = BufReader::new(file);
+    mount_list_from_reader(
+        sink,
+        deadline,
+        max_items,
+        source,
+        BufReader::new(file),
+        namespace,
+    )
+}
+
+fn mount_list_from_reader<W: Write>(
+    sink: &mut RecordSink<'_, W>,
+    deadline: ExecutionContext<'_>,
+    max_items: usize,
+    source: &Path,
+    mut reader: impl BufRead,
+    namespace: Option<Value>,
+) -> Result<CapabilityReport, ProtocolError> {
+    let capability = CapabilityId::MountList;
+    let mut coverage = Coverage::default();
     let mut line = Vec::new();
     let mut partial = false;
 
     loop {
         check_deadline(deadline)?;
         line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(ProtocolError::Write)?;
+        let read = match reader.read_until(b'\n', &mut line) {
+            Ok(read) => read,
+            Err(error) => return source_read_failure(sink, capability, source, error, coverage),
+        };
         if read == 0 {
             break;
         }
@@ -1494,12 +1508,7 @@ fn mount_list<W: Write>(
         if line.len() > 128 << 10 {
             coverage.skipped += 1;
             partial = true;
-            malformed_source(
-                sink,
-                capability,
-                Path::new("/proc/self/mountinfo"),
-                &mut coverage,
-            )?;
+            malformed_source(sink, capability, source, &mut coverage)?;
             continue;
         }
 
@@ -1515,12 +1524,7 @@ fn mount_list<W: Write>(
             Err(()) => {
                 coverage.skipped += 1;
                 partial = true;
-                malformed_source(
-                    sink,
-                    capability,
-                    Path::new("/proc/self/mountinfo"),
-                    &mut coverage,
-                )?;
+                malformed_source(sink, capability, source, &mut coverage)?;
                 continue;
             }
         };
@@ -2583,6 +2587,54 @@ mod tests {
         assert!(truncated);
         assert!(json_bytes(&value).expect("encoded limits length") <= PROCESS_DETAIL_VALUE_BYTES);
         assert!(!value.as_array().expect("limit array").is_empty());
+    }
+
+    #[test]
+    fn mountinfo_read_error_preserves_mounts_and_closes_the_stream() {
+        use std::ffi::OsString;
+
+        use crate::cli::{self, Action};
+        use crate::protocol::execute_with;
+
+        let args = ["vzik", "mount", "list"].map(OsString::from).to_vec();
+        let Action::Execute(execution) = cli::parse(args).expect("parse mount list") else {
+            panic!("mount list must execute");
+        };
+        let mut output = Vec::new();
+        let completion = execute_with(&mut output, execution, None, |_, sink, context| {
+            let row = b"36 29 0:32 / /mnt rw - tmpfs tmpfs rw\n";
+            let directory = File::open("/proc/self").expect("open directory as the fault source");
+            mount_list_from_reader(
+                sink,
+                context,
+                10,
+                Path::new("/proc/self/mountinfo"),
+                BufReader::new(row.as_slice().chain(directory)),
+                None,
+            )
+        })
+        .expect("a source read failure must not abort the stream");
+        assert_eq!(completion.exit_code(), 3);
+        assert!(output.ends_with(b"\n"));
+        let records = output
+            .split_inclusive(|byte| *byte == b'\n')
+            .map(|line| serde_json::from_slice::<Value>(line).expect("JSON record"))
+            .collect::<Vec<_>>();
+        let [start, begin, data, diagnostic, end, terminal] = records.as_slice() else {
+            panic!("unexpected collection records: {records:?}");
+        };
+        assert_eq!(start["type"], "stream_start");
+        assert_eq!(begin["type"], "capability_start");
+        assert_eq!(data["data"]["target"], "/mnt");
+        assert_eq!(diagnostic["diagnostic"]["code"], "io_error");
+        assert_eq!(diagnostic["diagnostic"]["source"], "/proc/self/mountinfo");
+        assert_eq!(end["type"], "capability_end");
+        assert_eq!(end["outcome"], "partial");
+        assert_eq!(end["coverage"]["observed"], 1);
+        assert_eq!(end["coverage"]["skipped"], 1);
+        assert_eq!(terminal["type"], "stream_end");
+        assert_eq!(terminal["collection_outcome"], "degraded");
+        assert_eq!(terminal["truncated"], false);
     }
 
     #[test]
