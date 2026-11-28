@@ -502,6 +502,7 @@ impl Client {
                                     "remote Index generation decreased",
                                 ));
                             } else {
+                                refresh_error = None;
                                 let metadata_state = MetadataState {
                                     etag,
                                     checked_at: now_secs(),
@@ -1755,6 +1756,103 @@ mod tests {
     use axe_artifact::{ArtifactKind, Digest, SCHEMA_VERSION, ToolVersion, sign_document};
     use ed25519_dalek::SigningKey;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead as _, BufReader};
+    use std::net::{TcpListener, TcpStream};
+
+    fn index_bytes(index: &StoreIndex) -> Vec<u8> {
+        let signed = sign_document(index, &SigningKey::from_bytes(&[17; 32]))
+            .expect("sign fixture Index");
+        zstd::stream::encode_all(signed.as_slice(), 3).expect("compress fixture Index")
+    }
+
+    fn index_request(listener: &TcpListener) -> (TcpStream, String) {
+        listener.set_nonblocking(true).expect("set listener nonblocking");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("accept Index request: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound request read");
+        let mut reader = BufReader::new(&mut stream);
+        let mut request = String::new();
+        loop {
+            let start = request.len();
+            assert_ne!(
+                reader.read_line(&mut request).expect("read request header"),
+                0
+            );
+            if &request[start..] == "\r\n" {
+                return (stream, request);
+            }
+        }
+    }
+
+    fn index_response(mut stream: TcpStream, status: &str, etag: &str, bytes: &[u8]) {
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{etag}Connection: close\r\n\r\n",
+            bytes.len()
+        )
+        .expect("write loopback response headers");
+        stream.write_all(bytes).expect("write loopback response body");
+    }
+
+    #[test]
+    fn successful_index_fetch_repairs_blocking_cache_error_on_first_use() {
+        let directory = std::env::temp_dir()
+            .join(format!("axe-store-index-repair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
+        let url = format!(
+            "http://{}/",
+            listener.local_addr().expect("read loopback address")
+        );
+        let target = Target::detect().expect("supported target");
+        let index = index_with_target("repair", 2, target);
+        let bytes = index_bytes(&index);
+        let mut config = empty_embedded_client(&index, url, NetworkPolicy::Offline).config;
+        config.metadata_timeout = Duration::from_secs(2);
+        let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
+        client.storage_roots_override = Some(vec![directory.clone()]);
+        let cache = client.metadata_root().expect("metadata root").join("index");
+        fs::create_dir_all(&cache).expect("create partial cache");
+        fs::write(cache.join("content"), &bytes).expect("legacy cache without state");
+        assert_eq!(
+            client
+                .index(CachePolicy::CacheOnly)
+                .expect("read cache")
+                .blocking_error
+                .expect("missing state must block")
+                .class,
+            FailureClass::Integrity
+        );
+        // CacheOnly reads may invalidate the bad entry; the online load must see it too.
+        fs::write(cache.join("content"), &bytes).expect("restore partial cache");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, request) = index_request(&listener);
+                assert!(!request.to_ascii_lowercase().contains("if-none-match"));
+                index_response(stream, "200 OK", "", &bytes);
+            });
+            let result = client
+                .index(CachePolicy::RevalidateIfStale)
+                .expect("repair from server");
+            assert!(result.blocking_error.is_none(), "{:?}", result.blocking_error);
+            assert_eq!(result.index.generation, 2);
+            assert!(result.index.tools.contains_key("repair"));
+        });
+        fs::remove_dir_all(directory).expect("remove repair fixture");
+    }
 
     fn index_with_target(name: &str, generation: u64, target: Target) -> StoreIndex {
         StoreIndex {
