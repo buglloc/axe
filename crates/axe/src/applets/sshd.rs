@@ -1811,7 +1811,13 @@ impl SshServer {
         forwards.insert(key, cancel);
         drop(forwards);
 
-        self.spawn_forwarding(serve_tcp_forward(listener, handle, cancelled));
+        self.spawn_forwarding(serve_tcp_forward(
+            listener,
+            address.to_owned(),
+            assigned_port,
+            handle,
+            cancelled,
+        ));
         Ok(assigned_port)
     }
 
@@ -2064,17 +2070,11 @@ async fn forward_stream(
 
 async fn serve_tcp_forward(
     listener: tokio::net::TcpListener,
+    connected_address: String,
+    connected_port: u32,
     handle: server::Handle,
     mut cancelled: oneshot::Receiver<()>,
 ) {
-    let connected = match listener.local_addr() {
-        Ok(address) => address,
-        Err(error) => {
-            eprintln!("sshd: inspect forwarded TCP listener: {error}");
-            return;
-        }
-    };
-
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -2083,11 +2083,12 @@ async fn serve_tcp_forward(
             accepted = listener.accept() => match accepted {
                 Ok((stream, originator)) => {
                     let handle = handle.clone();
+                    let connected_address = connected_address.clone();
                     connections.spawn(async move {
                         match handle
                             .channel_open_forwarded_tcpip(
-                                connected.ip().to_string(),
-                                u32::from(connected.port()),
+                                connected_address,
+                                connected_port,
                                 originator.ip().to_string(),
                                 u32::from(originator.port()),
                             )
@@ -2671,7 +2672,7 @@ mod tests {
     }
 
     enum ForwardedChannel {
-        Tcp(Channel<russh::client::Msg>),
+        Tcp(Channel<russh::client::Msg>, String, u32),
         #[cfg(unix)]
         Unix(Channel<russh::client::Msg>),
     }
@@ -2693,15 +2694,17 @@ mod tests {
         async fn server_channel_open_forwarded_tcpip(
             &mut self,
             channel: Channel<russh::client::Msg>,
-            _: &str,
-            _: u32,
+            address: &str,
+            port: u32,
             _: &str,
             _: u32,
             reply: russh::client::ChannelOpenHandle,
             _: &mut russh::client::Session,
         ) -> Result<(), Self::Error> {
             reply.accept().await;
-            let _ = self.forwarded.send(ForwardedChannel::Tcp(channel));
+            let _ = self
+                .forwarded
+                .send(ForwardedChannel::Tcp(channel, address.to_owned(), port));
             Ok(())
         }
 
@@ -3382,15 +3385,15 @@ mod tests {
     async fn reverse_tcpip_forward_accepts_connections() {
         let (client, mut forwarded, server) = test_connection(PathBuf::from("."), None, None).await;
         let port = client
-            .tcpip_forward("127.0.0.1", 0)
+            .tcpip_forward("localhost", 0)
             .await
             .expect("request reverse TCP forward");
         assert_ne!(port, 0);
 
-        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port as u16))
+        let mut socket = tokio::net::TcpStream::connect(("localhost", port as u16))
             .await
             .expect("connect reverse TCP listener");
-        let ForwardedChannel::Tcp(channel) =
+        let ForwardedChannel::Tcp(channel, address, connected_port) =
             tokio::time::timeout(Duration::from_secs(5), forwarded.recv())
                 .await
                 .expect("forwarded TCP channel timed out")
@@ -3398,6 +3401,8 @@ mod tests {
         else {
             panic!("received Unix channel for TCP forward");
         };
+        assert_eq!(address, "localhost");
+        assert_eq!(connected_port, port);
 
         let mut channel = channel.into_stream();
         socket.write_all(b"request").await.expect("send request");
@@ -3417,7 +3422,7 @@ mod tests {
         assert_eq!(&response, b"response");
 
         client
-            .cancel_tcpip_forward("127.0.0.1", port)
+            .cancel_tcpip_forward("localhost", port)
             .await
             .expect("cancel reverse TCP forward");
 
