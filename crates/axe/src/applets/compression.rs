@@ -406,26 +406,53 @@ impl Options {
             return self.finish_operand("(stdin)", self.filter_stdin());
         }
 
-        let files = self.input_files()?;
-        let mut status = 0;
-        for file in &files {
-            let result = if file == OsStr::new("-") {
+        self.for_each_input(|path| {
+            if path == Path::new("-") {
                 self.filter_stdin()
             } else {
-                self.process_file(Path::new(file))
-            };
-            let code = self.finish_operand(&file.to_string_lossy(), result)?;
+                self.process_file(path)
+            }
+        })
+    }
+
+    fn for_each_input(&self, mut process: impl FnMut(&Path) -> io::Result<i32>) -> io::Result<i32> {
+        let mut status = 0;
+        for file in &self.files {
+            let code = self.visit_input(Path::new(file), &mut process)?;
             status = self.merge_status(status, code);
         }
         Ok(status)
     }
 
-    fn input_files(&self) -> io::Result<Vec<OsString>> {
-        let mut files = Vec::new();
-        for file in &self.files {
-            collect_input_files(Path::new(file), self.recursive, &mut files)?;
-        }
-        Ok(files)
+    fn visit_input(
+        &self,
+        path: &Path,
+        process: &mut impl FnMut(&Path) -> io::Result<i32>,
+    ) -> io::Result<i32> {
+        let result = (|| {
+            if !self.recursive || path == Path::new("-") || !fs::symlink_metadata(path)?.is_dir() {
+                return process(path);
+            }
+
+            // A codec can create or remove files in this directory.
+            let mut children = Vec::new();
+            let mut status = 0;
+            for child in fs::read_dir(path)? {
+                match child {
+                    Ok(child) => children.push(child.path()),
+                    Err(error) => {
+                        let code = self.finish_operand(&path.to_string_lossy(), Err(error))?;
+                        status = self.merge_status(status, code);
+                    }
+                }
+            }
+            for child in children {
+                let code = self.visit_input(&child, process)?;
+                status = self.merge_status(status, code);
+            }
+            Ok(status)
+        })();
+        self.finish_operand(&path.to_string_lossy(), result)
     }
 
     fn merge_status(&self, previous: i32, code: i32) -> i32 {
@@ -967,36 +994,30 @@ impl Options {
         }
         let mut header_printed = false;
         let mut totals = ListingTotals::default();
-        let mut status = 0;
         if self.files.is_empty() {
             let result = read_stdin().and_then(|bytes| {
                 self.print_listing("-", &bytes, &mut header_printed, &mut totals)
             });
             return self.finish_operand("(stdin)", result);
         }
-        let files = self.input_files()?;
-        for file in &files {
-            let result = if file == OsStr::new("-") {
-                read_stdin()
+        let status = self.for_each_input(|path| {
+            let bytes = if path == Path::new("-") {
+                read_stdin()?
             } else {
-                fs::read(file)
-            }
-            .and_then(|bytes| {
-                let name = if matches!(self.format, Format::Gzip) {
-                    Cow::Owned(
-                        output_path(Path::new(file), true, self.format, self.suffix.as_deref())
-                            .unwrap_or_else(|_| PathBuf::from(file))
-                            .display()
-                            .to_string(),
-                    )
-                } else {
-                    file.to_string_lossy()
-                };
-                self.print_listing(&name, &bytes, &mut header_printed, &mut totals)
-            });
-            let code = self.finish_operand(&file.to_string_lossy(), result)?;
-            status = self.merge_status(status, code);
-        }
+                fs::read(path)?
+            };
+            let name = if matches!(self.format, Format::Gzip) {
+                Cow::Owned(
+                    output_path(path, true, self.format, self.suffix.as_deref())
+                        .unwrap_or_else(|_| path.to_path_buf())
+                        .display()
+                        .to_string(),
+                )
+            } else {
+                path.to_string_lossy()
+            };
+            self.print_listing(&name, &bytes, &mut header_printed, &mut totals)
+        })?;
         if totals.files > 1 {
             if matches!(self.format, Format::Xz) {
                 println!("{:-<79}", "");
@@ -1896,21 +1917,6 @@ fn decode_gzip(input: impl Read, mut output: impl Write, passthrough: bool) -> i
             return Ok(decoded);
         }
     }
-}
-
-fn collect_input_files(path: &Path, recursive: bool, files: &mut Vec<OsString>) -> io::Result<()> {
-    if !recursive || path == Path::new("-") {
-        files.push(path.as_os_str().to_owned());
-        return Ok(());
-    }
-    if !fs::symlink_metadata(path)?.is_dir() {
-        files.push(path.as_os_str().to_owned());
-        return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        collect_input_files(&entry?.path(), true, files)?;
-    }
-    Ok(())
 }
 
 fn read_stdin() -> io::Result<Vec<u8>> {

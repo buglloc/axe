@@ -288,6 +288,47 @@ fn gzip_suffix_and_recursive_modes_cover_compress_and_decompress() {
 }
 
 #[test]
+fn recursive_codec_operations_keep_successful_results_after_traversal_errors() {
+    for (format, suffix) in [("gzip", "gz"), ("xz", "xz")] {
+        let scratch = Scratch::new("recursive-errors");
+        let root = scratch.path();
+        fs::create_dir_all(root.join("tree/sub")).unwrap();
+        fs::write(root.join("first"), PAYLOAD).unwrap();
+        fs::write(root.join("tree/sub/child"), SENTINEL).unwrap();
+        fs::write(root.join("last"), b"last").unwrap();
+
+        let blocked = root.join("tree/blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        let output = run(
+            root,
+            format,
+            &["-rkc", "first", "missing", "tree", "last"],
+            b"",
+        );
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("missing"), "{stderr}");
+        if fs::metadata(root).unwrap().uid() != 0 {
+            assert!(stderr.contains("tree/blocked"), "{stderr}");
+        }
+        assert_eq!(
+            decode(format, &output.stdout),
+            [PAYLOAD, SENTINEL, b"last"].concat()
+        );
+
+        let name = format!("listed.{suffix}");
+        fs::write(root.join(&name), fixture(format, PAYLOAD)).unwrap();
+        let listed = run(root, format, &["-rl", "missing", &name], b"");
+        assert_eq!(listed.status.code(), Some(1), "{listed:?}");
+        let text = String::from_utf8_lossy(&listed.stdout);
+        let listed_name = if format == "gzip" { "listed" } else { &name };
+        assert!(text.lines().last().unwrap().ends_with(listed_name), "{text}");
+    }
+}
+
+#[test]
 fn xz_custom_suffix_is_applied_to_file_lifecycle() {
     let scratch = Scratch::new("xz-suffix");
     fs::write(scratch.path().join("payload"), PAYLOAD).unwrap();
