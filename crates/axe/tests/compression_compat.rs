@@ -324,7 +324,10 @@ fn recursive_codec_operations_keep_successful_results_after_traversal_errors() {
         assert_eq!(listed.status.code(), Some(1), "{listed:?}");
         let text = String::from_utf8_lossy(&listed.stdout);
         let listed_name = if format == "gzip" { "listed" } else { &name };
-        assert!(text.lines().last().unwrap().ends_with(listed_name), "{text}");
+        assert!(
+            text.lines().last().unwrap().ends_with(listed_name),
+            "{text}"
+        );
     }
 }
 
@@ -1224,4 +1227,53 @@ fn xz_listing_rejects_crc_valid_but_structurally_impossible_indexes() {
     let output = run(scratch.path(), "xz", &["-l", "oversized.xz"], b"");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+#[test]
+fn seekable_xz_listing_checks_every_metadata_crc_and_large_stream_padding() {
+    let scratch = Scratch::new("xz-seek");
+    let root = scratch.path();
+    let mut compressed = xz_fixture(PAYLOAD, CheckType::Crc64, false);
+    let stream_size = compressed.len();
+    compressed.extend_from_slice(&[0; 8196]);
+    compressed.extend_from_slice(&xz_fixture(SENTINEL, CheckType::Crc32, false));
+    fs::write(root.join("good.xz"), &compressed).unwrap();
+    let listed = run(root, "xz", &["-l", "good.xz"], b"");
+    success(&listed);
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    let row = listed.lines().nth(1).unwrap();
+    assert!(row.split_whitespace().take(2).eq(["2", "2"]), "{row}");
+    assert!(row.contains("CRC32,CRC64"), "{row}");
+
+    let stdin = run(root, "xz", &["-l"], &compressed);
+    success(&stdin);
+    assert_eq!(
+        String::from_utf8(stdin.stdout).unwrap(),
+        listed.replace("good.xz", "-")
+    );
+
+    for (label, offset) in [
+        ("header", 8),
+        ("index", stream_size - 16),
+        ("footer", stream_size - 12),
+    ] {
+        let mut corrupt = compressed.clone();
+        corrupt[offset] ^= 1;
+        fs::write(root.join("corrupt.xz"), corrupt).unwrap();
+        let rejected = run(root, "xz", &["-l", "corrupt.xz"], b"");
+        assert_eq!(rejected.status.code(), Some(1), "{label}: {rejected:?}");
+        assert!(rejected.stdout.is_empty(), "{label}: {rejected:?}");
+    }
+}
+
+#[test]
+fn xz_listing_reads_indexes_larger_than_one_buffer() {
+    let scratch = Scratch::new("xz-large-index");
+    let bytes = xz_index_fixture(&[(8, 9); 4100]);
+    fs::write(scratch.path().join("index.xz"), bytes).unwrap();
+    let output = run(scratch.path(), "xz", &["-l", "index.xz"], b"");
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let row = text.lines().nth(1).unwrap();
+    assert!(row.split_whitespace().take(2).eq(["1", "4100"]), "{row}");
 }

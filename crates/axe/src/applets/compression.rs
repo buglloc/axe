@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -992,32 +992,12 @@ impl Options {
         if matches!(self.format, Format::Zstd) {
             return self.list_zstd_contents();
         }
-        let mut header_printed = false;
         let mut totals = ListingTotals::default();
         if self.files.is_empty() {
-            let result = read_stdin().and_then(|bytes| {
-                self.print_listing("-", &bytes, &mut header_printed, &mut totals)
-            });
+            let result = self.list_operand(Path::new("-"), &mut totals);
             return self.finish_operand("(stdin)", result);
         }
-        let status = self.for_each_input(|path| {
-            let bytes = if path == Path::new("-") {
-                read_stdin()?
-            } else {
-                fs::read(path)?
-            };
-            let name = if matches!(self.format, Format::Gzip) {
-                Cow::Owned(
-                    output_path(path, true, self.format, self.suffix.as_deref())
-                        .unwrap_or_else(|_| path.to_path_buf())
-                        .display()
-                        .to_string(),
-                )
-            } else {
-                path.to_string_lossy()
-            };
-            self.print_listing(&name, &bytes, &mut header_printed, &mut totals)
-        })?;
+        let status = self.for_each_input(|path| self.list_operand(path, &mut totals))?;
         if totals.files > 1 {
             if matches!(self.format, Format::Xz) {
                 println!("{:-<79}", "");
@@ -1029,44 +1009,43 @@ impl Options {
         Ok(status)
     }
 
-    fn print_listing(
-        &self,
-        name: &str,
-        compressed: &[u8],
-        header_printed: &mut bool,
-        totals: &mut ListingTotals,
-    ) -> io::Result<i32> {
-        let (decoded, xz) = if matches!(self.format, Format::Xz) {
-            (Decoded::clean(0), Some(XzListing::parse(compressed)?))
-        } else {
-            (self.decode(compressed, io::sink(), false)?, None)
-        };
-        if decoded.trailing_garbage {
-            self.report_trailing_garbage(name, true);
-            return Ok(self.trailing_status(true));
-        }
-        if !*header_printed {
-            println!(
-                "{}",
-                if matches!(self.format, Format::Gzip) {
-                    "         compressed        uncompressed  ratio uncompressed_name"
-                } else {
-                    "Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename"
-                }
-            );
-            *header_printed = true;
-        }
-        if let Some(xz) = xz {
-            xz.print(name);
+    fn list_operand(&self, path: &Path, totals: &mut ListingTotals) -> io::Result<i32> {
+        let stdin = path == Path::new("-");
+        if matches!(self.format, Format::Xz) {
+            let xz = if stdin {
+                XzListing::parse(Cursor::new(read_stdin()?))?
+            } else {
+                XzListing::parse(File::open(path)?)?
+            };
+            if totals.files == 0 {
+                println!("Strms  Blocks   Compressed Uncompressed  Ratio  Check   Filename");
+            }
+            xz.print(path.display());
             totals.xz.add(&xz)?;
         } else {
+            let compressed = if stdin {
+                read_stdin()?
+            } else {
+                fs::read(path)?
+            };
+            let name = output_path(path, true, self.format, self.suffix.as_deref())
+                .unwrap_or_else(|_| path.to_path_buf());
+            let decoded = self.decode(compressed.as_slice(), io::sink(), false)?;
+            if decoded.trailing_garbage {
+                self.report_trailing_garbage(&name.to_string_lossy(), true);
+                return Ok(self.trailing_status(true));
+            }
+            if totals.files == 0 {
+                println!("         compressed        uncompressed  ratio uncompressed_name");
+            }
+            let size = compressed.len() as u64;
             print_gzip_listing(
-                name,
-                compressed.len() as u64,
+                &name.to_string_lossy(),
+                size,
                 decoded.bytes,
                 decoded.overhead,
             );
-            totals.compressed += compressed.len() as u64;
+            totals.compressed += size;
             totals.plain += decoded.bytes;
             totals.overhead += decoded.overhead;
         }
@@ -1526,23 +1505,15 @@ struct XzListing {
 }
 
 impl XzListing {
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
+    fn parse(mut input: impl Read + Seek) -> io::Result<Self> {
+        let mut end = input.seek(SeekFrom::End(0))?;
         let mut listing = Self {
-            compressed: bytes.len() as u64,
+            compressed: end,
             ..Self::default()
         };
-        let mut end = bytes.len();
+        let mut buffer = [0; 8192];
         while end != 0 {
-            let mut padding = 0;
-            while end != 0 && bytes[end - 1] == 0 {
-                end -= 1;
-                padding += 1;
-            }
-            if padding % 4 != 0 || end < 32 {
-                return Err(bad_xz());
-            }
-            let footer_start = end - 12;
-            let footer = &bytes[footer_start..end];
+            let (footer_start, footer) = xz_footer(&mut input, end, &mut buffer)?;
             if &footer[10..] != b"YZ"
                 || !valid_crc32(&footer[4..10], &footer[..4])
                 || footer[8] != 0
@@ -1552,45 +1523,17 @@ impl XzListing {
             }
             let backward =
                 u32::from_le_bytes(footer[4..8].try_into().expect("four-byte backward size"));
-            let index_size =
-                usize::try_from((u64::from(backward) + 1) * 4).map_err(|_| bad_xz())?;
-            let index_start = footer_start.checked_sub(index_size).ok_or_else(bad_xz)?;
-            let index = &bytes[index_start..footer_start];
-            if index.len() < 8
-                || index[0] != 0
-                || !valid_crc32(&index[..index.len() - 4], &index[index.len() - 4..])
-            {
-                return Err(bad_xz());
-            }
-            let mut records = &index[1..index.len() - 4];
-            let count = xz_vli(&mut records)?;
-            if count > records.len() as u64 / 2 {
-                return Err(bad_xz());
-            }
-            let mut block_size = 0_u64;
-            let mut plain = 0_u64;
-            for _ in 0..count {
-                let unpadded = xz_vli(&mut records)?;
-                let uncompressed = xz_vli(&mut records)?;
-                if unpadded < 5 {
-                    return Err(bad_xz());
-                }
-                let padded = unpadded.checked_add(3).ok_or_else(bad_xz)? & !3;
-                block_size = block_size.checked_add(padded).ok_or_else(bad_xz)?;
-                plain = plain
-                    .checked_add(uncompressed)
-                    .filter(|size| *size < (1_u64 << 63))
-                    .ok_or_else(bad_xz)?;
-            }
-            if records.len() > 3 || records.iter().any(|byte| *byte != 0) {
-                return Err(bad_xz());
-            }
-            let before_index = usize::try_from(block_size)
-                .map_err(|_| bad_xz())?
-                .checked_add(12)
+            let index_size = (u64::from(backward) + 1) * 4;
+            let index_start = footer_start
+                .checked_sub(index_size)
+                .filter(|&start| start >= 12 && index_size >= 8)
                 .ok_or_else(bad_xz)?;
+            input.seek(SeekFrom::Start(index_start))?;
+            let (count, block_size, plain) = xz_index(&mut input, index_size, &mut buffer)?;
+            let before_index = block_size.checked_add(12).ok_or_else(bad_xz)?;
             let stream_start = index_start.checked_sub(before_index).ok_or_else(bad_xz)?;
-            let header = &bytes[stream_start..stream_start + 12];
+            let mut header = [0; 12];
+            xz_read_at(&mut input, stream_start, &mut header)?;
             if &header[..6] != b"\xfd7zXZ\0"
                 || header[6..8] != footer[8..10]
                 || !valid_crc32(&header[6..8], &header[8..12])
@@ -1640,20 +1583,136 @@ fn valid_crc32(bytes: &[u8], expected: &[u8]) -> bool {
     crc.sum().to_le_bytes() == expected
 }
 
-fn xz_vli(bytes: &mut &[u8]) -> io::Result<u64> {
-    let mut value = 0_u64;
-    for shift in (0..63).step_by(7) {
-        let (&byte, rest) = bytes.split_first().ok_or_else(bad_xz)?;
-        *bytes = rest;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            if shift != 0 && byte == 0 {
-                return Err(bad_xz());
+fn xz_read_at(input: &mut (impl Read + Seek), offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    input.seek(SeekFrom::Start(offset))?;
+    input.read_exact(buffer)
+}
+
+fn xz_footer(
+    input: &mut (impl Read + Seek),
+    mut end: u64,
+    buffer: &mut [u8],
+) -> io::Result<(u64, [u8; 12])> {
+    let mut footer = [0; 12];
+    loop {
+        if end < 32 || !end.is_multiple_of(4) {
+            return Err(bad_xz());
+        }
+        let start = end - footer.len() as u64;
+        xz_read_at(input, start, &mut footer)?;
+        if footer[11] != 0 {
+            return Ok((start, footer));
+        }
+        if let Some(last) = footer.iter().rposition(|&byte| byte != 0) {
+            end = start + last as u64 + 1;
+        } else {
+            end = start;
+            while end != 0 {
+                let len = end.min(buffer.len() as u64) as usize;
+                end -= len as u64;
+                xz_read_at(input, end, &mut buffer[..len])?;
+                if let Some(last) = buffer[..len].iter().rposition(|&byte| byte != 0) {
+                    end += last as u64 + 1;
+                    break;
+                }
             }
-            return Ok(value);
         }
     }
-    Err(bad_xz())
+}
+
+fn xz_index(input: &mut impl Read, size: u64, buffer: &mut [u8]) -> io::Result<(u64, u64, u64)> {
+    let mut records = XzIndex {
+        input,
+        buffer,
+        unread: size - 4,
+        position: 0,
+        length: 0,
+        crc: flate2::Crc::new(),
+    };
+    if records.byte()? != 0 {
+        return Err(bad_xz());
+    }
+    let count = records.vli()?;
+    if count > records.remaining() / 2 {
+        return Err(bad_xz());
+    }
+    let mut block_size = 0_u64;
+    let mut plain = 0_u64;
+    for _ in 0..count {
+        let unpadded = records.vli()?;
+        let uncompressed = records.vli()?;
+        if unpadded < 5 {
+            return Err(bad_xz());
+        }
+        let padded = unpadded.checked_add(3).ok_or_else(bad_xz)? & !3;
+        block_size = block_size.checked_add(padded).ok_or_else(bad_xz)?;
+        plain = plain
+            .checked_add(uncompressed)
+            .filter(|size| *size < (1_u64 << 63))
+            .ok_or_else(bad_xz)?;
+    }
+    let padding = records.remaining();
+    if padding > 3 {
+        return Err(bad_xz());
+    }
+    for _ in 0..padding {
+        if records.byte()? != 0 {
+            return Err(bad_xz());
+        }
+    }
+    let mut checksum = [0; 4];
+    records.input.read_exact(&mut checksum)?;
+    if records.crc.sum().to_le_bytes() != checksum {
+        return Err(bad_xz());
+    }
+    Ok((count, block_size, plain))
+}
+
+struct XzIndex<'a, R> {
+    input: &'a mut R,
+    buffer: &'a mut [u8],
+    unread: u64,
+    position: usize,
+    length: usize,
+    crc: flate2::Crc,
+}
+
+impl<R: Read> XzIndex<'_, R> {
+    fn remaining(&self) -> u64 {
+        self.unread + (self.length - self.position) as u64
+    }
+
+    fn byte(&mut self) -> io::Result<u8> {
+        if self.position == self.length {
+            if self.unread == 0 {
+                return Err(bad_xz());
+            }
+            self.length = self.unread.min(self.buffer.len() as u64) as usize;
+            let chunk = &mut self.buffer[..self.length];
+            self.input.read_exact(chunk)?;
+            self.crc.update(chunk);
+            self.unread -= self.length as u64;
+            self.position = 0;
+        }
+        let byte = self.buffer[self.position];
+        self.position += 1;
+        Ok(byte)
+    }
+
+    fn vli(&mut self) -> io::Result<u64> {
+        let mut value = 0_u64;
+        for shift in (0..63).step_by(7) {
+            let byte = self.byte()?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                if shift != 0 && byte == 0 {
+                    return Err(bad_xz());
+                }
+                return Ok(value);
+            }
+        }
+        Err(bad_xz())
+    }
 }
 
 fn bad_xz() -> io::Error {
