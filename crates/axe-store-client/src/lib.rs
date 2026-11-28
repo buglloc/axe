@@ -2,9 +2,7 @@ mod prepare;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-#[cfg(target_os = "linux")]
-use std::io::Read;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
 use std::net::TcpStream;
 use std::net::{IpAddr, SocketAddr};
@@ -450,85 +448,39 @@ impl Client {
             return Ok(memo.result.clone());
         }
 
-        let cache = self.metadata_root().map(|root| root.join("index"));
-        let cached = cache
-            .as_deref()
-            .map(|directory| self.read_cached_index(directory))
-            .transpose();
-        let (cached_index, cache_state, cached_error) = match cached {
-            Ok(Some(Some((index, state)))) => (Some(index), Some(state), None),
-            Ok(Some(None) | None) => (None, None, None),
-            Err(error) => {
-                if let Some(directory) = &cache {
-                    remove_metadata_cache(directory);
-                }
-                (None, None, Some(error))
-            }
+        let root = self.writable_metadata_storage();
+        let (mut snapshot, mut cache_error) = match root
+            .as_ref()
+            .map(|root| self.read_cached_index(&self.metadata_path(root).join("index")))
+            .transpose()
+        {
+            Ok(snapshot) => (snapshot.flatten(), None),
+            Err(error) => (None, Some(error)),
         };
-        let stale = force || cache_state.as_ref().is_none_or(MetadataState::is_stale);
+        let stale = force
+            || snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.freshness.is_stale());
         let should_fetch = self.network_policy == NetworkPolicy::Online
             && policy == CachePolicy::RevalidateIfStale
             && stale;
 
-        let mut remote = None;
-        let mut cache_error = cached_error;
-        let mut refresh_error = None;
-        let mut freshness = cache_state;
-        if should_fetch {
-            match self.fetch_index(freshness.as_ref().and_then(|state| state.etag.as_deref())) {
-                Ok(Fetch::NotModified) => {
-                    if let (Some(directory), Some(metadata_state)) = (&cache, &mut freshness) {
-                        metadata_state.checked_at = now_secs();
-                        if let Err(error) = write_state(directory, metadata_state)
-                            && refresh_error.is_none()
-                        {
-                            refresh_error = Some(error);
-                        }
-                    }
+        let refresh_error = if should_fetch {
+            match self.refresh_index_snapshot(root.as_deref(), &mut snapshot) {
+                Ok(()) => {
+                    cache_error = None;
+                    None
                 }
-                Ok(Fetch::Content { bytes, etag }) => {
-                    match decode_index(
-                        &bytes,
-                        &self.config.trusted_keys,
-                        StoreStage::Index,
-                        self.config.max_metadata_bytes,
-                    ) {
-                        Ok(index) => {
-                            if cached_index
-                                .as_ref()
-                                .is_some_and(|cached| index.generation < cached.generation)
-                            {
-                                refresh_error = Some(StoreError::integrity(
-                                    StoreStage::Index,
-                                    "remote Index generation decreased",
-                                ));
-                            } else {
-                                cache_error = None;
-                                let metadata_state = MetadataState {
-                                    etag,
-                                    checked_at: now_secs(),
-                                    ttl: index.ttl_secs,
-                                };
-                                if let Some(directory) = &cache
-                                    && let Err(error) =
-                                        write_metadata(directory, &bytes, &metadata_state)
-                                    && error.class != FailureClass::Transient
-                                {
-                                    refresh_error = Some(error);
-                                }
-                                freshness = Some(metadata_state);
-                                remote = Some(index);
-                            }
-                        }
-                        Err(error) => refresh_error = Some(error),
-                    }
-                }
-                Err(error) => refresh_error = Some(error),
+                Err(error) => Some(error),
             }
-        }
+        } else {
+            None
+        };
 
-        let verified = remote.or(cached_index);
-        let index = merge_indexes(&self.embedded, verified.as_ref());
+        let index = merge_indexes(
+            &self.embedded,
+            snapshot.as_ref().map(|snapshot| &snapshot.index),
+        );
         let blocking_error = refresh_error
             .as_ref()
             .filter(|error| error.class != FailureClass::Transient)
@@ -541,7 +493,7 @@ impl Client {
 
         *state = Some(IndexState {
             result: result.clone(),
-            freshness,
+            freshness: snapshot.map(|snapshot| snapshot.freshness),
         });
         if force && let Some(error) = refresh_error {
             return Err(error);
@@ -738,21 +690,126 @@ impl Client {
         }
     }
 
-    fn read_cached_index(
+    fn refresh_index_snapshot(
         &self,
-        directory: &Path,
-    ) -> Result<Option<(StoreIndex, MetadataState)>, StoreError> {
-        let Some((bytes, state)) = read_metadata(directory, StoreStage::Index)? else {
-            return Ok(None);
-        };
-        let index = decode_index(
-            &bytes,
-            &self.config.trusted_keys,
-            StoreStage::Index,
-            self.config.max_metadata_bytes,
-        )?;
+        root: Option<&Path>,
+        snapshot: &mut Option<IndexSnapshot>,
+    ) -> Result<(), StoreError> {
+        let etag = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.freshness.etag.as_deref());
+        let candidate;
+        let not_modified;
+        match self.fetch_index(etag)? {
+            Fetch::NotModified => {
+                candidate = snapshot
+                    .as_mut()
+                    .filter(|snapshot| snapshot.freshness.etag.is_some())
+                    .ok_or_else(|| {
+                        StoreError::integrity(
+                            StoreStage::Index,
+                            "server returned 304 without a conditional Index request",
+                        )
+                    })?;
+                candidate.freshness.checked_at = now_secs();
+                not_modified = true;
+            }
+            Fetch::Content { bytes, etag } => {
+                let index = decode_index(
+                    &bytes,
+                    &self.config.trusted_keys,
+                    StoreStage::Index,
+                    self.config.max_metadata_bytes,
+                )?;
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|cached| index.generation < cached.index.generation)
+                {
+                    return Err(StoreError::integrity(
+                        StoreStage::Index,
+                        "remote Index generation decreased",
+                    ));
+                }
+                let freshness = MetadataState {
+                    etag,
+                    checked_at: now_secs(),
+                    ttl: index.ttl_secs,
+                };
+                candidate = snapshot.insert(IndexSnapshot {
+                    index,
+                    freshness,
+                    bytes,
+                });
+                not_modified = false;
+            }
+        }
 
-        Ok(Some((index, state)))
+        if let Some(root) = root {
+            match self.publish_index_snapshot(root, candidate, not_modified) {
+                Ok(Some(current)) => *snapshot = Some(current),
+                Ok(None) => {}
+                Err(error) if error.class == FailureClass::Transient => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_index_snapshot(
+        &self,
+        root: &Path,
+        candidate: &IndexSnapshot,
+        not_modified: bool,
+    ) -> Result<Option<IndexSnapshot>, StoreError> {
+        // Keep the lock outside the namespace that clean-tools removes.
+        let locks = root.join("locks");
+        fs::create_dir_all(&locks).map_err(|error| storage_error(&locks, error))?;
+        let lock_path = locks.join(format!("index-{}.lock", self.metadata_namespace));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| storage_error(&lock_path, error))?;
+        lock.lock().map_err(|error| storage_error(&lock_path, error))?;
+
+        let directory = self.metadata_path(root).join("index");
+        if let Ok(Some(current)) = self.read_cached_index(&directory)
+            && (current.index.generation > candidate.index.generation
+                || not_modified
+                    && current.index.generation == candidate.index.generation
+                    && (current.freshness.etag != candidate.freshness.etag
+                        || current.bytes != candidate.bytes))
+        {
+            return Ok(Some(current));
+        }
+        write_index_snapshot(&directory, candidate)?;
+        Ok(None)
+    }
+
+    fn read_cached_index(&self, directory: &Path) -> Result<Option<IndexSnapshot>, StoreError> {
+        let limit = self.config.max_metadata_bytes;
+        let (bytes, mut freshness) = match read_index_snapshot(directory, limit)? {
+            Some(snapshot) => snapshot,
+            None => {
+                let Some((bytes, mut state)) = read_metadata(directory, StoreStage::Index)? else {
+                    return Ok(None);
+                };
+                // Legacy content and state were committed separately. Verify the content
+                // for offline use but do not trust the freshness or validator.
+                state.etag = None;
+                state.checked_at = 0;
+                (bytes, state)
+            }
+        };
+        let index = decode_index(&bytes, &self.config.trusted_keys, StoreStage::Index, limit)?;
+        freshness.ttl = index.ttl_secs;
+        Ok(Some(IndexSnapshot {
+            index,
+            freshness,
+            bytes,
+        }))
     }
 
     fn read_cached_manifest(
@@ -947,7 +1004,7 @@ impl Client {
         let Ok(bytes) = serde_json::to_vec(&state) else {
             return;
         };
-        let _ = write_atomic(&path, &bytes);
+        let _ = write_atomic(&path, &[&bytes]);
     }
 
     fn clear_network_backoff(&self) {
@@ -965,9 +1022,17 @@ impl Client {
     }
 
     fn metadata_root(&self) -> Option<PathBuf> {
+        self.writable_metadata_storage()
+            .map(|root| self.metadata_path(&root))
+    }
+
+    fn writable_metadata_storage(&self) -> Option<PathBuf> {
         self.storage_roots()
             .find(|root| ensure_writable_root(root, self.config.max_metadata_bytes).is_ok())
-            .map(|root| root.join("metadata").join(&self.metadata_namespace))
+    }
+
+    fn metadata_path(&self, storage_root: &Path) -> PathBuf {
+        storage_root.join("metadata").join(&self.metadata_namespace)
     }
 
     pub(crate) fn storage_roots(&self) -> impl Iterator<Item = PathBuf> {
@@ -1006,6 +1071,12 @@ struct IndexState {
     result: IndexResult,
     /// Freshness of the verified Index behind `result`, if any was verified.
     freshness: Option<MetadataState>,
+}
+
+struct IndexSnapshot {
+    index: StoreIndex,
+    freshness: MetadataState,
+    bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1161,33 +1232,93 @@ fn read_metadata(
     Ok(Some((bytes, metadata)))
 }
 
+fn read_index_snapshot(
+    directory: &Path,
+    limit: u64,
+) -> Result<Option<(Vec<u8>, MetadataState)>, StoreError> {
+    let path = directory.join("snapshot");
+    let read_error = |error: io::Error| {
+        StoreError::integrity(
+            StoreStage::Index,
+            format!("read cached Index {}: {error}", path.display()),
+        )
+    };
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    let mut reader = BufReader::new(file);
+    // One JSON line followed by the signed, compressed Index bytes.
+    let mut header = Vec::new();
+    reader
+        .by_ref()
+        .take(limit)
+        .read_until(b'\n', &mut header)
+        .map_err(read_error)?;
+    if header.last() != Some(&b'\n') {
+        return Err(StoreError::integrity(
+            StoreStage::Index,
+            "cached Index snapshot has no complete state header",
+        ));
+    }
+    let freshness = serde_json::from_slice(&header).map_err(|error| {
+        StoreError::integrity(StoreStage::Index, format!("invalid cache state: {error}"))
+    })?;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    Ok(Some((bytes, freshness)))
+}
+
+fn write_index_snapshot(directory: &Path, snapshot: &IndexSnapshot) -> Result<(), StoreError> {
+    let state = encode_metadata_state(&snapshot.freshness)?;
+    write_atomic(&directory.join("snapshot"), &[&state, b"\n", &snapshot.bytes])
+}
+
 fn write_metadata(directory: &Path, bytes: &[u8], state: &MetadataState) -> Result<(), StoreError> {
     fs::create_dir_all(directory).map_err(|error| storage_error(directory, error))?;
-    write_atomic(&directory.join("content"), bytes)?;
+    write_atomic(&directory.join("content"), &[bytes])?;
     write_state(directory, state)
 }
 
 fn write_state(directory: &Path, state: &MetadataState) -> Result<(), StoreError> {
-    let bytes = serde_json::to_vec(state).map_err(|error| {
+    let bytes = encode_metadata_state(state)?;
+    write_atomic(&directory.join("state.json"), &[&bytes])
+}
+
+fn encode_metadata_state(state: &MetadataState) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(state).map_err(|error| {
         StoreError::configuration(
             StoreStage::Configuration,
             format!("encode metadata state: {error}"),
         )
-    })?;
-    write_atomic(&directory.join("state.json"), &bytes)
+    })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+fn write_atomic(path: &Path, parts: &[&[u8]]) -> Result<(), StoreError> {
     let parent = path.parent().expect("cache file has parent");
     fs::create_dir_all(parent).map_err(|error| storage_error(parent, error))?;
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
 
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| storage_error(&temporary, error))?;
     let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         File::open(parent)?.sync_all()
@@ -1764,7 +1895,6 @@ mod tests {
     use axe_artifact::{ArtifactKind, Digest, SCHEMA_VERSION, ToolVersion, sign_document};
     use ed25519_dalek::SigningKey;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{BufRead as _, BufReader};
     use std::net::{TcpListener, TcpStream};
 
     fn index_bytes(index: &StoreIndex) -> Vec<u8> {
@@ -1844,8 +1974,6 @@ mod tests {
                 .class,
             FailureClass::Integrity
         );
-        // CacheOnly reads may invalidate the bad entry; the online load must see it too.
-        fs::write(cache.join("content"), &bytes).expect("restore partial cache");
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let (stream, request) = index_request(&listener);
@@ -1860,6 +1988,75 @@ mod tests {
             assert!(result.index.tools.contains_key("repair"));
         });
         fs::remove_dir_all(directory).expect("remove repair fixture");
+    }
+
+    #[test]
+    fn overlapping_index_refreshes_keep_newest_generation_with_its_etag() {
+        let directory = std::env::temp_dir()
+            .join(format!("axe-store-refresh-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind Index server");
+        let url = format!(
+            "http://{}/",
+            listener.local_addr().expect("read loopback address")
+        );
+        let target = Target::detect().expect("supported target");
+        let initial = index_with_target("initial", 2, target);
+        let mut config = empty_embedded_client(&initial, url, NetworkPolicy::Offline).config;
+        config.metadata_timeout = Duration::from_secs(2);
+        let new_client = || {
+            let mut client =
+                Client::new(config.clone(), NetworkPolicy::Online).expect("build Store client");
+            client.storage_roots_override = Some(vec![directory.clone()]);
+            client
+        };
+        cache_signed_index(&new_client(), &initial);
+        let older = index_bytes(&index_with_target("older", 3, target));
+        let mut previous_etag = "\"index\"".to_owned();
+        for (generation, late_status, late_etag, late_bytes) in [
+            (4, "200 OK", "ETag: \"older\"\r\n", older.as_slice()),
+            (5, "304 Not Modified", "", &[][..]),
+        ] {
+            let name = format!("generation-{generation}");
+            let current = index_bytes(&index_with_target(&name, generation, target));
+            let current_etag = format!("\"{generation}\"");
+            std::thread::scope(|scope| {
+                let slow = scope.spawn(|| new_client().refresh_index().expect("slow refresh"));
+                let (late, request) = index_request(&listener);
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("if-none-match: {previous_etag}\r\n"))
+                );
+                let fast = scope.spawn(|| new_client().refresh_index().expect("fast refresh"));
+                let (early, _) = index_request(&listener);
+                index_response(
+                    early,
+                    "200 OK",
+                    &format!("ETag: {current_etag}\r\n"),
+                    &current,
+                );
+                assert_eq!(fast.join().expect("join fast refresh").generation, generation);
+                index_response(late, late_status, late_etag, late_bytes);
+                let slow = slow.join().expect("join slow refresh");
+                assert_eq!(slow.generation, generation);
+                assert!(slow.tools.contains_key(&name));
+
+                let check = scope.spawn(|| new_client().refresh_index().expect("revalidate"));
+                let (stream, request) = index_request(&listener);
+                assert!(
+                    request
+                        .to_ascii_lowercase()
+                        .contains(&format!("if-none-match: {current_etag}\r\n"))
+                );
+                index_response(stream, "304 Not Modified", "", b"");
+                let revalidated = check.join().expect("join conditional refresh");
+                assert_eq!(revalidated.generation, generation);
+                assert!(revalidated.tools.contains_key(&name));
+            });
+            previous_etag = current_etag;
+        }
+        fs::remove_dir_all(directory).expect("remove concurrent cache fixture");
     }
 
     #[test]
@@ -2031,21 +2228,21 @@ mod tests {
     }
 
     fn cache_signed_index(client: &Client, index: &StoreIndex) {
-        let signed =
-            sign_document(index, &SigningKey::from_bytes(&[17; 32])).expect("sign cached Index");
-        let compressed =
-            zstd::stream::encode_all(signed.as_slice(), 3).expect("compress cached Index");
-        write_metadata(
-            &client
-                .metadata_root()
-                .expect("select metadata root")
-                .join("index"),
-            &compressed,
-            &MetadataState {
+        let snapshot = IndexSnapshot {
+            index: index.clone(),
+            bytes: index_bytes(index),
+            freshness: MetadataState {
                 etag: Some("\"index\"".into()),
                 checked_at: now_secs(),
                 ttl: index.ttl_secs,
             },
+        };
+        write_index_snapshot(
+            &client
+                .metadata_root()
+                .expect("select metadata root")
+                .join("index"),
+            &snapshot,
         )
         .expect("cache signed Index");
     }
@@ -2570,20 +2767,7 @@ mod tests {
             (&first, &first_index, &first_manifest),
             (&second, &second_index, &second_manifest),
         ] {
-            let metadata = client.metadata_root().expect("select fallback metadata");
-            let signed = sign_document(index, &signing).expect("sign edition Index");
-            let compressed =
-                zstd::stream::encode_all(signed.as_slice(), 3).expect("compress edition Index");
-            write_metadata(
-                &metadata.join("index"),
-                &compressed,
-                &MetadataState {
-                    etag: None,
-                    checked_at: now_secs(),
-                    ttl: 60,
-                },
-            )
-            .expect("cache edition Index");
+            cache_signed_index(client, index);
             let entry = index.tools.values().next().expect("one edition tool");
             cache_signed_manifest(client, entry, bytes);
         }

@@ -237,12 +237,16 @@ assert {"pkg-smoke", "rg"} <= {c["name"] for c in commands if c["source"] == "st
 PY
 
 # Like the sshd daemon, register from the cache, then revalidate the stale Index on use.
-python3 - "$metadata_namespace/index/state.json" <<'PY'
+python3 - "$metadata_namespace/index/snapshot" <<'PY'
 import json, sys
 path = sys.argv[1]
-state = json.load(open(path, encoding="utf-8"))
+with open(path, "rb") as f:
+    state = json.loads(f.readline())
+    index = f.read()
 state["checked_at"] = 0
-json.dump(state, open(path, "w", encoding="utf-8"))
+with open(path, "wb") as f:
+    f.write(json.dumps(state).encode() + b"\n")
+    f.write(index)
 PY
 index_requests_before=$(grep -c 'GET /store/index.cbor.zst' "$tmp/store.requests")
 __AXE_STORE_INDEX_CACHE_ONLY=1 run_axe "$cache" rg >"$tmp/stale.out" 2>"$tmp/stale.err"
@@ -370,7 +374,7 @@ for namespace in "${other_namespaces[@]}"; do
         other_namespace=$namespace
     fi
 done
-test -s "$other_namespace/index/content"
+test -s "$other_namespace/index/snapshot"
 
 stop_server "$store_pid"
 store_pid=
@@ -394,7 +398,7 @@ printf keep >"$cache/unrelated/data"
 run_axe "$cache" clean-tools >"$tmp/clean.out" 2>"$tmp/clean.err"
 test "$(cat "$tmp/clean.out")" = "$(printf '%s\nclean-tools: cleaned 1 cache root' "$cache")"
 test ! -e "$metadata_namespace"
-test -s "$other_namespace/index/content"
+test -s "$other_namespace/index/snapshot"
 test -f "$cache/unrelated/data"
 test -s "$object"
 test -d "${package_entry%/tree/bin/pkg-smoke}"
