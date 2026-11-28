@@ -433,6 +433,8 @@ are combined. `lsof` accepts the `-F` fields `p`, `c`, `f`, `n`, `t`, `u`,
 It rejects other fields. `+d` and `+D` match directory entries by device and
 inode, so hardlinks match and unlinked files do not. `+D` stays on the same
 filesystem and does not follow directory symlinks.
+Path selectors accept non-UTF-8 names. An inaccessible named operand produces
+a diagnostic and nonzero status even when another operand matches.
 
 `iostat` uses uptime for the first interval and interval deltas thereafter.
 Extended `-x` output is limited to device, `await`, `aqu-sz` and `%util` fields;

@@ -1249,16 +1249,27 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
     let has_path_filters =
         !paths.is_empty() || !recursive_directories.is_empty() || !directories.is_empty();
     let has_file_filters = has_path_filters || !networks.is_empty();
-    let mut identities = paths
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|metadata| (metadata.dev(), metadata.ino()))
-        .collect::<BTreeSet<_>>();
-    for directory in directories {
-        collect_directory_identities(Path::new(&directory), false, &mut identities);
+    let mut identities = BTreeSet::new();
+    let mut operand_error = false;
+    for path in paths {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                identities.insert((metadata.dev(), metadata.ino()));
+            }
+            Err(error) => {
+                eprintln!("lsof: {}: {error}", Path::new(path).display());
+                operand_error = true;
+            }
+        }
     }
-    for directory in recursive_directories {
-        collect_directory_identities(Path::new(&directory), true, &mut identities);
+    for (paths, recursive) in [(directories, false), (recursive_directories, true)] {
+        for directory in paths {
+            let path = Path::new(directory);
+            if let Err(error) = collect_directory_identities(path, recursive, &mut identities) {
+                eprintln!("lsof: {}: {error}", path.display());
+                operand_error = true;
+            }
+        }
     }
     let mut processes = fs::read_dir("/proc")
         .map_err(|error| error.to_string())?
@@ -1339,7 +1350,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
     if !terse && fields.is_none() {
         table.print(&names);
     }
-    Ok(!emitted_pids.is_empty())
+    Ok(!operand_error && !emitted_pids.is_empty())
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2184,20 +2195,13 @@ fn collect_directory_identities(
     directory: &Path,
     recursive: bool,
     identities: &mut BTreeSet<(u64, u64)>,
-) {
-    let Ok(metadata) = fs::metadata(directory) else {
-        return;
-    };
-    if !metadata.is_dir() {
-        return;
-    }
+) -> io::Result<()> {
+    let metadata = fs::metadata(directory)?;
     let device = metadata.dev();
+    let mut entries = fs::read_dir(directory)?;
     identities.insert((device, metadata.ino()));
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(directory) else {
-            continue;
-        };
+    let mut pending = Vec::new();
+    loop {
         for entry in entries.flatten() {
             let Ok(metadata) = entry.metadata() else {
                 continue;
@@ -2205,6 +2209,15 @@ fn collect_directory_identities(
             identities.insert((metadata.dev(), metadata.ino()));
             if recursive && metadata.is_dir() && metadata.dev() == device {
                 pending.push(entry.path());
+            }
+        }
+        loop {
+            let Some(next) = pending.pop() else {
+                return Ok(());
+            };
+            if let Ok(next_entries) = fs::read_dir(next) {
+                entries = next_entries;
+                break;
             }
         }
     }

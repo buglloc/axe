@@ -123,6 +123,10 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
     let output = axe("lsof", &["-a", "-p", &pid, "-Fp0"], &[&held]);
     assert_eq!(success(&output), format!("p{pid}\0\n"));
     let missing = scratch.0.join("missing");
+    let mixed = axe("lsof", &["-t", "-a", "-p", &pid], &[&held, &missing]);
+    assert_eq!(mixed.status.code(), Some(1));
+    assert_eq!(mixed.stdout, format!("{pid}\n").as_bytes());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("missing"));
     for (args, paths) in [
         (vec!["-t", "-p", "4294967295"], vec![]),
         (vec!["-t", "-a", "-p", "4294967295"], vec![held.as_path()]),
