@@ -372,6 +372,62 @@ fn degraded_collection_status_agrees_with_terminal_and_summary() {
 }
 
 #[test]
+fn filesystem_entry_limit_drains_the_admitted_socket() {
+    use std::os::unix::net::UnixListener;
+
+    let scratch = CaptureScratch::new();
+    let first = scratch.0.join("first");
+    let second = scratch.0.join("second");
+    let _first = UnixListener::bind(&first).expect("bind first socket");
+    let _second = UnixListener::bind(&second).expect("bind second socket");
+
+    let output = vzik()
+        .args(["filesystem", "unix-sockets", "--max-entries", "2"])
+        .arg(&scratch.0)
+        .output()
+        .expect("collect with entry limit");
+    assert_eq!(output.status.code(), Some(3), "{:?}", output.stderr);
+
+    let records = json_lines(&output.stdout);
+    let selected = records
+        .iter()
+        .filter(|record| record["type"] == "data")
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 1);
+    let path = selected[0]["data"]["path"].as_str();
+    assert!(path == first.to_str() || path == second.to_str());
+    let capability = records
+        .iter()
+        .find(|record| record["type"] == "capability_end")
+        .expect("end capability");
+    assert_eq!(capability["coverage"]["observed"], 1);
+    assert_eq!(capability["coverage"]["truncated"], true);
+    assert_eq!(capability["limits_hit"], serde_json::json!(["max_entries"]));
+    let terminal = records.last().expect("end stream");
+    assert_eq!(terminal["type"], "stream_end");
+    assert_eq!(terminal["truncated"], true);
+
+    let exact = vzik()
+        .args(["filesystem", "unix-sockets", "--max-entries", "3"])
+        .arg(&scratch.0)
+        .output()
+        .expect("collect at exact entry count");
+    assert!(exact.status.success(), "{:?}", exact.stderr);
+    let records = json_lines(&exact.stdout);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["type"] == "data")
+            .count(),
+        2
+    );
+    assert_eq!(
+        records.last().expect("end exact stream")["truncated"],
+        false
+    );
+}
+
+#[test]
 fn sigterm_emits_abort_record_without_success_terminal() {
     let mut child = vzik()
         .args([

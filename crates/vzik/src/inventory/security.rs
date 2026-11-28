@@ -467,11 +467,12 @@ fn filesystem<W: Write>(
     let mut coverage = Coverage::default();
     let mut partial = false;
     let mut discovered = 1_usize;
+    let mut entry_limit_hit = false;
     let mut visited_directories = BTreeSet::new();
     let mut queue = VecDeque::with_capacity((*max_entries).min(4096));
     queue.push_back((path.clone(), 0_usize));
 
-    'walk: while let Some((current, depth)) = queue.pop_front() {
+    while let Some((current, depth)) = queue.pop_front() {
         check_deadline(deadline)?;
         coverage.scanned += 1;
         let metadata = match fs::symlink_metadata(&current) {
@@ -589,7 +590,7 @@ fn filesystem<W: Write>(
             }
         }
 
-        if !metadata.is_dir() || depth >= *max_depth {
+        if entry_limit_hit || !metadata.is_dir() || depth >= *max_depth {
             continue;
         }
 
@@ -613,9 +614,8 @@ fn filesystem<W: Write>(
             };
 
             if discovered >= *max_entries {
-                coverage.truncated = true;
-                partial = true;
-                break 'walk;
+                entry_limit_hit = true;
+                break;
             }
 
             discovered += 1;
@@ -623,7 +623,6 @@ fn filesystem<W: Write>(
         }
     }
 
-    let entry_limit_hit = coverage.truncated;
     Ok(finish(
         coverage,
         partial,
