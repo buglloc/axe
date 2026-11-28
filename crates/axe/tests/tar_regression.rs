@@ -922,6 +922,27 @@ fn listing_preserves_completed_records_when_a_later_header_is_truncated() {
 }
 
 #[test]
+fn compressed_tar_requires_a_complete_valid_trailer_after_the_end_marker() {
+    let scratch = Scratch::new();
+    fs::write(scratch.path().join("member"), b"payload\n").unwrap();
+    assert_status(&run_tar(scratch.path(), &["czf", "valid.tgz", "member"]), 0);
+    let mut bytes = fs::read(scratch.path().join("valid.tgz")).unwrap();
+    let end = bytes.len();
+    fs::write(scratch.path().join("truncated.tgz"), &bytes[..end - 4]).unwrap();
+    bytes[end - 8] ^= 1;
+    fs::write(scratch.path().join("bad-crc.tgz"), bytes).unwrap();
+
+    for (archive, status) in [("valid.tgz", 0), ("truncated.tgz", 2), ("bad-crc.tgz", 2)] {
+        let listing = run_tar(scratch.path(), &["tzf", archive]);
+        assert_status(&listing, status);
+        assert_eq!(listing.stdout, b"member\n");
+        let extracted = run_tar(scratch.path(), &["xOf", archive]);
+        assert_status(&extracted, status);
+        assert_eq!(extracted.stdout, b"payload\n");
+    }
+}
+
+#[test]
 fn listing_emits_the_first_record_before_waiting_for_the_rest_of_the_archive() {
     let scratch = Scratch::new();
     let mut builder = Builder::new(Vec::new());

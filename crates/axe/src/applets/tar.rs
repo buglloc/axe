@@ -493,12 +493,14 @@ impl Options {
         let mut ugswidth = 19;
         let mut directories = Vec::new();
         let mut failed = false;
+        let mut reached_end = true;
         for entry in archive.entries()? {
             let mut entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
                     eprintln!("tar: {error}");
                     failed = true;
+                    reached_end = false;
                     break;
                 }
             };
@@ -605,6 +607,15 @@ impl Options {
                 report_extraction_error(&path, &directory, &error);
                 failed = true;
             }
+        }
+
+        // The tar end marker can precede the compression trailer.
+        if reached_end
+            && compression.is_some()
+            && let Err(error) = io::copy(&mut archive.into_inner(), &mut io::sink())
+        {
+            eprintln!("tar: {error}");
+            failed = true;
         }
 
         for (operand, matched) in self.operands.iter().zip(matched) {
