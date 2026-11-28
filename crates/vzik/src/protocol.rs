@@ -241,21 +241,27 @@ pub(crate) fn execute_controlled(
     execution: Execution,
     interruption: Option<&AtomicUsize>,
 ) -> Result<CollectionCompletion, ProtocolError> {
-    execute_with(writer, execution, interruption, |invocation, sink, context| {
-        #[cfg(target_os = "linux")]
-        {
-            crate::inventory::run(invocation, sink, context)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            match (&invocation.capability, &invocation.request) {
-                (crate::cli::CapabilityId::Overview, crate::cli::Request::Overview { details }) => {
-                    crate::overview::run(sink, context, *details)
-                }
-                _ => Ok(CapabilityReport::unsupported()),
+    execute_with(
+        writer,
+        execution,
+        interruption,
+        |invocation, sink, context| {
+            #[cfg(target_os = "linux")]
+            {
+                crate::inventory::run(invocation, sink, context)
             }
-        }
-    })
+            #[cfg(not(target_os = "linux"))]
+            {
+                match (&invocation.capability, &invocation.request) {
+                    (
+                        crate::cli::CapabilityId::Overview,
+                        crate::cli::Request::Overview { details },
+                    ) => crate::overview::run(sink, context, *details),
+                    _ => Ok(CapabilityReport::unsupported()),
+                }
+            }
+        },
+    )
 }
 
 pub(crate) fn execute_with<W: Write>(
@@ -549,6 +555,7 @@ impl<'a, W: Write> RecordSink<'a, W> {
             }
             result => result,
         }
+    }
 
     fn diagnostic_reserved(
         &mut self,

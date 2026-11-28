@@ -705,8 +705,7 @@ mod tests {
         });
         let mut records = stream_fixture();
         records.insert(2, data.clone());
-        let summary =
-            scan(Cursor::new(encode_fixture(&mut records))).expect("valid data envelope");
+        let summary = scan(Cursor::new(encode_fixture(&mut records))).expect("valid data envelope");
         assert_eq!(summary.data_records, 1);
 
         for (field, invalid_value, message) in [
@@ -722,7 +721,10 @@ mod tests {
             if let Some(invalid_value) = invalid_value {
                 records[2][field] = invalid_value;
             } else {
-                records[2].as_object_mut().expect("data record").remove(field);
+                records[2]
+                    .as_object_mut()
+                    .expect("data record")
+                    .remove(field);
             }
             let error = scan(Cursor::new(encode_fixture(&mut records)))
                 .err()

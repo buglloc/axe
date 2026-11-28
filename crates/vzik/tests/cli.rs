@@ -1213,7 +1213,14 @@ fn capture_relative_file_destinations_report_the_sealed_paths() {
     let output = vzik()
         .current_dir(&scratch.0)
         .args([
-            "capture", "--output", "a", "--receipt", "r", "file", "stat", "input",
+            "capture",
+            "--output",
+            "a",
+            "--receipt",
+            "r",
+            "file",
+            "stat",
+            "input",
         ])
         .output()
         .expect("capture to relative files");
@@ -1223,7 +1230,10 @@ fn capture_relative_file_destinations_report_the_sealed_paths() {
     let receipt_path = canonical.join("r");
     let receipt: Value =
         serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt")).expect("receipt");
-    assert_eq!(summary["receipt"], receipt_path.to_str().expect("UTF-8 path"));
+    assert_eq!(
+        summary["receipt"],
+        receipt_path.to_str().expect("UTF-8 path")
+    );
     for (section, filename) in [("capture", "a"), ("stderr", "a.stderr")] {
         assert_eq!(summary[section], receipt[section]["path"]);
         assert_eq!(
