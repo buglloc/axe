@@ -561,9 +561,9 @@ async fn run(
         index_activity: index_refresher.as_ref().map(IdleIndexRefresher::activity),
         shell_tasks: shell_tasks.clone(),
         channels: Arc::default(),
-        tcp_forwards: Arc::default(),
+        tcp_forwards: HashMap::new(),
         #[cfg(unix)]
-        unix_forwards: Arc::default(),
+        unix_forwards: HashMap::new(),
         forwarding: JoinSet::new(),
         executable,
         active_connections: Arc::new(AtomicUsize::new(0)),
@@ -760,7 +760,41 @@ struct SpawnedShell {
     pty: Option<OwnedFd>,
 }
 
-type CancelMap<K> = Arc<Mutex<HashMap<K, oneshot::Sender<()>>>>;
+struct ForwardListener {
+    stop: oneshot::Sender<()>,
+    released: oneshot::Receiver<io::Result<()>>,
+}
+
+struct ListenerLifetime {
+    stop: oneshot::Receiver<()>,
+    released: oneshot::Sender<io::Result<()>>,
+}
+
+impl ForwardListener {
+    fn new() -> (Self, ListenerLifetime) {
+        let (stop, stopped) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        (
+            Self { stop, released },
+            ListenerLifetime {
+                stop: stopped,
+                released: release,
+            },
+        )
+    }
+
+    async fn cancel(self) -> bool {
+        let _ = self.stop.send(());
+        match self.released.await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                eprintln!("sshd: release forward listener: {error}");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+}
 
 #[derive(Default)]
 struct SessionActivity {
@@ -982,9 +1016,9 @@ struct SshServer {
     index_activity: Option<Arc<SessionActivity>>,
     shell_tasks: Arc<ShellTasks>,
     channels: Channels,
-    tcp_forwards: CancelMap<(String, u32)>,
+    tcp_forwards: HashMap<(String, u32), ForwardListener>,
     #[cfg(unix)]
-    unix_forwards: CancelMap<PathBuf>,
+    unix_forwards: HashMap<PathBuf, ForwardListener>,
     /// Forwarding tasks that must not outlive this connection's handler.
     forwarding: JoinSet<()>,
     executable: Arc<crate::executable::Executable>,
@@ -1015,9 +1049,9 @@ impl server::Server for SshServer {
             shell_tasks: self.shell_tasks.clone(),
             executable: self.executable.clone(),
             channels: Arc::default(),
-            tcp_forwards: Arc::default(),
+            tcp_forwards: HashMap::new(),
             #[cfg(unix)]
-            unix_forwards: Arc::default(),
+            unix_forwards: HashMap::new(),
             forwarding: JoinSet::new(),
             active_connections,
             welcome_sent: false,
@@ -1464,17 +1498,9 @@ impl server::Handler for SshServer {
         port: u32,
         _: &mut Session,
     ) -> Result<bool, Self::Error> {
-        let cancel = self
-            .tcp_forwards
-            .lock()
-            .await
-            .remove(&(address.to_owned(), port));
-
-        if let Some(cancel) = cancel {
-            let _ = cancel.send(());
-            Ok(true)
-        } else {
-            Ok(false)
+        match self.tcp_forwards.remove(&(address.to_owned(), port)) {
+            Some(listener) => Ok(listener.cancel().await),
+            None => Ok(false),
         }
     }
 
@@ -1515,9 +1541,8 @@ impl server::Handler for SshServer {
     ) -> Result<bool, Self::Error> {
         #[cfg(unix)]
         {
-            if let Err(error) = self
-                .start_unix_forward(PathBuf::from(socket_path), session.handle())
-                .await
+            if let Err(error) =
+                self.start_unix_forward(PathBuf::from(socket_path), session.handle())
             {
                 eprintln!("sshd: cannot forward Unix socket {socket_path}: {error}");
                 return Ok(false);
@@ -1537,17 +1562,8 @@ impl server::Handler for SshServer {
         _: &mut Session,
     ) -> Result<bool, Self::Error> {
         #[cfg(unix)]
-        {
-            let cancel = self
-                .unix_forwards
-                .lock()
-                .await
-                .remove(PathBuf::from(socket_path).as_path());
-
-            if let Some(cancel) = cancel {
-                let _ = cancel.send(());
-                return Ok(true);
-            }
+        if let Some(listener) = self.unix_forwards.remove(Path::new(socket_path)) {
+            return Ok(listener.cancel().await);
         }
         Ok(false)
     }
@@ -1789,56 +1805,49 @@ impl SshServer {
         let assigned_port = u32::from(listener.local_addr()?.port());
 
         let key = (address.to_owned(), assigned_port);
-        let (cancel, cancelled) = oneshot::channel();
-
-        let mut forwards = self.tcp_forwards.lock().await;
-        if forwards.contains_key(&key) {
+        if self.tcp_forwards.contains_key(&key) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "TCP forward is already active",
             ));
         }
 
-        forwards.insert(key, cancel);
-        drop(forwards);
+        let (control, lifetime) = ForwardListener::new();
+        self.tcp_forwards.insert(key, control);
 
         self.spawn_forwarding(serve_tcp_forward(
             listener,
             address.to_owned(),
             assigned_port,
             handle,
-            cancelled,
+            lifetime,
         ));
         Ok(assigned_port)
     }
 
     #[cfg(unix)]
-    async fn start_unix_forward(
+    fn start_unix_forward(
         &mut self,
         socket_path: PathBuf,
         handle: server::Handle,
     ) -> io::Result<()> {
-        let listener = tokio::net::UnixListener::bind(&socket_path)?;
-        let cleanup = UnixSocketPath(socket_path.clone());
-
-        let (cancel, cancelled) = oneshot::channel();
-
-        let mut forwards = self.unix_forwards.lock().await;
-        if forwards.contains_key(&socket_path) {
+        if self.unix_forwards.contains_key(&socket_path) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "Unix forward is already active",
             ));
         }
 
-        forwards.insert(socket_path.clone(), cancel);
-        drop(forwards);
+        let listener = tokio::net::UnixListener::bind(&socket_path)?;
+        let cleanup = UnixSocketPath(Some(socket_path.clone()));
+        let (control, lifetime) = ForwardListener::new();
+        self.unix_forwards.insert(socket_path.clone(), control);
 
         self.spawn_forwarding(serve_unix_forward(
             listener,
             socket_path,
             handle,
-            cancelled,
+            lifetime,
             cleanup,
         ));
         Ok(())
@@ -2090,13 +2099,27 @@ fn pty_winsize(size: PtySize) -> nix::pty::Winsize {
 }
 
 async fn forward_stream(
-    mut ssh: impl AsyncRead + AsyncWrite + Unpin,
+    channel: Channel<Msg>,
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     kind: &'static str,
 ) {
-    if let Err(error) = tokio::io::copy_bidirectional(&mut ssh, &mut stream).await {
-        eprintln!("sshd: {kind} stream failed: {error}");
+    let (reader, writer) = channel.split();
+    let (input, receive) = ChannelInput::new(reader);
+    let mut ssh = tokio::io::join(input, writer.make_writer());
+    tokio::select! {
+        biased;
+        end = receive => match end {
+            InputEnd::Closed => return,
+            InputEnd::Overflow => eprintln!("sshd: {kind} channel input buffer exceeded"),
+        },
+        result = tokio::io::copy_bidirectional(&mut ssh, &mut stream) => {
+            if let Err(error) = result {
+                eprintln!("sshd: {kind} stream failed: {error}");
+            }
+        }
     }
+    drop(stream);
+    let _ = writer.close().await;
 }
 
 async fn accept_direct_forward<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2108,7 +2131,7 @@ async fn accept_direct_forward<S: AsyncRead + AsyncWrite + Unpin>(
     let error = match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok(stream)) => {
             reply.accept().await;
-            forward_stream(channel.into_stream(), stream, kind).await;
+            forward_stream(channel, stream, kind).await;
             return;
         }
         Ok(Err(error)) => error,
@@ -2123,12 +2146,13 @@ async fn serve_tcp_forward(
     connected_address: String,
     connected_port: u32,
     handle: server::Handle,
-    mut cancelled: oneshot::Receiver<()>,
+    mut lifetime: ListenerLifetime,
 ) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            _ = &mut cancelled => break,
+            biased;
+            _ = &mut lifetime.stop => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, originator)) => {
@@ -2145,7 +2169,7 @@ async fn serve_tcp_forward(
                             .await
                         {
                             Ok(channel) => {
-                                forward_stream(channel.into_stream(), stream, "forwarded-tcpip").await;
+                                forward_stream(channel, stream, "forwarded-tcpip").await;
                             }
                             Err(error) => eprintln!("sshd: open forwarded-tcpip channel: {error}"),
                         }
@@ -2153,7 +2177,10 @@ async fn serve_tcp_forward(
                 }
                 Err(error) => {
                     eprintln!("sshd: accept forwarded TCP connection: {error}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::select! {
+                        _ = &mut lifetime.stop => break,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
                 }
             }
         }
@@ -2161,16 +2188,31 @@ async fn serve_tcp_forward(
 
     // Cancellation stops new connections; established ones keep running.
     drop(listener);
+    let _ = lifetime.released.send(Ok(()));
     while connections.join_next().await.is_some() {}
 }
 
 #[cfg(unix)]
-struct UnixSocketPath(PathBuf);
+struct UnixSocketPath(Option<PathBuf>);
+
+#[cfg(unix)]
+impl UnixSocketPath {
+    fn unlink(&mut self) -> io::Result<()> {
+        if let Some(path) = self.0.take() {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[cfg(unix)]
 impl Drop for UnixSocketPath {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = self.unlink();
     }
 }
 
@@ -2179,13 +2221,14 @@ async fn serve_unix_forward(
     listener: tokio::net::UnixListener,
     socket_path: PathBuf,
     handle: server::Handle,
-    mut cancelled: oneshot::Receiver<()>,
-    cleanup: UnixSocketPath,
+    mut lifetime: ListenerLifetime,
+    mut cleanup: UnixSocketPath,
 ) {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            _ = &mut cancelled => break,
+            biased;
+            _ = &mut lifetime.stop => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -2197,11 +2240,7 @@ async fn serve_unix_forward(
                             socket_path.to_string_lossy().into_owned(),
                         ).await {
                             Ok(channel) => {
-                                forward_stream(
-                                    channel.into_stream(),
-                                    stream,
-                                    "forwarded-streamlocal",
-                                ).await;
+                                forward_stream(channel, stream, "forwarded-streamlocal").await;
                             }
                             Err(error) => {
                                 eprintln!("sshd: open forwarded-streamlocal channel: {error}");
@@ -2211,7 +2250,10 @@ async fn serve_unix_forward(
                 }
                 Err(error) => {
                     eprintln!("sshd: accept forwarded Unix connection: {error}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::select! {
+                        _ = &mut lifetime.stop => break,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
                 }
             }
         }
@@ -2219,7 +2261,7 @@ async fn serve_unix_forward(
 
     // Cancellation stops new connections; established ones keep running.
     drop(listener);
-    drop(cleanup);
+    let _ = lifetime.released.send(cleanup.unlink());
     while connections.join_next().await.is_some() {}
 }
 
@@ -2880,9 +2922,9 @@ mod tests {
             index_activity: None,
             shell_tasks: shell_tasks.clone(),
             channels: Arc::default(),
-            tcp_forwards: Arc::default(),
+            tcp_forwards: HashMap::new(),
             #[cfg(unix)]
-            unix_forwards: Arc::default(),
+            unix_forwards: HashMap::new(),
             forwarding: JoinSet::new(),
             executable: match executable {
                 Some(path) => Arc::new(
@@ -3380,8 +3422,8 @@ mod tests {
             index_activity: None,
             shell_tasks: Arc::new(ShellTasks::new()),
             channels: Arc::default(),
-            tcp_forwards: Arc::default(),
-            unix_forwards: Arc::default(),
+            tcp_forwards: HashMap::new(),
+            unix_forwards: HashMap::new(),
             forwarding: JoinSet::new(),
             executable: Arc::new(
                 crate::executable::Executable::from_filesystem_path(&executable)
@@ -3465,18 +3507,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_tcpip_forwards_streams_for_local_and_socks_clients() {
+    async fn direct_tcpip_preserves_the_response_after_a_half_close() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind TCP echo server");
         let target = listener.local_addr().expect("read TCP echo address");
 
         let echo = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept TCP forward");
-            let (mut read, mut write) = tokio::io::split(stream);
-            tokio::io::copy(&mut read, &mut write)
-                .await
-                .expect("echo TCP stream");
+            let (mut stream, _) = listener.accept().await.expect("accept TCP forward");
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.expect("read request");
+            stream.write_all(&request).await.expect("echo request after EOF");
         });
 
         let (client, _, server) = test_connection(PathBuf::from("."), None, None).await;
@@ -3496,18 +3537,21 @@ mod tests {
             .write_all(b"through direct-tcpip")
             .await
             .expect("send");
+        stream.shutdown().await.expect("half-close direct channel input");
         let mut response = [0; 20];
-        stream.read_exact(&mut response).await.expect("receive");
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut response))
+            .await
+            .expect("SSH EOF closed the reverse direction")
+            .expect("receive");
         assert_eq!(&response, b"through direct-tcpip");
 
-        stream.shutdown().await.expect("close direct channel");
         echo.await.expect("TCP echo task failed");
 
         close_test_connection(client, server).await;
     }
 
     #[tokio::test]
-    async fn reverse_tcpip_forward_accepts_connections() {
+    async fn reverse_tcpip_cancel_releases_listener_but_not_active_channel() {
         let (client, mut forwarded, server) = test_connection(PathBuf::from("."), None, None).await;
         let port = client
             .tcpip_forward("localhost", 0)
@@ -3529,7 +3573,8 @@ mod tests {
         assert_eq!(address, "localhost");
         assert_eq!(connected_port, port);
 
-        let mut channel = channel.into_stream();
+        let (mut reader, writer) = channel.split();
+        let mut channel = tokio::io::join(reader.make_reader(), writer.make_writer());
         socket.write_all(b"request").await.expect("send request");
         let mut request = [0; 7];
         channel
@@ -3537,6 +3582,15 @@ mod tests {
             .await
             .expect("read request");
         assert_eq!(&request, b"request");
+
+        tokio::time::timeout(Duration::from_secs(5), client.cancel_tcpip_forward("localhost", port))
+            .await
+            .expect("cancel must not wait for active tunnels")
+            .expect("cancel reverse TCP forward");
+        client
+            .tcpip_forward("localhost", port)
+            .await
+            .expect("cancel acknowledged before the TCP listener released its port");
 
         channel.write_all(b"response").await.expect("send response");
         let mut response = [0; 8];
@@ -3546,10 +3600,13 @@ mod tests {
             .expect("read response");
         assert_eq!(&response, b"response");
 
-        client
-            .cancel_tcpip_forward("localhost", port)
+        writer.close().await.expect("full SSH channel close");
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
             .await
-            .expect("cancel reverse TCP forward");
+            .expect("channel close left the forwarded socket open")
+            .expect("read EOF on forwarded socket");
+        assert_eq!(read, 0);
 
         close_test_connection(client, server).await;
     }
@@ -3621,10 +3678,18 @@ mod tests {
             .expect("read Unix response");
         assert_eq!(&response, b"ok");
 
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.cancel_streamlocal_forward(reverse_path.to_string_lossy()),
+        )
+        .await
+        .expect("cancel must not wait for active Unix tunnels")
+        .expect("cancel reverse Unix forward");
+        assert!(!reverse_path.try_exists().expect("inspect cancelled socket path"));
         client
-            .cancel_streamlocal_forward(reverse_path.to_string_lossy())
+            .streamlocal_forward(reverse_path.to_string_lossy())
             .await
-            .expect("cancel reverse Unix forward");
+            .expect("rebind the cancelled Unix forward");
 
         close_test_connection(client, server).await;
         let _ = std::fs::remove_file(direct_path);

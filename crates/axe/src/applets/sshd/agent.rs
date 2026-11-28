@@ -59,7 +59,7 @@ impl AgentForward {
                         let handle = handle.clone();
                         connections.spawn(async move {
                             match handle.channel_open_agent().await {
-                                Ok(channel) => super::forward_stream(channel.into_stream(), stream, "auth-agent").await,
+                                Ok(channel) => super::forward_stream(channel, stream, "auth-agent").await,
                                 Err(error) => eprintln!("sshd: open agent channel: {error}"),
                             }
                         });
