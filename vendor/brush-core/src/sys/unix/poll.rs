@@ -23,7 +23,11 @@ impl InputReadiness {
                     return Ok(deadline.is_none_or(|deadline| Instant::now() < deadline));
                 };
                 // Two shell contexts may wait on the same open file independently.
-                slot.insert(tokio::io::unix::AsyncFd::new(fd.try_clone_to_owned()?)?)
+                let owned = fd.try_clone_to_owned()?;
+                // SAFETY: AsyncFd owns this duplicate, and nothing else can close or replace it.
+                let input = unsafe { tokio::io::unix::AsyncFd::register(owned) }
+                    .map_err(std::io::Error::from)?;
+                slot.insert(input)
             }
         };
 

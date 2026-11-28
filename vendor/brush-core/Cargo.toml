@@ -163,7 +163,7 @@ features = ["time"]
 version = "0.4.2"
 
 [target."cfg(any(unix, windows))".dependencies.tokio]
-version = "1.52.3"
+version = "1.54.1"
 features = [
     "io-util",
     "macros",
