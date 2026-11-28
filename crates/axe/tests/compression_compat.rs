@@ -299,7 +299,7 @@ fn recursive_codec_operations_keep_successful_results_after_traversal_errors() {
 
         let blocked = root.join("tree/blocked");
         fs::create_dir(&blocked).unwrap();
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
         let output = run(
             root,
             format,
