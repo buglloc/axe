@@ -3,11 +3,13 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::sync::{Arc, Weak};
 
 use futures::FutureExt;
 
 use crate::ExecutionResult;
 use crate::error;
+use crate::openfiles::OpenFile;
 use crate::processes;
 use crate::sys;
 use crate::tasks;
@@ -25,6 +27,12 @@ pub struct JobManager {
     last_background_pid: Option<sys::process::ProcessId>,
     /// Job ID used when an asynchronous list has no separate operating-system process.
     last_background_job_id: Option<usize>,
+    process_substitutions: Vec<ProcessSubstitution>,
+}
+
+struct ProcessSubstitution {
+    endpoint: Weak<dyn Send + Sync>,
+    task: tasks::TaskHandle<()>,
 }
 
 /// Represents a task that is part of a job.
@@ -186,6 +194,27 @@ impl JobManager {
         }
     }
 
+    pub(crate) fn add_process_substitution(&mut self, file: &OpenFile, task: tasks::TaskHandle<()>) {
+        let endpoint: Weak<dyn Send + Sync> = match file {
+            OpenFile::PipeReader(reader) => Arc::<std::io::PipeReader>::downgrade(reader),
+            OpenFile::PipeWriter(writer) => Arc::<std::io::PipeWriter>::downgrade(writer),
+            _ => return,
+        };
+        self.reap_process_substitutions();
+        self.process_substitutions
+            .push(ProcessSubstitution { endpoint, task });
+    }
+
+    pub(crate) fn inherit_process_substitutions(&mut self, stage: &mut Self) {
+        self.process_substitutions
+            .append(&mut stage.process_substitutions);
+    }
+
+    fn reap_process_substitutions(&mut self) {
+        self.process_substitutions
+            .retain_mut(|substitution| (&mut substitution.task).now_or_never().is_none());
+    }
+
     /// Waits for all managed jobs to complete.
     pub async fn wait_all(&mut self) -> Result<Vec<Job>, error::Error> {
         for job in &mut self.jobs {
@@ -194,11 +223,22 @@ impl JobManager {
             let _ = job.wait().await?;
         }
 
+        // A later substitution can inherit an earlier one's endpoint. Wait
+        // newest first, and don't wait while the shell still holds an endpoint
+        // (e.g. `wait > >(cat)` or a descriptor preserved by `exec`).
+        self.reap_process_substitutions();
+        for index in (0..self.process_substitutions.len()).rev() {
+            if self.process_substitutions[index].endpoint.strong_count() == 0 {
+                self.process_substitutions.remove(index).task.await?;
+            }
+        }
+
         Ok(self.sweep_completed_jobs())
     }
 
     /// Polls all managed jobs for completion.
     pub fn poll(&mut self) -> Result<Vec<JobResult>, error::Error> {
+        self.reap_process_substitutions();
         let mut results = Vec::with_capacity(self.jobs.len());
 
         let mut i = 0;

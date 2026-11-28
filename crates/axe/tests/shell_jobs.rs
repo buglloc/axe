@@ -14,7 +14,9 @@ impl Drop for Scratch {
 }
 
 fn run_shell(label: &str, script: &str) -> Output {
-    let scratch = Scratch(std::env::temp_dir().join(format!("axe-shell-{label}-{}", std::process::id())));
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("axe-shell-{label}-{}", std::process::id())),
+    );
     fs::create_dir(&scratch.0).expect("create scratch directory");
     let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
         .env_clear()
@@ -80,4 +82,38 @@ fn blocking_read_coproc_exchange_observes_input_eof() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.stdout, b"answer:hi\n");
+}
+
+#[test]
+fn wait_synchronizes_completed_commands_output_process_substitutions() {
+    let output = run_shell(
+        "wait-process-substitution",
+        r#"
+        echo direct > >(cat >direct)
+        printf 'piped\n' | cat > >(cat >piped)
+        wait
+        cat direct piped
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"direct\npiped\n");
+}
+
+#[test]
+fn wait_does_not_join_process_substitution_with_an_open_writer() {
+    let output = run_shell(
+        "wait-open-process-substitution",
+        r#"
+        exec 3> >(cat >out)
+        wait
+        printf 'still open\n' >&3
+        exec 3>&-
+        wait
+        cat out
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"still open\n");
 }

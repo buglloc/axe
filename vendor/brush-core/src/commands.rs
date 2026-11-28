@@ -196,6 +196,16 @@ pub enum ShellForCommand<'a, SE: extensions::ShellExtensions> {
     },
 }
 
+impl<SE: extensions::ShellExtensions> ShellForCommand<'_, SE> {
+    pub(crate) fn publish_process_substitutions(&mut self) {
+        if let Self::OwnedShell { target, parent } = self {
+            parent
+                .jobs_mut()
+                .inherit_process_substitutions(target.jobs_mut());
+        }
+    }
+}
+
 impl<SE: extensions::ShellExtensions> std::ops::Deref for ShellForCommand<'_, SE> {
     type Target = Shell<SE>;
 

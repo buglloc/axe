@@ -723,7 +723,10 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                 // Set up any additional redirects.
                 if let Some(redirects) = redirects {
                     for redirect in &redirects.0 {
-                        setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await?;
+                        let setup =
+                            setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await;
+                        pipeline_context.shell.publish_process_substitutions();
+                        setup?;
                     }
                 }
 
@@ -1262,20 +1265,26 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
         for item in prefix_iter.chain(cmd_name_items.iter()).chain(suffix_iter) {
             match item {
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
-                    if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await
-                    {
+                    let setup = setup_redirect(&mut context.shell, &mut params, redirect).await;
+                    context.shell.publish_process_substitutions();
+                    if let Err(e) = setup {
                         writeln!(params.stderr(&context.shell), "error: {e}")?;
                         return Ok(ExecutionResult::general_error().into());
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
-                    let (installed_fd_num, substitution_file, task) = setup_process_substitution(
-                        &context.shell,
+                    let installed_fd_num = (3..=63)
+                        .rev()
+                        .find(|&fd| params.fd_ref(&context.shell, fd).is_none())
+                        .ok_or(error::ErrorKind::TooManyOpenFiles)?;
+                    let substitution_file = setup_process_substitution(
+                        &mut context.shell,
                         &params,
                         kind,
                         subshell_command,
-                    )?;
-                    drop(task.await);
+                    )
+                    .await?;
+                    context.shell.publish_process_substitutions();
 
                     params
                         .open_files
@@ -1979,12 +1988,13 @@ pub(crate) async fn setup_redirect(
                         | ast::IoFileRedirectKind::Append
                         | ast::IoFileRedirectKind::ReadAndWrite
                         | ast::IoFileRedirectKind::Clobber => {
-                            let (substitution_fd, substitution_file, task) =
-                                setup_process_substitution(shell, params, substitution_kind, subshell_cmd)?;
-                            drop(task.await);
-
-                            let target_file = substitution_file.clone();
-                            params.open_files.set_fd(substitution_fd, substitution_file);
+                            let target_file = setup_process_substitution(
+                                shell,
+                                params,
+                                substitution_kind,
+                                subshell_cmd,
+                            )
+                            .await?;
 
                             let fd_num = specified_fd_num
                                 .unwrap_or_else(|| get_default_fd_for_redirect_kind(kind));
@@ -2081,17 +2091,23 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
     }
 }
 
-fn setup_process_substitution<SE: extensions::ShellExtensions>(
+async fn setup_process_substitution<SE: extensions::ShellExtensions>(
+    shell: &mut Shell<SE>,
+    params: &ExecutionParameters,
+    kind: &ast::ProcessSubstitutionKind,
+    subshell_cmd: &ast::SubshellCommand,
+) -> Result<OpenFile, error::Error> {
+    let (file, task) = spawn_process_substitution(shell, params, kind, subshell_cmd)?;
+    shell.jobs_mut().add_process_substitution(&file, task.await);
+    Ok(file)
+}
+
+fn spawn_process_substitution<SE: extensions::ShellExtensions>(
     shell: &Shell<SE>,
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
-) -> Result<(ShellFd, OpenFile, impl Future<Output = tasks::TaskHandle<()>> + use<SE>), error::Error> {
-    let candidate_fd_num = (3..=63)
-        .rev()
-        .find(|&fd| params.fd_ref(shell, fd).is_none())
-        .ok_or(error::ErrorKind::TooManyOpenFiles)?;
-
+) -> Result<(OpenFile, impl Future<Output = tasks::TaskHandle<()>> + use<SE>), error::Error> {
     let mut subshell = shell.clone();
 
     // Set up execution parameters for the child execution.
@@ -2121,7 +2137,7 @@ fn setup_process_substitution<SE: extensions::ShellExtensions>(
         subshell.end_subshell(result, || child_params.try_stderr(&subshell));
     });
 
-    Ok((candidate_fd_num, target_file, task))
+    Ok((target_file, task))
 }
 
 fn setup_open_file_with_contents(contents: &str) -> Result<OpenFile, error::Error> {
