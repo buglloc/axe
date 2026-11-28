@@ -514,7 +514,7 @@ impl DnsFixture {
                             86400,
                             60,
                         )),
-                        RData::TXT(TXT::new(vec!["fixture=local-only".into()])),
+                        RData::TXT(TXT::try_from(String::from("fixture=local-only")).unwrap()),
                     ] {
                         if kind == RecordType::ANY || data.record_type() == kind {
                             response.add_answer(Record::from_rdata(name("audit.test."), 60, data));
