@@ -26,6 +26,7 @@ use crate::monitor::Monitor;
 mod quic;
 
 const MAX_CONTROL_CONNECTIONS: usize = 256;
+const TCP_ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const PTR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ServerOptions {
@@ -213,12 +214,12 @@ async fn serve(
 ) -> io::Result<()> {
     let permits = Arc::new(Semaphore::new(control_connections));
     let mut controls = JoinSet::new();
+    let mut tcp_retry_at = None;
 
     tokio::pin!(shutdown);
     loop {
         let (accepted, transport, peer) = tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+            (stream, peer) = accept_tcp(&mut tcp_retry_at, "control listener", || listener.accept()) => {
                 (Accepted::Tcp(stream), Transport::Tcp, peer)
             }
             accepted = quic_endpoint.accept() => {
@@ -266,6 +267,31 @@ async fn serve(
     controls.abort_all();
     while controls.join_next().await.is_some() {}
     Ok(())
+}
+
+// Keep the deadline across select! iterations so unrelated work cannot skip the delay.
+async fn accept_tcp<T>(
+    retry_at: &mut Option<Instant>,
+    listener: &str,
+    mut accept: impl AsyncFnMut() -> io::Result<T>,
+) -> T {
+    loop {
+        if let Some(deadline) = *retry_at {
+            tokio::time::sleep_until(deadline).await;
+        }
+        match accept().await {
+            Ok(accepted) => {
+                *retry_at = None;
+                return accepted;
+            }
+            Err(error) => {
+                if retry_at.is_none() {
+                    eprintln!("relay: TCP {listener}: accept: {error}");
+                }
+                *retry_at = Some(Instant::now() + TCP_ACCEPT_RETRY_DELAY);
+            }
+        }
+    }
 }
 
 impl Relay {
@@ -352,14 +378,13 @@ impl Relay {
             .register(transport.as_str(), client_id, &peer, public_address);
         let mut session = control.into_session();
         let mut tunnels = JoinSet::new();
+        let mut public_retry_at = None;
 
         let result = loop {
             tokio::select! {
-                accepted = public.accept(), if tunnels.len() < MAX_TUNNELS => {
-                    let (incoming, peer) = match accepted {
-                        Ok(accepted) => accepted,
-                        Err(error) => break Err(error),
-                    };
+                (incoming, peer) = accept_tcp(&mut public_retry_at, "public listener", || public.accept()),
+                    if tunnels.len() < MAX_TUNNELS =>
+                {
                     if let Err(error) = incoming.set_nodelay(true) {
                         eprintln!("relay: public connection from {peer}: {error}");
                         continue;
@@ -731,6 +756,49 @@ mod tests {
             .await
             .expect("registration state did not converge")
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_retry_survives_cancellation_and_resumes_listening() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(address).await.unwrap();
+        let (mut active, _) = listener.accept().await.unwrap();
+        let mut retry_at = None;
+        let calls = std::cell::Cell::new(0);
+        let mut accept = async || {
+            let attempts = calls.get();
+            calls.set(attempts + 1);
+            if attempts == 0 {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            } else {
+                listener.accept().await
+            }
+        };
+        for _ in 0..2 {
+            let mut attempt = std::pin::pin!(accept_tcp(&mut retry_at, "test listener", &mut accept));
+            poll_fn(|context| {
+                assert!(attempt.as_mut().poll(context).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(calls.get(), 1);
+        }
+
+        peer.write_all(b"alive").await.unwrap();
+        let mut payload = [0; 5];
+        active.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"alive");
+
+        let next = TcpStream::connect(address).await.unwrap();
+        let (_, accepted_peer) = tokio::time::timeout(
+            Duration::from_secs(2),
+            accept_tcp(&mut retry_at, "test listener", &mut accept),
+        )
+        .await
+        .expect("accept did not recover");
+        assert_eq!(accepted_peer, next.local_addr().unwrap());
+        assert_eq!(calls.get(), 2);
     }
 
     #[tokio::test]
