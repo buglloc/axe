@@ -16,13 +16,79 @@ use nix::unistd::{ForkResult, fork};
 use crate::sys::fs::RedirectMode;
 
 pub(crate) fn open_with_umask(path: &Path, mode: RedirectMode, mask: libc::mode_t) -> io::Result<File> {
-    let flags = OFlag::O_CREAT | OFlag::O_CLOEXEC | match mode {
-        RedirectMode::Read => return File::open(path),
-        RedirectMode::Write => OFlag::O_WRONLY | OFlag::O_TRUNC,
-        RedirectMode::WriteNew => OFlag::O_WRONLY | OFlag::O_EXCL,
-        RedirectMode::WriteWithoutTruncate => OFlag::O_WRONLY,
-        RedirectMode::Append => OFlag::O_WRONLY | OFlag::O_APPEND,
-        RedirectMode::ReadWrite => OFlag::O_RDWR,
+    open_redirect(path, mode, Some(mask), OFlag::empty())
+}
+
+pub(crate) fn open_background_redirect(
+    path: &Path,
+    mode: RedirectMode,
+    mask: Option<libc::mode_t>,
+    before_blocking: impl FnOnce(),
+) -> io::Result<File> {
+    if matches!(mode, RedirectMode::Read) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(result) = try_open_regular_input(path) {
+            return result;
+        }
+        before_blocking();
+        return File::open(path);
+    }
+
+    match open_redirect(path, mode, mask, OFlag::O_NONBLOCK) {
+        Ok(file) => {
+            let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
+            fcntl(&file, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
+            Ok(file)
+        }
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENXIO | libc::EAGAIN)) => {
+            // A nonblocking open of a FIFO writer failed without opening it.
+            // Let the parent start a reader before retrying in blocking mode.
+            before_blocking();
+            open_redirect(path, mode, mask, OFlag::empty())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn try_open_regular_input(path: &Path) -> Option<io::Result<File>> {
+    // O_NONBLOCK alone isn't enough for FIFO inputs: opening one prematurely
+    // lets a writer send data even though the blocking reader isn't there yet.
+    // Pin the file before checking its type so a replacement can't turn the
+    // subsequent open of a regular file into a blocking FIFO open.
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let handle = File::from(open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).ok()?);
+    let metadata = handle.metadata().ok()?;
+    if !metadata.is_file()
+        && !metadata.is_dir()
+        && !(metadata.file_type().is_char_device() && metadata.rdev() == nix::sys::stat::makedev(1, 3))
+    {
+        return None;
+    }
+
+    match File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        result => Some(result),
+    }
+}
+
+fn open_redirect(
+    path: &Path,
+    mode: RedirectMode,
+    mask: Option<libc::mode_t>,
+    extra_flags: OFlag,
+) -> io::Result<File> {
+    let flags = OFlag::O_CLOEXEC | extra_flags | match mode {
+        RedirectMode::Read => OFlag::O_RDONLY,
+        RedirectMode::Write => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC,
+        RedirectMode::WriteNew => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_EXCL,
+        RedirectMode::WriteWithoutTruncate => OFlag::O_CREAT | OFlag::O_WRONLY,
+        RedirectMode::Append => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_APPEND,
+        RedirectMode::ReadWrite => OFlag::O_CREAT | OFlag::O_RDWR,
+    };
+    let Some(mask) = mask.filter(|_| flags.contains(OFlag::O_CREAT)) else {
+        return Ok(File::from(open(path, flags, Mode::from_bits_truncate(0o666))?));
     };
     let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let (receiver, sender) = UnixStream::pair()?;

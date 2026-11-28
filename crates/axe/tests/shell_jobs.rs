@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ fn run_shell(label: &str, script: &str) -> Output {
         .args(["--no-config", "--norc", "--noprofile", "-c", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .process_group(0)
         .stderr(Stdio::piped())
         .spawn()
         .expect("start noninteractive AXE shell");
@@ -36,7 +38,9 @@ fn run_shell(label: &str, script: &str) -> Output {
             break false;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            let group = i32::try_from(child.id()).expect("fixture process group");
+            // SAFETY: the fixture started this child and its descendants in their own group.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
             break true;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -128,11 +132,17 @@ fn background_fifo_redirection_does_not_delay_its_writer() {
         printf 'token\n' >queue
         wait "$reader" || exit
         cat out
+        mkfifo reply || exit
+        printf 'reply\n' >reply &
+        writer=$!
+        read -r value <reply || exit
+        wait "$writer" || exit
+        printf '%s\n' "$value"
         "#,
     );
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(output.stdout, b"token\n");
+    assert_eq!(output.stdout, b"token\nreply\n");
 }
 
 #[test]
@@ -153,6 +163,34 @@ fn background_pipeline_publishes_the_last_pid_and_pending_status() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.stdout, b"launch=0 wait=7\n");
+}
+
+#[test]
+fn redirected_background_pipeline_reports_pid_for_external_kill() {
+    let output = run_shell(
+        "background-redirected-pipeline-pid",
+        r#"
+        mkfifo ready hold || exit
+        /bin/sh -c 'exit 9' | /bin/sh -c '
+            printf "%s\n" "$$"
+            printf "ready\n" >ready
+            read -r ignored <hold
+        ' >right.pid &
+        pid=$!
+        read -r signal <ready
+        read -r actual <right.pid
+        if ! test "$pid" = "$actual"; then
+            /bin/sh -c 'kill -TERM "$1"' sh "$actual"
+            exit 99
+        fi
+        /bin/sh -c 'kill -TERM "$1"' sh "$pid" || exit
+        wait "$pid"
+        printf 'wait=%s\n' "$?"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"wait=143\n");
 }
 
 #[test]

@@ -59,6 +59,13 @@ impl ExecutionParameters {
         self.background_pid_sender = None;
     }
 
+    #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+    pub(crate) fn awaits_background_pid(&self) -> bool {
+        self.background_pid_sender
+            .as_ref()
+            .is_some_and(|sender| sender.lock().is_ok_and(|sender| sender.is_some()))
+    }
+
     /// Returns the standard input file; usable with `write!` et al.
     ///
     /// # Arguments
@@ -1874,7 +1881,6 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
-                    params.report_background_pid(None);
                     let opened_file = shell
                         .open_redirect(mode, &expanded_file_path, params)
                         .map_err(|err| {
@@ -2038,7 +2044,6 @@ fn setup_redirect_output_and_error_to(
     use crate::sys::fs::RedirectMode;
     let mode = if append { RedirectMode::Append } else { RedirectMode::Write };
 
-    params.report_background_pid(None);
     let stdout_file = shell
         .open_redirect(mode, &abs_file_path, params)
         .map_err(|err| {

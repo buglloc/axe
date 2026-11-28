@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error;
 
-pub(crate) use super::redirect::open_with_umask;
+pub(crate) use super::redirect::{open_background_redirect, open_with_umask};
 pub use std::os::unix::fs::MetadataExt;
 
 #[cfg(target_os = "android")]

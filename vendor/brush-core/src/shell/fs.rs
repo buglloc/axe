@@ -297,8 +297,16 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     ) -> Result<openfiles::OpenFile, std::io::Error> {
         self.open_file_with(path, params, |path| {
             #[cfg(unix)]
-            if let Some(mask) = self.configured_umask() {
-                return crate::sys::fs::open_with_umask(path, mode, mask);
+            {
+                let mask = self.configured_umask();
+                if params.awaits_background_pid() {
+                    return crate::sys::fs::open_background_redirect(path, mode, mask, || {
+                        params.report_background_pid(None);
+                    });
+                }
+                if let Some(mask) = mask {
+                    return crate::sys::fs::open_with_umask(path, mode, mask);
+                }
             }
             mode.open(path)
         })
