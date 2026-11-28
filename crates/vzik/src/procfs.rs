@@ -80,9 +80,18 @@ impl UnixSocket<'_> {
 
 /// Parses one data row of `/proc/net/unix`; `None` when it has fewer than seven fields.
 pub fn parse_unix_socket(line: &[u8]) -> Option<UnixSocket<'_>> {
-    let fields = ascii_fields(line);
-    if fields.len() < 7 {
-        return None;
+    let mut rest = line;
+    let mut fields = [&[][..]; 7];
+    for field in &mut fields {
+        rest = rest.trim_ascii_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(rest.len());
+        (*field, rest) = rest.split_at(end);
     }
 
     Some(UnixSocket {
@@ -90,7 +99,8 @@ pub fn parse_unix_socket(line: &[u8]) -> Option<UnixSocket<'_>> {
         socket_type: hex_u64(fields[4]).unwrap_or(0),
         state: hex_u64(fields[5]).unwrap_or(0),
         inode: parse_u64(fields[6]).unwrap_or(0),
-        path: fields.get(7).copied(),
+        // The kernel adds one space before the name; any further whitespace belongs to it.
+        path: rest.strip_prefix(b" ").filter(|path| !path.is_empty()),
     })
 }
 
@@ -317,6 +327,19 @@ mod tests {
 
         assert_eq!(socket.local, "[::1]:22".parse().expect("address"));
         assert_eq!(socket.inode, 777);
+    }
+
+    #[test]
+    fn unix_socket_keeps_the_entire_byte_path_after_the_inode() {
+        let line = b"0: 00000002 00000000 00010000 0001 01     7   a b\tc\xff ";
+        let socket = parse_unix_socket(line).expect("parse socket");
+        assert_eq!(socket.inode, 7);
+        assert_eq!(socket.path, Some(b"  a b\tc\xff ".as_slice()));
+
+        let unnamed = parse_unix_socket(b"0: 00000002 00000000 00000000 0001 01 7")
+            .expect("parse unnamed socket");
+        assert_eq!(unnamed.path, None);
+        assert!(parse_unix_socket(b"0: 00000002 00000000 00000000 0001 01").is_none());
     }
 
     #[test]
