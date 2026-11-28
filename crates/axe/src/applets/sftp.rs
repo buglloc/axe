@@ -553,11 +553,13 @@ pub(crate) async fn run(
     mut handler: Filesystem,
 ) -> io::Result<()> {
     loop {
-        let length = match stream.read_u32().await {
-            Ok(length) => length,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        let mut header = [0; 4];
+        let read = stream.read(&mut header).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        stream.read_exact(&mut header[read..]).await?;
+        let length = u32::from_be_bytes(header);
         if length > MAX_CLIENT_PACKET_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

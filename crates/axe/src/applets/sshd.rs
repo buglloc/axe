@@ -700,7 +700,7 @@ struct ChannelState {
     input: Option<Arc<Mutex<ProcessInput>>>,
     /// Asks the task that owns the child to kill and reap it.
     child: Option<oneshot::Sender<()>>,
-    sftp: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    sftp: Option<tokio::task::JoinHandle<()>>,
     #[cfg(unix)]
     pty: Option<PtyState>,
 }
@@ -1301,7 +1301,18 @@ impl server::Handler for SshServer {
             );
 
             let task = tokio::spawn(async move {
-                super::sftp::run(ssh_channel.into_stream(), filesystem).await
+                let (mut reader, writer) = ssh_channel.split();
+                let stream = tokio::io::join(reader.make_reader(), writer.make_writer());
+                let status = match super::sftp::run(stream, filesystem).await {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("sshd: SFTP subsystem: {error}");
+                        1
+                    }
+                };
+                let _ = writer.exit_status(status).await;
+                let _ = writer.eof().await;
+                let _ = writer.close().await;
             });
             if let Some(state) = channels.get_mut(&channel) {
                 state.started = true;
@@ -1402,26 +1413,11 @@ impl server::Handler for SshServer {
     async fn channel_eof(
         &mut self,
         channel: ChannelId,
-        session: &mut Session,
+        _: &mut Session,
     ) -> Result<(), Self::Error> {
-        let sftp = self
-            .channels
-            .lock()
-            .await
-            .get_mut(&channel)
-            .and_then(|state| {
-                state.unclaimed.take();
-                state.input.take();
-                state.sftp.take()
-            });
-
-        // A client that finished its SFTP session sends EOF and waits for the
-        // exit status before accepting the channel close.
-        if let Some(task) = sftp {
-            task.abort();
-            let _ = task.await;
-            let _ = session.exit_status_request(channel, 0);
-            let _ = session.eof(channel);
+        if let Some(state) = self.channels.lock().await.get_mut(&channel) {
+            state.unclaimed.take();
+            state.input.take();
         }
 
         Ok(())
@@ -3504,6 +3500,70 @@ mod tests {
         close_test_connection(client, server).await;
         let _ = std::fs::remove_file(direct_path);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn sftp_eof_drains_queued_requests_and_reports_the_stream_result() {
+        use bytes::Bytes;
+        use russh_sftp::protocol::{Init, Packet, RealPath};
+
+        let (client, _, server) = test_connection(PathBuf::from("."), None, None).await;
+        let init = Bytes::try_from(Packet::Init(Init {
+            version: 3,
+            extensions: Default::default(),
+        }))
+        .expect("encode SFTP init");
+        let realpath = Bytes::try_from(Packet::RealPath(RealPath {
+            id: 42,
+            path: ".".into(),
+        }))
+        .expect("encode SFTP realpath");
+
+        for (last, expected_status) in [(realpath.clone(), 0), (realpath.slice(..2), 1)] {
+            let mut channel = client.channel_open_session().await.expect("open SFTP");
+            channel
+                .request_subsystem(true, "sftp")
+                .await
+                .expect("request SFTP");
+            channel.data_bytes(init.clone()).await.expect("send init");
+            channel.data_bytes(last).await.expect("send final request");
+            channel.eof().await.expect("half-close SFTP input");
+
+            let mut replies = Vec::new();
+            let mut status = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(message) = channel.wait().await {
+                    match message {
+                        russh::ChannelMsg::Data { data } => replies.extend_from_slice(&data),
+                        russh::ChannelMsg::ExitStatus { exit_status } => {
+                            status = Some(exit_status);
+                        }
+                        russh::ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("finish SFTP after EOF");
+            assert_eq!(status, Some(expected_status));
+
+            let mut replies = Bytes::from(replies);
+            let mut packets = std::iter::from_fn(|| {
+                use bytes::Buf as _;
+                if replies.is_empty() {
+                    return None;
+                }
+                let length = replies.get_u32() as usize;
+                Some(Packet::try_from(&mut replies.split_to(length)).expect("decode reply"))
+            });
+            assert!(matches!(packets.next(), Some(Packet::Version(_))));
+            if expected_status == 0 {
+                assert!(matches!(packets.next(), Some(Packet::Name(reply)) if reply.id == 42));
+            }
+            assert!(packets.next().is_none());
+        }
+
+        close_test_connection(client, server).await;
     }
 
     #[tokio::test]
