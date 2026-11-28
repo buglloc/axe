@@ -18,13 +18,50 @@ use crate::procfs::{
     self, ascii_fields, hex_u64, ipv4_hex, ipv6_bytes, malformed, parse_u64, socket_inode,
 };
 use crate::protocol::{
-    CapabilityReport, Coverage, ExecutionContext, ProtocolError, RecordSink, check_deadline,
+    CapabilityReport, Coverage, ExecutionContext, Outcome, ProtocolError, RecordSink, check_deadline,
 };
 
 const SOURCE_LIMIT: u64 = 16 << 20;
 const MAX_OWNERSHIP_PROCESSES: usize = 32_768;
 const MAX_FDS_PER_PROCESS: usize = 1024;
 const MAX_OWNERSHIP_FDS: usize = 262_144;
+
+struct TableReads {
+    maximum: u64,
+    truncated: bool,
+}
+
+impl TableReads {
+    fn new(maximum: u64) -> Self {
+        Self {
+            maximum,
+            truncated: false,
+        }
+    }
+
+    fn read(&mut self, path: &Path, coverage: &mut Coverage) -> io::Result<Vec<u8>> {
+        let (mut bytes, truncated) = read_bounded(path, self.maximum)?;
+        coverage.scanned += bytes.len() as u64;
+        if truncated {
+            self.truncated = true;
+            let full_rows = bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |end| end + 1);
+            bytes.truncate(full_rows);
+        }
+        Ok(bytes)
+    }
+
+    fn report(self, mut report: CapabilityReport) -> CapabilityReport {
+        if self.truncated {
+            report.outcome = Outcome::Partial;
+            report.coverage.truncated = true;
+            report.limits_hit.push("max_source_bytes");
+        }
+        report
+    }
+}
 
 pub fn run<W: Write>(
     invocation: &Invocation,
@@ -120,12 +157,11 @@ fn interfaces_procfs<W: Write>(
 ) -> Result<CapabilityReport, ProtocolError> {
     let capability = CapabilityId::NetworkInterfaces;
     let path = Path::new("/proc/net/dev");
-    let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+    let mut tables = TableReads::new(SOURCE_LIMIT);
+    let bytes = match tables.read(path, &mut coverage) {
         Ok(value) => value,
         Err(error) => return unavailable(sink, capability, path, error, coverage),
     };
-
-    coverage.scanned = bytes.len() as u64;
 
     for line in bytes.split(|byte| *byte == b'\n').skip(2) {
         check_deadline(deadline)?;
@@ -134,7 +170,7 @@ fn interfaces_procfs<W: Write>(
         };
 
         if coverage.observed as usize >= max_items {
-            return Ok(finish(coverage, true, Some("max_items")));
+            return Ok(tables.report(finish(coverage, true, Some("max_items"))));
         }
 
         let fields = line[separator + 1..]
@@ -152,15 +188,11 @@ fn interfaces_procfs<W: Write>(
         });
 
         if !emit(sink, capability, data, &mut coverage)? {
-            return Ok(output_limit(coverage));
+            return Ok(tables.report(output_limit(coverage)));
         }
     }
 
-    Ok(finish(
-        coverage,
-        true,
-        truncated.then_some("max_source_bytes"),
-    ))
+    Ok(tables.report(finish(coverage, true, None)))
 }
 
 fn routes<W: Write>(
@@ -173,12 +205,13 @@ fn routes<W: Write>(
     let mut coverage = Coverage::default();
     let mut partial = false;
     let mut any_source = false;
+    let mut tables = TableReads::new(SOURCE_LIMIT);
     for (path, family) in [
         (Path::new("/proc/net/route"), "ipv4"),
         (Path::new("/proc/net/ipv6_route"), "ipv6"),
     ] {
         check_deadline(deadline)?;
-        let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+        let bytes = match tables.read(path, &mut coverage) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 coverage.vanished += 1;
@@ -192,8 +225,6 @@ fn routes<W: Write>(
         };
 
         any_source = true;
-        coverage.scanned += bytes.len() as u64;
-        partial |= truncated;
 
         for (line_number, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
             if line.is_empty() || (family == "ipv4" && line_number == 0) {
@@ -202,7 +233,7 @@ fn routes<W: Write>(
 
             check_deadline(deadline)?;
             if coverage.observed as usize >= max_items {
-                return Ok(finish(coverage, true, Some("max_items")));
+                return Ok(tables.report(finish(coverage, true, Some("max_items"))));
             }
 
             let parsed = if family == "ipv4" {
@@ -214,7 +245,7 @@ fn routes<W: Write>(
             match parsed {
                 Ok(data) => {
                     if !emit(sink, capability, data, &mut coverage)? {
-                        return Ok(output_limit(coverage));
+                        return Ok(tables.report(output_limit(coverage)));
                     }
                 }
                 Err(error) => {
@@ -229,7 +260,7 @@ fn routes<W: Write>(
         return Ok(CapabilityReport::unavailable(coverage));
     }
 
-    Ok(finish(coverage, partial, None))
+    Ok(tables.report(finish(coverage, partial, None)))
 }
 
 fn parse_ipv4_route(line: &[u8]) -> io::Result<Value> {
@@ -310,6 +341,7 @@ fn sockets<W: Write>(
     let mut partial = false;
     let mut records = Vec::with_capacity(max_items.min(4096));
     let mut items_truncated = false;
+    let mut tables = TableReads::new(SOURCE_LIMIT);
 
     for (path, protocol, family) in [
         ("/proc/net/tcp", "tcp", "ipv4"),
@@ -322,7 +354,7 @@ fn sockets<W: Write>(
         }
 
         let path = Path::new(path);
-        let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+        let bytes = match tables.read(path, &mut coverage) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 coverage.vanished += 1;
@@ -334,9 +366,6 @@ fn sockets<W: Write>(
                 continue;
             }
         };
-
-        coverage.scanned += bytes.len() as u64;
-        partial |= truncated;
 
         for line in bytes.split(|byte| *byte == b'\n').skip(1) {
             check_deadline(deadline)?;
@@ -370,6 +399,7 @@ fn sockets<W: Write>(
         &mut partial,
         &mut records,
         &mut items_truncated,
+        &mut tables,
     )?;
 
     records.sort_by(|left, right| left.sort_key.cmp(&right.sort_key));
@@ -386,15 +416,15 @@ fn sockets<W: Write>(
             record.data.insert("processes".into(), json!(processes));
         }
         if !emit(sink, capability, Value::Object(record.data), &mut coverage)? {
-            return Ok(output_limit(coverage));
+            return Ok(tables.report(output_limit(coverage)));
         }
     }
 
-    Ok(finish(
+    Ok(tables.report(finish(
         coverage,
         partial,
         items_truncated.then_some("max_items"),
-    ))
+    )))
 }
 
 fn parse_inet_socket(
@@ -451,9 +481,10 @@ fn parse_unix_sockets<W: Write>(
     partial: &mut bool,
     records: &mut Vec<SocketRecord>,
     items_truncated: &mut bool,
+    tables: &mut TableReads,
 ) -> Result<(), ProtocolError> {
     let path = Path::new("/proc/net/unix");
-    let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+    let bytes = match tables.read(path, coverage) {
         Ok(value) => value,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -462,9 +493,6 @@ fn parse_unix_sockets<W: Write>(
             return Ok(());
         }
     };
-
-    coverage.scanned += bytes.len() as u64;
-    *partial |= truncated;
 
     for line in bytes.split(|byte| *byte == b'\n').skip(1) {
         if line.is_empty() {
@@ -753,12 +781,11 @@ fn neighbors<W: Write>(
     let max_items = item_limit(invocation)?;
     let mut coverage = Coverage::default();
     let path = Path::new("/proc/net/arp");
-    let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+    let mut tables = TableReads::new(SOURCE_LIMIT);
+    let bytes = match tables.read(path, &mut coverage) {
         Ok(value) => value,
         Err(error) => return unavailable(sink, capability, path, error, coverage),
     };
-
-    coverage.scanned = bytes.len() as u64;
 
     for line in bytes.split(|byte| *byte == b'\n').skip(1) {
         check_deadline(deadline)?;
@@ -768,7 +795,7 @@ fn neighbors<W: Write>(
         }
 
         if coverage.observed as usize >= max_items {
-            return Ok(finish(coverage, true, Some("max_items")));
+            return Ok(tables.report(finish(coverage, true, Some("max_items"))));
         }
 
         let data = json!({
@@ -783,14 +810,10 @@ fn neighbors<W: Write>(
         });
 
         if !emit(sink, capability, data, &mut coverage)? {
-            return Ok(output_limit(coverage));
+            return Ok(tables.report(output_limit(coverage)));
         }
     }
-    Ok(finish(
-        coverage,
-        truncated,
-        truncated.then_some("max_source_bytes"),
-    ))
+    Ok(tables.report(finish(coverage, false, None)))
 }
 
 fn firewall<W: Write>(
@@ -802,6 +825,7 @@ fn firewall<W: Write>(
     let max_items = item_limit(invocation)?;
     let mut coverage = Coverage::default();
     let mut partial = false;
+    let mut tables = TableReads::new(SOURCE_LIMIT);
     for path in [
         "/proc/net/ip_tables_names",
         "/proc/net/ip6_tables_names",
@@ -809,7 +833,7 @@ fn firewall<W: Write>(
     ] {
         check_deadline(deadline)?;
         let path = Path::new(path);
-        let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+        let bytes = match tables.read(path, &mut coverage) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 coverage.vanished += 1;
@@ -821,15 +845,13 @@ fn firewall<W: Write>(
                 continue;
             }
         };
-        coverage.scanned += bytes.len() as u64;
-        partial |= truncated;
         for line in bytes.split(|byte| *byte == b'\n') {
             let line = line.trim_ascii();
             if line.is_empty() {
                 continue;
             }
             if coverage.observed as usize >= max_items {
-                return Ok(finish(coverage, true, Some("max_items")));
+                return Ok(tables.report(finish(coverage, true, Some("max_items"))));
             }
             if !emit(
                 sink,
@@ -841,7 +863,7 @@ fn firewall<W: Write>(
                 }),
                 &mut coverage,
             )? {
-                return Ok(output_limit(coverage));
+                return Ok(tables.report(output_limit(coverage)));
             }
         }
     }
@@ -857,7 +879,7 @@ fn firewall<W: Write>(
     ] {
         check_deadline(deadline)?;
         let path = Path::new(path);
-        let (bytes, truncated) = match read_bounded(path, SOURCE_LIMIT) {
+        let bytes = match tables.read(path, &mut coverage) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 coverage.vanished += 1;
@@ -869,15 +891,13 @@ fn firewall<W: Write>(
                 continue;
             }
         };
-        coverage.scanned += bytes.len() as u64;
-        partial |= truncated;
         for (line_number, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
             let line = line.trim_ascii();
             if line.is_empty() || line.starts_with(b"#") {
                 continue;
             }
             if coverage.observed as usize >= max_items {
-                return Ok(finish(coverage, true, Some("max_items")));
+                return Ok(tables.report(finish(coverage, true, Some("max_items"))));
             }
             if !emit(
                 sink,
@@ -890,12 +910,12 @@ fn firewall<W: Write>(
                 }),
                 &mut coverage,
             )? {
-                return Ok(output_limit(coverage));
+                return Ok(tables.report(output_limit(coverage)));
             }
         }
     }
 
-    Ok(finish(coverage, partial, None))
+    Ok(tables.report(finish(coverage, partial, None)))
 }
 
 #[cfg(test)]
@@ -939,6 +959,53 @@ mod tests {
         assert_eq!(record.data["local_address"], "127.0.0.1");
         assert_eq!(record.data["local_port"], 6969);
         assert_eq!(record.inode, 12345);
+    }
+
+    #[test]
+    fn table_byte_limit_drops_a_parseable_partial_row_and_marks_coverage() {
+        use std::os::fd::AsRawFd as _;
+
+        let header = b"header\n";
+        let first = b"0: 0100007F:1B39 00000000:0000 0A 0:0 00:00000000 00000000 1000 0 12345";
+        let second = b"1: 0100007F:1B40 00000000:0000 0A 0:0 00:00000000 00000000 1000 0 12346";
+        let mut file = fs::File::from(
+            rustix::fs::memfd_create("vzik-table", rustix::fs::MemfdFlags::CLOEXEC)
+                .expect("open table fixture"),
+        );
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let path = Path::new(&path);
+        for bytes in [header.as_slice(), first, b"\n", second] {
+            file.write_all(bytes).expect("write table fixture");
+        }
+
+        let maximum = (header.len() + first.len() + 1 + second.len()) as u64;
+        let mut coverage = Coverage::default();
+        let mut tables = TableReads::new(maximum);
+        let bytes = tables.read(path, &mut coverage).expect("read exact table");
+        let rows = bytes
+            .split(|byte| *byte == b'\n')
+            .skip(1)
+            .map(|row| {
+                parse_inet_socket(row, "tcp", "ipv4", path)
+                    .expect("parse table row")
+                    .inode
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [12345, 12346]);
+        let report = tables.report(finish(coverage, false, None));
+        assert_eq!(report.outcome, Outcome::Complete);
+        assert!(!report.coverage.truncated);
+
+        file.write_all(b" extra\n").expect("extend table fixture");
+        let mut coverage = Coverage::default();
+        let mut tables = TableReads::new(maximum);
+        let bytes = tables.read(path, &mut coverage).expect("read bounded table");
+        assert_eq!(bytes, [header.as_slice(), first, b"\n"].concat());
+        assert_eq!(coverage.scanned, maximum);
+        let report = tables.report(finish(coverage, false, None));
+        assert_eq!(report.outcome, Outcome::Partial);
+        assert!(report.coverage.truncated);
+        assert_eq!(report.limits_hit, ["max_source_bytes"]);
     }
 
     #[test]
