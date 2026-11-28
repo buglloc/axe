@@ -1026,6 +1026,43 @@ fn applet_links_answer_help_version_and_list_themselves() {
     assert!(String::from_utf8_lossy(&renamed.stdout).contains(AXE_BANNER));
 }
 
+#[cfg(unix)]
+#[test]
+fn env_signal_options_do_not_read_child_arguments() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let run = |options: &[&str], operand| {
+        Command::new(env!("CARGO_BIN_EXE_axe"))
+            .env("AXE_STORE_MODE", "off")
+            .arg("env")
+            .args(options)
+            .args([
+                "/bin/sh",
+                "-c",
+                "kill -TERM \"$$\"; printf '%s\\n' \"$1\"",
+                "sh",
+                operand,
+            ])
+            .output()
+            .expect("run child with env signal options")
+    };
+    for operand in ["regular", "--ignore-signal"] {
+        let output = run(
+            &[
+                "--ignore-signal=TERM",
+                "--default-signal=TERM",
+                "--ignore-signal=",
+            ],
+            operand,
+        );
+        assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let output = run(&["--ignore-signal", "--ignore-signal="], "--ignore-signal");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"--ignore-signal\n");
+}
+
 #[test]
 fn bundled_pipeline_and_recursive_xargs_work_without_path() {
     let scratch = Scratch::new("empty-path");

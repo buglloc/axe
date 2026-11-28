@@ -240,7 +240,6 @@ enum SignalActionKind {
 #[cfg(all(unix, not(target_os = "fuchsia")))]
 fn build_signal_actions(
     matches: &clap::ArgMatches,
-    signal_apply_all: &BTreeSet<&str>,
 ) -> UResult<Vec<(SignalActionKind, SignalRequest)>> {
     let mut actions = Vec::new();
 
@@ -258,13 +257,7 @@ fn build_signal_actions(
 
         for (opt, index) in values.zip(indices) {
             let mut request = SignalRequest::default();
-
-            if opt.is_empty() {
-                // An empty value means every signal only when the option was also used
-                // without a value; an empty value after the equals sign does nothing.
-                if !signal_apply_all.contains(option) {
-                    continue;
-                }
+            if opt == SIGNAL_ALL {
                 request.apply_all = true;
             } else {
                 parse_signal_opt(&mut request, opt)?;
@@ -281,6 +274,9 @@ fn build_signal_actions(
         .map(|(_, action_kind, request)| (action_kind, request))
         .collect())
 }
+
+// NUL cannot occur in an argument or in a value expanded by -S.
+const SIGNAL_ALL: &str = "\0";
 
 #[cfg(all(unix, not(target_os = "fuchsia")))]
 fn signal_is_valid(sig: usize) -> bool {
@@ -593,7 +589,7 @@ pub fn uu_app() -> Command {
                 .num_args(0..=1)
                 .require_equals(true)
                 .action(ArgAction::Append)
-                .default_missing_value("")
+                .default_missing_value(SIGNAL_ALL)
                 .value_parser(ValueParser::os_string())
                 .help(translate!("env-help-ignore-signal")),
         )
@@ -604,7 +600,7 @@ pub fn uu_app() -> Command {
                 .num_args(0..=1)
                 .require_equals(true)
                 .action(ArgAction::Append)
-                .default_missing_value("")
+                .default_missing_value(SIGNAL_ALL)
                 .value_parser(ValueParser::os_string())
                 .help(translate!("env-help-default-signal")),
         )
@@ -615,7 +611,7 @@ pub fn uu_app() -> Command {
                 .num_args(0..=1)
                 .require_equals(true)
                 .action(ArgAction::Append)
-                .default_missing_value("")
+                .default_missing_value(SIGNAL_ALL)
                 .value_parser(ValueParser::os_string())
                 .help(translate!("env-help-block-signal")),
         )
@@ -795,8 +791,6 @@ struct EnvAppData {
 struct ParsedArguments {
     original_args: Vec<OsString>,
     matches: clap::ArgMatches,
-    #[cfg(all(unix, not(target_os = "fuchsia")))]
-    signal_apply_all: BTreeSet<&'static str>,
 }
 
 impl EnvAppData {
@@ -972,19 +966,6 @@ impl EnvAppData {
     ) -> Result<ParsedArguments, Box<dyn UError>> {
         let original_args: Vec<OsString> = original_args.collect();
         let args = self.process_all_string_arguments(&original_args)?;
-        #[cfg(unix)]
-        let mut signal_apply_all = BTreeSet::new();
-
-        #[cfg(unix)]
-        for arg in &args {
-            if arg == "--ignore-signal" {
-                signal_apply_all.insert(options::IGNORE_SIGNAL);
-            } else if arg == "--default-signal" {
-                signal_apply_all.insert(options::DEFAULT_SIGNAL);
-            } else if arg == "--block-signal" {
-                signal_apply_all.insert(options::BLOCK_SIGNAL);
-            }
-        }
 
         let app = uu_app();
         let matches = match app.try_get_matches_from(args) {
@@ -1010,8 +991,6 @@ impl EnvAppData {
         Ok(ParsedArguments {
             original_args,
             matches,
-            #[cfg(all(unix, not(target_os = "fuchsia")))]
-            signal_apply_all,
         })
     }
 
@@ -1019,8 +998,6 @@ impl EnvAppData {
         let ParsedArguments {
             original_args,
             matches,
-            #[cfg(all(unix, not(target_os = "fuchsia")))]
-            signal_apply_all,
         } = self.parse_arguments(original_args)?;
 
         let debug_level = matches
@@ -1033,11 +1010,7 @@ impl EnvAppData {
             self.do_input_debug_printing = Some(false);
         }
 
-        let opts = make_options(
-            &matches,
-            #[cfg(all(unix, not(target_os = "fuchsia")))]
-            &signal_apply_all,
-        )?;
+        let opts = make_options(&matches)?;
 
         #[allow(unused_mut)]
         let mut custom_env = opts
@@ -1312,11 +1285,7 @@ fn apply_removal_of_all_env_vars(opts: &Options<'_>) {
     }
 }
 
-#[cfg_attr(not(unix), allow(clippy::elidable_lifetime_names))]
-fn make_options<'a>(
-    matches: &'a clap::ArgMatches,
-    #[cfg(all(unix, not(target_os = "fuchsia")))] signal_apply_all: &BTreeSet<&'static str>,
-) -> UResult<Options<'a>> {
+fn make_options(matches: &clap::ArgMatches) -> UResult<Options<'_>> {
     let ignore_env = matches.get_flag("ignore-environment");
     let line_ending = LineEnding::from_zero_flag(matches.get_flag("null"));
     let quoting_style = matches
@@ -1337,7 +1306,7 @@ fn make_options<'a>(
         .map(OsString::as_os_str);
 
     #[cfg(all(unix, not(target_os = "fuchsia")))]
-    let signal_actions = build_signal_actions(matches, signal_apply_all)?;
+    let signal_actions = build_signal_actions(matches)?;
     #[cfg(all(unix, not(target_os = "fuchsia")))]
     let list_signal_handling = matches.get_flag(options::LIST_SIGNAL_HANDLING);
 
