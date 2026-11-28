@@ -343,8 +343,8 @@ fn process_summary(pid: u32, is_self: bool) -> io::Result<(Value, bool, bool)> {
     match read_bounded(&root.join("cmdline"), PROCESS_SOURCE_BYTES) {
         Ok((cmdline, false)) => {
             // Leave room for the record envelope and the cmdline and completeness keys.
-            let budget = (crate::cli::MAX_LINE_BYTES as usize)
-                .saturating_sub(json_bytes(&data)? + 512);
+            let budget =
+                (crate::cli::MAX_LINE_BYTES as usize).saturating_sub(json_bytes(&data)? + 512);
             let (value, shortened) = process_cmdline(&cmdline, budget, |arg| (text(arg), false))?;
             data.insert("cmdline".into(), value);
             cmdline_truncated = shortened;
@@ -1768,9 +1768,8 @@ fn file_chunk_text_fits(text: &str) -> Result<bool, ProtocolError> {
     if text.len() <= (FILE_CONTENT_JSON_BYTES - 2) / 6 {
         return Ok(true);
     }
-    let size = json_bytes(text).map_err(|error| {
-        ProtocolError::Internal(format!("serialize file chunk text: {error}"))
-    })?;
+    let size = json_bytes(text)
+        .map_err(|error| ProtocolError::Internal(format!("serialize file chunk text: {error}")))?;
     Ok(size <= FILE_CONTENT_JSON_BYTES)
 }
 
