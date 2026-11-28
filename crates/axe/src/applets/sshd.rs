@@ -24,10 +24,13 @@ use tokio::task::JoinSet;
 
 #[cfg(unix)]
 mod agent;
+mod channel_io;
 mod environment;
 mod supervisor;
 #[cfg(unix)]
 mod terminal;
+
+use channel_io::{ChannelInput, InputEnd};
 
 const NO_SHELL_EXECUTABLE: &str = "sshd: cannot locate AXE executable for shell sessions";
 const DEFAULT_SSH_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -522,6 +525,7 @@ async fn run(
     let config = Arc::new(server::Config {
         inactivity_timeout: Some(Duration::from_secs(3600)),
         auth_rejection_time: Duration::from_secs(1),
+        maximum_packet_size: channel_io::MAX_PACKET_SIZE,
         auth_rejection_time_initial: Some(Duration::ZERO),
         server_id: russh::SshId::Standard("SSH-2.0-axe".into()),
         keys: vec![host_key],
@@ -697,7 +701,6 @@ struct ChannelState {
     signals: Option<mpsc::Sender<i32>>,
     #[cfg(unix)]
     agent: Option<agent::AgentForward>,
-    input: Option<Arc<Mutex<ProcessInput>>>,
     /// Asks the task that owns the child to kill and reap it.
     child: Option<oneshot::Sender<()>>,
     sftp: Option<tokio::task::JoinHandle<()>>,
@@ -1198,20 +1201,16 @@ impl server::Handler for SshServer {
             return Ok(());
         };
 
-        match tokio::net::TcpStream::connect((host_to_connect, port)).await {
-            Ok(stream) => {
-                reply.accept().await;
-                self.spawn_forwarding(forward_stream(
-                    channel.into_stream(),
-                    stream,
-                    "direct-tcpip",
-                ));
-            }
-            Err(error) => {
-                eprintln!("sshd: connect {host_to_connect}:{port}: {error}");
-                reply.reject(ChannelOpenFailure::ConnectFailed).await;
-            }
-        }
+        let host = host_to_connect.to_owned();
+        self.spawn_forwarding(async move {
+            accept_direct_forward(
+                channel,
+                reply,
+                tokio::net::TcpStream::connect((host.as_str(), port)),
+                "direct-tcpip",
+            )
+            .await;
+        });
 
         Ok(())
     }
@@ -1330,13 +1329,21 @@ impl server::Handler for SshServer {
             );
 
             let task = tokio::spawn(async move {
-                let (mut reader, writer) = ssh_channel.split();
-                let stream = tokio::io::join(reader.make_reader(), writer.make_writer());
-                let status = match super::sftp::run(stream, filesystem).await {
-                    Ok(()) => 0,
-                    Err(error) => {
-                        eprintln!("sshd: SFTP subsystem: {error}");
-                        1
+                let (reader, writer) = ssh_channel.split();
+                let (input, receive) = ChannelInput::new(reader);
+                let stream = tokio::io::join(input, writer.make_writer());
+                let status = tokio::select! {
+                    biased;
+                    end = receive => match end {
+                        InputEnd::Closed => return,
+                        InputEnd::Overflow => 1,
+                    },
+                    result = super::sftp::run(stream, filesystem) => match result {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("sshd: SFTP subsystem: {error}");
+                            1
+                        }
                     }
                 };
                 let _ = writer.exit_status(status).await;
@@ -1420,38 +1427,6 @@ impl server::Handler for SshServer {
         Ok(())
     }
 
-    async fn data(
-        &mut self,
-        channel: ChannelId,
-        data: &[u8],
-        _: &mut Session,
-    ) -> Result<(), Self::Error> {
-        let input = self
-            .channels
-            .lock()
-            .await
-            .get(&channel)
-            .and_then(|state| state.input.clone());
-
-        if let Some(input) = input {
-            let _ = input.lock().await.write_all(data).await;
-        }
-        Ok(())
-    }
-
-    async fn channel_eof(
-        &mut self,
-        channel: ChannelId,
-        _: &mut Session,
-    ) -> Result<(), Self::Error> {
-        if let Some(state) = self.channels.lock().await.get_mut(&channel) {
-            state.unclaimed.take();
-            state.input.take();
-        }
-
-        Ok(())
-    }
-
     async fn channel_close(
         &mut self,
         channel: ChannelId,
@@ -1511,19 +1486,17 @@ impl server::Handler for SshServer {
         _: &mut Session,
     ) -> Result<(), Self::Error> {
         #[cfg(unix)]
-        match tokio::net::UnixStream::connect(socket_path).await {
-            Ok(stream) => {
-                reply.accept().await;
-                self.spawn_forwarding(forward_stream(
-                    channel.into_stream(),
-                    stream,
+        {
+            let socket_path = socket_path.to_owned();
+            self.spawn_forwarding(async move {
+                accept_direct_forward(
+                    channel,
+                    reply,
+                    tokio::net::UnixStream::connect(socket_path),
                     "direct-streamlocal",
-                ));
-            }
-            Err(error) => {
-                eprintln!("sshd: connect Unix socket {socket_path}: {error}");
-                reply.reject(ChannelOpenFailure::ConnectFailed).await;
-            }
+                )
+                .await;
+            });
         }
         #[cfg(not(unix))]
         {
@@ -1682,10 +1655,8 @@ impl SshServer {
         let (signals, mut pending_signals) = mpsc::channel(16);
         state.started = true;
         state.signals = Some(signals);
-        // russh also queues every data packet for this Channel before calling
-        // Handler::data. Drop the unused receiver to avoid blocking its queue.
-        drop(state.unclaimed.take());
-        state.input = Some(Arc::new(Mutex::new(spawned.input)));
+        let (reader, writer) = state.unclaimed.take().expect("unstarted session").split();
+        let (input, receive) = ChannelInput::new(reader);
         state.child = Some(cancel);
         #[cfg(unix)]
         {
@@ -1696,77 +1667,92 @@ impl SshServer {
         let mut pumps = JoinSet::new();
         pumps.spawn(pump(
             spawned.stdout,
-            handle.clone(),
-            channel,
-            None,
+            writer.make_writer(),
             show_welcome.then_some(SHELL_WELCOME),
         ));
-        if let Some(stderr) = spawned.stderr {
-            pumps.spawn(pump(stderr, handle.clone(), channel, Some(1), None));
+        if let Some(pipe) = spawned.stderr {
+            pumps.spawn(pump(pipe, writer.make_writer_ext(Some(1)), None));
         }
 
         let channels = Arc::downgrade(&self.channels);
         tasks.spawn(async move {
             let _active_session = active_session;
             let mut child = spawned.child;
-            let cancelled = async {
-                tokio::select! {
-                    _ = &mut cancelled => {}
-                    _ = stopping.wait_for(|stop| *stop) => {}
-                }
+            let shutdown = async {
+                let _ = stopping.wait_for(|stop| *stop).await;
             };
-            tokio::pin!(cancelled);
-            #[cfg(unix)]
-            let status = loop {
-                tokio::select! {
-                    ready = wait_for_child_exit(child_pid, &mut child_exit) => {
-                        if let Err(error) = ready {
-                            eprintln!("sshd: observe child exit: {error}");
+            tokio::pin!(shutdown);
+
+            let (status, drain_output) = {
+                let wait = async {
+                    #[cfg(unix)]
+                    loop {
+                        tokio::select! {
+                            ready = wait_for_child_exit(child_pid, &mut child_exit) => {
+                                if let Err(error) = ready {
+                                    eprintln!("sshd: observe child exit: {error}");
+                                }
+                                // The unreaped leader reserves the process group ID.
+                                let _ = signal_process_group(child_pid, libc::SIGKILL);
+                                break;
+                            }
+                            Some(signal) = pending_signals.recv() => {
+                                if let Err(error) = signal_process_group(child_pid, signal) {
+                                    eprintln!("sshd: deliver SSH signal: {error}");
+                                }
+                            }
                         }
-                        // Keep the leader unreaped until descendants are stopped:
-                        // its PID cannot be reused as another process group's ID.
-                        let _ = signal_process_group(child_pid, libc::SIGKILL);
-                        break child.wait().await;
                     }
-                    Some(signal) = pending_signals.recv() => {
-                        if let Err(error) = signal_process_group(child_pid, signal)
-                        {
-                            eprintln!("sshd: deliver SSH signal: {error}");
-                        }
+                    child.wait().await
+                };
+                let input = async {
+                    tokio::pin!(receive);
+                    tokio::select! {
+                        end = &mut receive => end,
+                        () = input.copy_to(spawned.input) => receive.await,
                     }
-                    _ = &mut cancelled => {
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => Err(InputEnd::Closed),
+                    _ = &mut cancelled => Err(InputEnd::Closed),
+                    end = input => Err(end),
+                    status = wait => Ok(status),
+                };
+                match outcome {
+                    Ok(status) => (status, true),
+                    Err(end) => {
+                        #[cfg(unix)]
                         let _ = signal_process_group(child_pid, libc::SIGKILL);
                         if let Err(error) = child.start_kill() {
                             eprintln!("sshd: child termination failed: {error}");
                         }
-                        if let Err(error) = child.wait().await {
-                            eprintln!("sshd: child wait failed: {error}");
+                        let status = child.wait().await;
+                        if matches!(end, InputEnd::Closed) {
+                            if let Err(error) = status {
+                                eprintln!("sshd: child wait failed: {error}");
+                            }
+                            return;
                         }
-                        return;
+                        // A rejected input stream must not report a successful command.
+                        (Err(io::Error::other("SSH channel input buffer exceeded")), false)
                     }
-                }
-            };
-            #[cfg(not(unix))]
-            let status = tokio::select! {
-                status = child.wait() => status,
-                _ = &mut cancelled => {
-                    let _ = child.start_kill();
-                    if let Err(error) = child.wait().await {
-                        eprintln!("sshd: child wait failed: {error}");
-                    }
-                    return;
                 }
             };
 
             let finish = async {
+                if !drain_output {
+                    pumps.abort_all();
+                }
                 while let Some(result) = pumps.join_next().await {
-                    if let Err(error) = result {
+                    if let Err(error) = result && !error.is_cancelled() {
                         eprintln!("sshd: shell output forwarding task failed: {error}");
                     }
                 }
                 send_shell_status(&handle, channel, status).await;
             };
             tokio::select! {
+                _ = &mut shutdown => {}
                 _ = &mut cancelled => {}
                 _ = finish => {}
             }
@@ -2113,6 +2099,25 @@ async fn forward_stream(
     }
 }
 
+async fn accept_direct_forward<S: AsyncRead + AsyncWrite + Unpin>(
+    channel: Channel<Msg>,
+    reply: server::ChannelOpenHandle,
+    connect: impl Future<Output = io::Result<S>>,
+    kind: &'static str,
+) {
+    let error = match tokio::time::timeout(Duration::from_secs(10), connect).await {
+        Ok(Ok(stream)) => {
+            reply.accept().await;
+            forward_stream(channel.into_stream(), stream, kind).await;
+            return;
+        }
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    eprintln!("sshd: {kind} connect: {error}");
+    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+}
+
 async fn serve_tcp_forward(
     listener: tokio::net::TcpListener,
     connected_address: String,
@@ -2220,34 +2225,15 @@ async fn serve_unix_forward(
 
 async fn pump(
     mut reader: impl AsyncRead + Unpin,
-    handle: server::Handle,
-    channel: ChannelId,
-    extended: Option<u32>,
+    mut writer: impl AsyncWrite + Unpin,
     prefix: Option<&'static [u8]>,
 ) {
-    let mut buffer = vec![0_u8; 16 * 1024];
-
-    let mut connected = match prefix {
-        Some(data) => handle.data(channel, data.to_vec()).await.is_ok(),
-        None => true,
-    };
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => {
-                if !connected {
-                    continue;
-                }
-                let data = buffer[..read].to_vec();
-                let result = if let Some(code) = extended {
-                    handle.extended_data(channel, code, data).await
-                } else {
-                    handle.data(channel, data).await
-                };
-                connected = result.is_ok();
-            }
-        }
+    if let Some(data) = prefix
+        && writer.write_all(data).await.is_err()
+    {
+        return;
     }
+    let _ = tokio::io::copy(&mut reader, &mut writer).await;
 }
 
 fn load_host_key() -> io::Result<PrivateKey> {
@@ -2598,7 +2584,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn session_environment_isolated_and_signals_reported() {
+    async fn session_environment_and_signals_survive_stalled_stdin() {
         async fn environment_reply(
             channel: &mut Channel<russh::client::Msg>,
             name: &str,
@@ -2647,7 +2633,7 @@ mod tests {
         channel
             .exec(
                 true,
-                b"printf '%s\\n' \"$LC_AXE_SESSION_TEST\"; read REPLY".as_slice(),
+                b"printf '%s\\n' \"$LC_AXE_SESSION_TEST\"; /bin/sleep 30".as_slice(),
             )
             .await
             .expect("start blocking command");
@@ -2668,25 +2654,13 @@ mod tests {
         assert_eq!(output, b"first\n");
         environment_reply(&mut channel, "LC_AXE_SESSION_TEST", "late", false).await;
         channel
-            .signal(russh::Sig::TERM)
+            .data_bytes(bytes::Bytes::from(vec![b'x'; 128 * 1024]))
             .await
-            .expect("send SSH signal");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match channel.wait().await {
-                    Some(russh::ChannelMsg::ExitSignal { signal_name, .. }) => {
-                        assert!(matches!(&signal_name, russh::Sig::TERM) || matches!(&signal_name, russh::Sig::Custom(name) if name == "TERM"));
-                        break;
-                    }
-                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => panic!("signal reported as exit status {exit_status}"),
-                    Some(_) => {}
-                    None => panic!("session closed without exit-signal"),
-                }
-            }
-        }).await.expect("SSH signal did not terminate command");
-        let mut other = client
-            .channel_open_session()
+            .expect("queue input for the command that is not reading stdin");
+
+        let mut other = tokio::time::timeout(Duration::from_secs(5), client.channel_open_session())
             .await
+            .expect("stalled stdin blocked another session channel")
             .expect("open isolated session");
         other
             .exec(
@@ -2712,6 +2686,30 @@ mod tests {
         .await
         .expect("isolated session timeout");
         assert_eq!(output, b"unset");
+        channel
+            .signal(russh::Sig::TERM)
+            .await
+            .expect("send SSH signal");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::ExitSignal { signal_name, .. }) => {
+                        assert!(
+                            matches!(&signal_name, russh::Sig::TERM)
+                                || matches!(&signal_name, russh::Sig::Custom(name) if name == "TERM")
+                        );
+                        break;
+                    }
+                    Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                        panic!("signal reported as exit status {exit_status}");
+                    }
+                    Some(_) => {}
+                    None => panic!("session closed without exit-signal"),
+                }
+            }
+        })
+        .await
+        .expect("SSH signal did not terminate command with stalled stdin");
         close_test_connection(client, server).await;
         std::fs::remove_dir_all(directory).expect("remove session fixture");
     }
