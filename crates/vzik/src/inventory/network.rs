@@ -551,6 +551,10 @@ fn socket_owners(
     coverage: &mut Coverage,
     partial: &mut bool,
 ) -> Result<HashMap<u64, Vec<Value>>, ProtocolError> {
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+
     let mut owner_map = HashMap::<u64, BTreeMap<u32, SocketOwner>>::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         *partial = true;
