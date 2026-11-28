@@ -53,7 +53,7 @@ struct NixBuildJob {
 
 type AcquiredPackages = BTreeMap<String, BTreeMap<Target, Result<PathBuf, String>>>;
 
-pub fn build(options: &BuildOptions<'_>) -> Result<BuildResult, String> {
+pub fn build(options: &BuildOptions<'_>) -> Result<(BuildResult, File), String> {
     eprintln!("axe-store: build: evaluating AXE Store package metadata");
     let packages = load_packages(options)?;
     let intended_target_count = packages
@@ -73,19 +73,14 @@ pub fn build(options: &BuildOptions<'_>) -> Result<BuildResult, String> {
 
     eprintln!("axe-store: build: loading signing key");
     let signing = load_signing_key(options.workspace)?;
-    let parent = options
-        .output
-        .parent()
-        .ok_or_else(|| "output directory has no parent".to_string())?;
+    let parent = snapshot_parent(options.output)?;
     fs::create_dir_all(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
 
-    let work = parent.join(format!(".axe-store-work-{}", std::process::id()));
-    let stage = parent.join(format!(".axe-store-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&work).map_err(|error| format!("create {}: {error}", work.display()))?;
-    fs::create_dir_all(&stage).map_err(|error| format!("create {}: {error}", stage.display()))?;
-    let cleanup = Cleanup([work.clone(), stage.clone()]);
+    let scratch = new_build_workspace(parent)
+        .map_err(|error| format!("create private staging under {}: {error}", parent.display()))?;
+    let work = scratch.path().join("work");
+    let stage = scratch.path().join("stage");
+    fs::create_dir(&stage).map_err(|error| format!("create {}: {error}", stage.display()))?;
     let package_output = PackageOutput {
         stage: &stage,
         signing: &signing,
@@ -178,27 +173,28 @@ pub fn build(options: &BuildOptions<'_>) -> Result<BuildResult, String> {
     write_index(&stage, tools, &signing, 1)?;
     sync_tree(&stage).map_err(|error| format!("sync staging tree: {error}"))?;
 
-    if options.output.exists() {
-        fs::remove_dir_all(options.output)
-            .map_err(|error| format!("replace {}: {error}", options.output.display()))?;
-    }
-    fs::rename(&stage, options.output)
+    let lock = lock_snapshot(options.output, SnapshotAccess::Write)?;
+    install_snapshot(&stage, options.output)
         .map_err(|error| format!("install {}: {error}", options.output.display()))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
+    lock.sync_all()
         .map_err(|error| format!("sync {}: {error}", parent.display()))?;
+    File::open(scratch.path())
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("sync {}: {error}", scratch.path().display()))?;
 
     eprintln!(
         "axe-store: build: snapshot installed at {}",
         options.output.display()
     );
 
-    drop(cleanup);
-    Ok(BuildResult {
-        packages: package_count,
-        targets: target_count,
-        failures,
-    })
+    Ok((
+        BuildResult {
+            packages: package_count,
+            targets: target_count,
+            failures,
+        },
+        lock,
+    ))
 }
 
 fn load_packages(options: &BuildOptions<'_>) -> Result<Vec<(String, PackageDefinition)>, String> {
@@ -748,14 +744,71 @@ fn io_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-struct Cleanup([PathBuf; 2]);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = fs::remove_dir_all(path);
-        }
+fn new_build_workspace(parent: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".axe-store-build-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
+    builder.tempdir_in(parent)
+}
+
+fn snapshot_parent(output: &Path) -> Result<&Path, String> {
+    let parent = output
+        .parent()
+        .ok_or_else(|| format!("snapshot {} has no parent", output.display()))?;
+    Ok(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+}
+
+pub enum SnapshotAccess {
+    Read,
+    Write,
+}
+
+pub fn lock_snapshot(output: &Path, access: SnapshotAccess) -> Result<File, String> {
+    // Lock the parent inode, which survives exchanges and read-only container mounts.
+    let parent = snapshot_parent(output)?;
+    let directory =
+        File::open(parent).map_err(|error| format!("open {}: {error}", parent.display()))?;
+    match access {
+        SnapshotAccess::Read => directory.lock_shared(),
+        SnapshotAccess::Write => directory.lock(),
+    }
+    .map_err(|error| format!("lock {}: {error}", parent.display()))?;
+    Ok(directory)
+}
+
+fn install_snapshot(stage: &Path, output: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(output) {
+        Ok(current) if current.is_dir() => exchange_directories(stage, output),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "snapshot path is not a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(stage, output),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn exchange_directories(stage: &Path, output: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, stage, CWD, output, RenameFlags::EXCHANGE)?;
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn exchange_directories(_stage: &Path, _output: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic directory exchange is not available on this platform",
+    ))
 }
 
 #[cfg(all(test, unix))]
@@ -763,6 +816,45 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn stage_exchange_preserves_previous_output_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("dist");
+        let first = new_build_workspace(root.path()).unwrap();
+        let second = new_build_workspace(root.path()).unwrap();
+        assert_ne!(first.path(), second.path());
+        for scratch in [&first, &second] {
+            let mode = scratch.path().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+
+        let original = first.path().join("stage");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("Index"), "old").unwrap();
+        let lock = lock_snapshot(&output, SnapshotAccess::Write).unwrap();
+        install_snapshot(&original, &output).unwrap();
+        assert_eq!(fs::read(output.join("Index")).unwrap(), b"old");
+        drop(lock);
+
+        let newer = second.path().join("stage");
+        let reader = lock_snapshot(&output, SnapshotAccess::Read).unwrap();
+        let writer = File::open(root.path()).unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(reader);
+        writer.try_lock().unwrap();
+        assert!(install_snapshot(&newer, &output).is_err());
+        assert_eq!(fs::read(output.join("Index")).unwrap(), b"old");
+        fs::create_dir(&newer).unwrap();
+        fs::write(newer.join("Index"), "new").unwrap();
+        install_snapshot(&newer, &output).unwrap();
+        assert_eq!(fs::read(output.join("Index")).unwrap(), b"new");
+        assert_eq!(fs::read(newer.join("Index")).unwrap(), b"old");
+    }
 
     #[test]
     fn staged_index_binds_exact_signed_manifest_bytes() {

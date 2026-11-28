@@ -6,8 +6,7 @@ target/
 /dist/
 /draft/
 /store/dist/
-/store/.axe-store-stage*/
-/store/.axe-store-work*/
+/store/.axe-store-build-*
 *.tar
 /web/public/
 /web/.hugo_build.lock

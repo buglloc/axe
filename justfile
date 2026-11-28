@@ -247,7 +247,7 @@ store-build-remote:
     AXE_STORE_REMOTE=1 just store-build
 
 store-publish: store-image
-    ${CONTAINER_RUNTIME:-podman} run --rm --init --network=host -v "{{edition_root}}/config:/workspace/config:ro" -v "{{store_output}}/dist:/workspace/store/dist:ro" -v "{{edition_root}}/keys/store:/workspace/keys/store:ro" -v "{{edition_root}}/store/trusted:/workspace/store/trusted:ro" {{store_image}} publish
+    ${CONTAINER_RUNTIME:-podman} run --rm --init --network=host -v "{{edition_root}}/config:/workspace/config:ro" -v "{{store_output}}:/output:ro" -v "{{edition_root}}/keys/store:/workspace/keys/store:ro" -v "{{edition_root}}/store/trusted:/workspace/store/trusted:ro" {{store_image}} publish --input /output/dist
 
 [positional-arguments]
 store-diagnose-upload *args: store-image

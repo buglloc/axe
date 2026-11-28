@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use axe_artifact::Target;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use build_pipeline::{BuildOptions, build};
+use build_pipeline::{BuildOptions, SnapshotAccess, build, lock_snapshot};
 use publish::{Backend, DiagnoseUploadOptions, PublishOptions, diagnose_upload, publish};
 use release::{AssetReleaseOptions, ReleaseOptions, ReleasePhase, release, release_asset};
 
@@ -218,8 +218,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
         },
-        Command::Build(args) => run_build(&workspace, &args)?,
+        Command::Build(args) => {
+            run_build(&workspace, &args)?;
+        }
         Command::Publish(args) => {
+            let _lock = lock_snapshot(&args.input, SnapshotAccess::Read)?;
             let generation = run_publish(&workspace, &cli.config, &args)?;
             println!("published Index generation {generation}");
         }
@@ -293,7 +296,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("published bootstrap asset {}", args.immutable_key);
         }
         Command::Sync(args) => {
-            run_build(&workspace, &args.build)?;
+            let _lock = run_build(&workspace, &args.build)?;
             let publish_args = PublishArgs {
                 input: args.build.output,
                 backend: args.backend,
@@ -307,8 +310,8 @@ fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn run_build(workspace: &Path, args: &BuildArgs) -> Result<(), String> {
-    let result = build(&BuildOptions {
+fn run_build(workspace: &Path, args: &BuildArgs) -> Result<std::fs::File, String> {
+    let (result, lock) = build(&BuildOptions {
         workspace,
         flake: &args.flake,
         package: args.package.as_deref(),
@@ -321,7 +324,7 @@ fn run_build(workspace: &Path, args: &BuildArgs) -> Result<(), String> {
         result.targets,
         result.failures.len()
     );
-    Ok(())
+    Ok(lock)
 }
 
 fn run_publish(workspace: &Path, config: &Path, args: &PublishArgs) -> Result<u64, String> {

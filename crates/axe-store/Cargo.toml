@@ -23,8 +23,12 @@ rusty-s3.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
+tempfile = "3"
 ureq.workspace = true
 zstd.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 testcontainers = { version = "0.28", features = ["blocking"] }
