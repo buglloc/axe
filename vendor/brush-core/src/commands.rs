@@ -335,6 +335,7 @@ pub(crate) async fn on_preexecute(
 
     // Fire the DEBUG trap if one is registered.
     if cmd.shell.traps().handles(traps::TrapSignal::Debug) {
+        cmd.params.report_background_pid(None);
         let _ = cmd
             .shell
             .invoke_trap_handler(traps::TrapSignal::Debug, &cmd.params)
@@ -504,8 +505,9 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         self,
         builtin: builtins::Registration<SE>,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        let spawns_process = builtin.spawns_process();
         match self.shell {
-            ShellForCommand::OwnedShell { target, .. } => {
+            ShellForCommand::OwnedShell { target, .. } if !spawns_process => {
                 Ok(Self::execute_via_builtin_in_owned_shell(
                     *target,
                     self.params,
@@ -515,8 +517,11 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
                 )
                 .await)
             }
-            ShellForCommand::ParentShell(..) => {
-                self.execute_via_builtin_in_parent_shell(builtin).await
+            _ => {
+                if !spawns_process {
+                    self.params.report_background_pid(None);
+                }
+                self.start_builtin(builtin).await
             }
         }
     }
@@ -525,11 +530,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // future of every simple command, not just this rare case.
     fn execute_via_builtin_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         builtin: builtins::Registration<SE>,
         command_name: String,
         args: Vec<CommandArg>,
     ) -> impl Future<Output = ExecutionSpawnResult> + use<SE> {
+        params.clear_background_pid_reporter();
         let last_arg = Self::take_last_arg(&args);
         // Builtins may block (e.g., reading input), so keep them from holding up the
         // rest of the pipeline.
@@ -541,7 +547,11 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             let stderr = params.try_stderr(&shell);
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
-            let result = execute_builtin_command(&builtin, cmd_context, args).await;
+            let result = async {
+                let started = execute_builtin_command(&builtin, cmd_context, None, args).await?;
+                Ok(started.wait().await?.into())
+            }
+            .await;
             let result = shell.end_subshell(result, || stderr);
 
             // Update $_ after command execution.
@@ -553,7 +563,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         async move { ExecutionSpawnResult::StartedTask(task.await) }
     }
 
-    async fn execute_via_builtin_in_parent_shell(
+    async fn start_builtin(
         self,
         builtin: builtins::Registration<SE>,
     ) -> Result<ExecutionSpawnResult, error::Error> {
@@ -562,14 +572,13 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
-        let result = execute_builtin_command(&builtin, cmd_context, self.args).await;
+        let result = execute_builtin_command(&builtin, cmd_context, self.process_group_id, self.args)
+            .await;
 
         // Update $_ after command execution.
         shell.update_last_arg_variable(last_arg);
 
-        let result = result?;
-
-        Ok(result.into())
+        result
     }
 
     async fn execute_via_function(
@@ -611,11 +620,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // case never arises there.
     fn execute_via_function_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         func_registration: functions::Registration,
         command_name: String,
         args: Vec<CommandArg>,
     ) -> impl Future<Output = ExecutionSpawnResult> + use<SE> {
+        params.clear_background_pid_reporter();
         let last_arg = Self::take_last_arg(&args);
         let spawner = shell.task_spawner().clone();
         let task = spawner.spawn_blocking(async move {
@@ -654,6 +664,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         self,
         func_registration: functions::Registration,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        self.params.report_background_pid(None);
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
@@ -768,10 +779,7 @@ pub(crate) fn execute_external_command(
     );
 
     match context.shell.process_launcher().spawn(request) {
-        Ok(child) => {
-            context.params.report_background_pid(child.pid());
-            Ok(ExecutionSpawnResult::StartedProcess(child))
-        }
+        Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
         Err(spawn_err) => {
             if context.shell.options().interactive {
                 sys::terminal::move_self_to_foreground()?;
@@ -801,18 +809,19 @@ fn spawn_error(
 async fn execute_builtin_command<SE: extensions::ShellExtensions>(
     builtin: &builtins::Registration<SE>,
     context: ExecutionContext<'_, SE>,
+    process_group_id: Option<i32>,
     args: Vec<CommandArg>,
-) -> Result<ExecutionResult, error::Error> {
+) -> Result<ExecutionSpawnResult, error::Error> {
     // In POSIX mode, special builtins that return errors are to be treated as fatal.
     let mark_errors_fatal = builtin.is_special() && context.shell.options().posix_mode;
 
-    match builtin.execute(context, args).await {
+    match builtin.start(context, process_group_id, args).await {
         Ok(result) => Ok(result),
         Err(e) => {
             // Broken pipe errors should silently return the appropriate exit code
             if let Some(io_err) = e.as_io_error() {
                 if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return Ok(ExecutionExitCode::from(io_err).into());
+                    return Ok(ExecutionResult::from(ExecutionExitCode::from(io_err)).into());
                 }
             }
 
@@ -875,6 +884,7 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     params: &ExecutionParameters,
     s: String,
 ) -> Result<String, error::Error> {
+    params.report_background_pid(None);
     // Instantiate a subshell to run the command in.
     let mut subshell = shell.clone();
 
@@ -887,6 +897,7 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     // Get our own set of parameters we can customize and use.
     let mut params = params.clone();
     params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+    params.clear_background_pid_reporter();
 
     // Set up pipe so we can read the output.
     let (reader, writer) = sys::pipes::pipe()?;

@@ -23,6 +23,7 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
+    next_job_id: usize,
     /// PID reported for the most recently launched asynchronous job.
     last_background_pid: Option<sys::process::ProcessId>,
     /// Job ID used when an asynchronous list has no separate operating-system process.
@@ -75,15 +76,11 @@ impl JobTask {
 
     /// Polls the task for completion. Returns `Some(result)` if the task has completed,
     /// or `None` if it is still running. The result is the execution result of the task.
-    /// Behaves in a best-effort manner; if an internal error occurs during polling,
-    /// it will return `None`.
+    /// Failed tasks are complete and must not be polled again.
     fn poll(&mut self) -> Option<Result<ExecutionResult, error::Error>> {
         match self {
             Self::External(process) => process.poll(),
-            Self::Internal(handle) => {
-                let checkable_handle = handle;
-                checkable_handle.now_or_never().and_then(|r| r.ok())
-            }
+            Self::Internal(handle) => handle.now_or_never().map(|result| result?),
         }
     }
 }
@@ -112,8 +109,8 @@ impl JobManager {
             }
         }
 
-        let id = self.jobs.len() + 1;
-        job.id = id;
+        self.next_job_id += 1;
+        job.id = self.next_job_id;
         job.annotation = JobAnnotation::Current;
         self.jobs.push(job);
 
@@ -122,9 +119,18 @@ impl JobManager {
     }
     /// Adds an asynchronous job and records the identifier exposed through `$!`.
     pub(crate) fn add_as_current_background(&mut self, job: Job) -> &Job {
-        self.last_background_pid = job.representative_pid();
-        self.last_background_job_id = Some(self.jobs.len() + 1);
+        self.last_background_pid = None;
+        self.last_background_job_id = Some(self.next_job_id + 1);
         self.add_as_current(job)
+    }
+
+    pub(crate) fn set_background_pid(&mut self, pid: Option<sys::process::ProcessId>) {
+        if let Some(job) = self.jobs.last_mut()
+            && Some(job.id) == self.last_background_job_id
+        {
+            job.representative_pid = pid;
+            self.last_background_pid = pid;
+        }
     }
 
     /// Returns the PID of the most recently launched asynchronous job.
@@ -371,15 +377,6 @@ impl Job {
             state,
         }
     }
-    /// Associates an externally spawned process with an internally managed job.
-    pub(crate) const fn with_representative_pid(
-        mut self,
-        pid: Option<sys::process::ProcessId>,
-    ) -> Self {
-        self.representative_pid = pid;
-        self
-    }
-
 
     /// Returns a pid-style string for the job.
     pub fn to_pid_style_string(&self) -> String {

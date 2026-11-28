@@ -14,10 +14,9 @@ impl Drop for Scratch {
 }
 
 fn run_shell(label: &str, script: &str) -> Output {
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("axe-shell-{label}-{}", std::process::id())),
-    );
-    fs::create_dir(&scratch.0).expect("create scratch directory");
+    let scratch = std::env::temp_dir().join(format!("axe-shell-{label}-{}", std::process::id()));
+    fs::create_dir(&scratch).expect("create scratch directory");
+    let scratch = Scratch(scratch);
     let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
         .env_clear()
         .env("PATH", "/nonexistent")
@@ -52,7 +51,7 @@ fn blocking_read_allows_process_substitution_to_finish_external_commands() {
     let output = run_shell(
         "read-process-substitution",
         r#"
-        read -r value < <(/bin/true; printf 'ok\n')
+        read -r value < <(/bin/sh -c :; printf 'ok\n')
         printf '%s\n' "$value"
         "#,
     );
@@ -69,7 +68,7 @@ fn blocking_read_coproc_exchange_observes_input_eof() {
         coproc {
             read -r name
             while read -r extra; do :; done
-            /bin/true
+            /bin/sh -c :
             printf 'answer:%s\n' "$name"
         }
         from=${COPROC[0]} to=${COPROC[1]}
@@ -116,4 +115,58 @@ fn wait_does_not_join_process_substitution_with_an_open_writer() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.stdout, b"still open\n");
+}
+
+#[test]
+fn background_fifo_redirection_does_not_delay_its_writer() {
+    let output = run_shell(
+        "background-fifo",
+        r#"
+        mkfifo queue || exit
+        cat <queue >out &
+        reader=$!
+        printf 'token\n' >queue
+        wait "$reader" || exit
+        cat out
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"token\n");
+}
+
+#[test]
+fn background_pipeline_publishes_the_last_pid_and_pending_status() {
+    let output = run_shell(
+        "background-pipeline-pid",
+        r#"
+        false
+        /bin/sh -c 'exit 9' | /bin/sh -c 'printf "%s\n" "$$" >right.pid; exit 7' &
+        launched=$? pid=$!
+        wait "$pid"
+        status=$?
+        read -r actual <right.pid
+        test "$pid" = "$actual" || exit 99
+        printf 'launch=%s wait=%s\n' "$launched" "$status"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"launch=0 wait=7\n");
+}
+
+#[test]
+fn coprocess_pid_is_the_waitable_background_identifier() {
+    let output = run_shell(
+        "coproc-wait-status",
+        r#"
+        coproc WORK { exit 7; }
+        test -n "$WORK_PID" && test "$WORK_PID" = "$!" || exit 99
+        wait "$WORK_PID"
+        printf '%s\n' "$?"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"7\n");
 }

@@ -403,6 +403,14 @@ impl<SE: ShellExtensions> Builtin<SE> for BundledBuiltin {
         self,
         context: ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
+        Ok(self.start(context, None).await?.wait().await?.into())
+    }
+
+    async fn start(
+        self,
+        context: ExecutionContext<'_, SE>,
+        process_group_id: Option<i32>,
+    ) -> Result<brush_core::ExecutionSpawnResult, Self::Error> {
         let callback = REGISTRY
             .get()
             .and_then(|registry| registry.get(&context.command_name))
@@ -411,8 +419,8 @@ impl<SE: ShellExtensions> Builtin<SE> for BundledBuiltin {
                 ShellExecution::Spawn => None,
             });
         match callback {
-            Some(callback) => Ok(in_process_execute(context, self.args, callback)),
-            None => shim_execute(context, self.args).await,
+            Some(callback) => Ok(in_process_execute(context, self.args, callback).into()),
+            None => shim_execute(context, self.args, process_group_id).await,
         }
     }
 }
@@ -420,13 +428,14 @@ impl<SE: ShellExtensions> Builtin<SE> for BundledBuiltin {
 async fn shim_execute<SE: ShellExtensions>(
     context: ExecutionContext<'_, SE>,
     args: Vec<CommandArg>,
-) -> Result<brush_core::ExecutionResult, brush_core::Error> {
+    process_group_id: Option<i32>,
+) -> Result<brush_core::ExecutionSpawnResult, brush_core::Error> {
     let Some(executable) = self_exe() else {
         let _ = writeln!(
             context.stderr(),
             "brush: cannot determine how to launch running executable"
         );
-        return Ok(ExecutionExitCode::CannotExecute.into());
+        return Ok(brush_core::ExecutionResult::from(ExecutionExitCode::CannotExecute).into());
     };
     let exe_path = executable
         .path()
@@ -443,8 +452,6 @@ async fn shim_execute<SE: ShellExtensions>(
     child_args.push(CommandArg::String(bundled_name.clone()));
     child_args.extend(args);
 
-    // TODO(bundled): Carry the pipeline's process-group ID through ExecutionContext
-    // so this child can join the same group as its neighboring stages.
     let mut cmd = commands::SimpleCommand::new(
         commands::ShellForCommand::ParentShell(context.shell),
         context.params,
@@ -452,6 +459,7 @@ async fn shim_execute<SE: ShellExtensions>(
         child_args,
     );
     cmd.use_functions = false;
+    cmd.process_group_id = process_group_id;
     // uutils reads the process's argv[0] for diagnostic prefixes.
     cmd.argv0 = Some(bundled_name.clone());
     #[cfg(target_os = "linux")]
@@ -462,7 +470,7 @@ async fn shim_execute<SE: ShellExtensions>(
         };
     }
 
-    let spawn_result = match cmd.execute().await {
+    match cmd.execute().await {
         Ok(result) => {
             let mut observation = BUNDLED_LAUNCH
                 .lock()
@@ -470,7 +478,7 @@ async fn shim_execute<SE: ShellExtensions>(
             if observation.last_failure.is_some() {
                 observation.later_bundled_launch_succeeded = true;
             }
-            result
+            Ok(result)
         }
         Err(error) => {
             let failure = bundled_launch_failure(&bundled_name, &error);
@@ -479,11 +487,9 @@ async fn shim_execute<SE: ShellExtensions>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             observation.last_failure = Some(failure);
             observation.later_bundled_launch_succeeded = false;
-            return Err(error);
+            Err(error)
         }
-    };
-    let wait_result = spawn_result.wait().await?;
-    Ok(wait_result.into())
+    }
 }
 
 fn bundled_launch_failure(command: &str, error: &brush_core::Error) -> BundledLaunchFailure {
@@ -589,9 +595,14 @@ pub fn register_commands<SE: ShellExtensions>(shell: &mut brush_core::Shell<SE>)
     let Some(registry) = REGISTRY.get() else {
         return;
     };
-    for name in registry.keys() {
+    for (name, command) in registry {
+        let registration = Registration::of::<BundledBuiltin>();
+        let registration = match command.shell_execution {
+            ShellExecution::Builtin(_) => registration,
+            ShellExecution::Spawn => registration.spawning(),
+        };
         shell
             .builtins_mut()
-            .register_if_absent(name.clone(), Registration::of::<BundledBuiltin>());
+            .register_if_absent(name.clone(), registration);
     }
 }

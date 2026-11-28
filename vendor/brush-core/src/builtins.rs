@@ -102,14 +102,27 @@ pub trait Builtin<SE: extensions::ShellExtensions>: ParseArgs + 'static {
         self,
         context: commands::ExecutionContext<'_, SE>,
     ) -> impl Future<Output = Result<results::ExecutionResult, Self::Error>> + Send;
+
+    /// Starts the builtin, returning its child process when it delegates
+    /// execution to an external command.
+    ///
+    /// `process_group_id` is the existing pipeline group to join, if any.
+    fn start(
+        self,
+        context: commands::ExecutionContext<'_, SE>,
+        _process_group_id: Option<i32>,
+    ) -> impl Future<Output = Result<results::ExecutionSpawnResult, Self::Error>> + Send {
+        async move { self.execute(context).await.map(Into::into) }
+    }
 }
 
 /// How a [`Registration`] runs its builtin: parses and runs one invocation,
 /// whose arguments start with the name it was invoked under.
 type ExecuteFn<SE> = for<'a> fn(
     commands::ExecutionContext<'a, SE>,
+    Option<i32>,
     Vec<CommandArg>,
-) -> BoxFuture<'a, Result<results::ExecutionResult, error::Error>>;
+) -> BoxFuture<'a, Result<results::ExecutionSpawnResult, error::Error>>;
 
 /// How a [`Registration`] gets its builtin's help; see [`ParseArgs::content`].
 type ContentFn = fn(&str, ContentType, &ContentOptions) -> Result<String, error::Error>;
@@ -117,17 +130,19 @@ type ContentFn = fn(&str, ContentType, &ContentOptions) -> Result<String, error:
 /// The [`ExecuteFn`] for the builtin `B`.
 fn execute_boxed<SE: extensions::ShellExtensions, B: Builtin<SE>>(
     context: commands::ExecutionContext<'_, SE>,
+    process_group_id: Option<i32>,
     args: Vec<CommandArg>,
-) -> BoxFuture<'_, Result<results::ExecutionResult, error::Error>> {
-    Box::pin(invoke::<SE, B>(context, args))
+) -> BoxFuture<'_, Result<results::ExecutionSpawnResult, error::Error>> {
+    Box::pin(invoke::<SE, B>(context, process_group_id, args))
 }
 
 /// Parses and runs one invocation of the builtin `B`. `args` starts with the
 /// name it was invoked under.
 async fn invoke<SE: extensions::ShellExtensions, B: Builtin<SE>>(
     context: commands::ExecutionContext<'_, SE>,
+    process_group_id: Option<i32>,
     args: Vec<CommandArg>,
-) -> Result<results::ExecutionResult, error::Error> {
+) -> Result<results::ExecutionSpawnResult, error::Error> {
     let mut args = args.into_iter();
     let name = args
         .next()
@@ -141,12 +156,12 @@ async fn invoke<SE: extensions::ShellExtensions, B: Builtin<SE>>(
             } else {
                 writeln!(context.stderr(), "{usage}")
             };
-            return Ok(results::ExecutionExitCode::InvalidUsage.into());
+            return Ok(results::ExecutionResult::from(results::ExecutionExitCode::InvalidUsage).into());
         }
     };
 
     builtin
-        .execute(context)
+        .start(context, process_group_id)
         .await
         .map_err(|e| error::ErrorKind::BuiltinError(Box::new(e), name).into())
 }
@@ -169,6 +184,8 @@ pub struct Registration<SE: extensions::ShellExtensions> {
     /// The builtin's role in declarations; kept here, as the shell asks for it
     /// while expanding a command's arguments.
     declaration_role: DeclarationRole,
+
+    spawns_process: bool,
 }
 
 impl<SE: extensions::ShellExtensions> Registration<SE> {
@@ -181,6 +198,7 @@ impl<SE: extensions::ShellExtensions> Registration<SE> {
             enabled: true,
             special_builtin: false,
             declaration_role: B::DECLARATION_ROLE,
+            spawns_process: false,
         }
     }
 
@@ -191,6 +209,19 @@ impl<SE: extensions::ShellExtensions> Registration<SE> {
             special_builtin: true,
             ..self
         }
+    }
+
+    /// Marks a builtin whose `start` returns without running its child to completion.
+    #[must_use]
+    pub const fn spawning(self) -> Self {
+        Self {
+            spawns_process: true,
+            ..self
+        }
+    }
+
+    pub(crate) const fn spawns_process(&self) -> bool {
+        self.spawns_process
     }
 
     /// Runs the builtin.
@@ -204,7 +235,17 @@ impl<SE: extensions::ShellExtensions> Registration<SE> {
         context: commands::ExecutionContext<'a, SE>,
         args: Vec<commands::CommandArg>,
     ) -> BoxFuture<'a, Result<results::ExecutionResult, error::Error>> {
-        (self.execute)(context, args)
+        let spawned = self.start(context, None, args);
+        Box::pin(async move { Ok(spawned.await?.wait().await?.into()) })
+    }
+
+    pub(crate) fn start<'a>(
+        &self,
+        context: commands::ExecutionContext<'a, SE>,
+        process_group_id: Option<i32>,
+        args: Vec<commands::CommandArg>,
+    ) -> BoxFuture<'a, Result<results::ExecutionSpawnResult, error::Error>> {
+        (self.execute)(context, process_group_id, args)
     }
 
     /// Returns the builtin's help content of the given type.

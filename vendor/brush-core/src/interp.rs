@@ -55,6 +55,10 @@ impl ExecutionParameters {
         }
     }
 
+    pub(crate) fn clear_background_pid_reporter(&mut self) {
+        self.background_pid_sender = None;
+    }
+
     /// Returns the standard input file; usable with `write!` et al.
     ///
     /// # Arguments
@@ -271,20 +275,20 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
-                let job = spawn_async_ao_list_in_task(ao_list, shell, params).await;
-                let job_formatted = job.to_pid_style_string();
-
-                if shell.options().interactive && !shell.is_subshell() {
-                    writeln!(params.stderr(shell), "{job_formatted}")?;
+                spawn_async_ao_list_in_task(ao_list, shell, params).await;
+                if shell.options().interactive
+                    && !shell.is_subshell()
+                    && let Some(job) = shell.jobs().current_job()
+                {
+                    writeln!(params.stderr(shell), "{}", job.to_pid_style_string())?;
                 }
 
                 result = ExecutionResult::success();
             } else {
                 result = ao_list.execute(shell, params).await?;
-
-                // Update status
-                shell.set_last_exit_status(result.exit_code.into());
             }
+
+            shell.set_last_exit_status(result.exit_code.into());
 
             if !result.is_normal_flow() {
                 break;
@@ -313,48 +317,50 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
     })
 }
 
-async fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
+async fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
-    shell: &'a mut Shell<SE>,
+    shell: &mut Shell<SE>,
     params: &ExecutionParameters,
-) -> &'a jobs::Job {
-    // Clone the inputs.
-    let mut cloned_shell = shell.clone();
-    let mut cloned_params = params.clone();
-    let cloned_ao_list = ao_list.clone();
-
-    // Mark the child shell as not interactive; we don't want it messing with the terminal too much.
-    cloned_shell.options_mut().interactive = false;
-
-    // Redirect stdin to null, per spec.
+) {
+    let mut child = shell.clone();
+    child.options_mut().interactive = false;
+    let mut child_params = params.clone();
+    child_params.clear_background_pid_reporter();
     if let Ok(null) = openfiles::null() {
-        cloned_params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
+        child_params.set_fd(OpenFiles::STDIN_FD, null);
     }
 
-    // Wait until the child has spawned its first pipeline before exposing the job. This makes `$!`
-    // deterministic instead of racing expansion in the parent shell.
-    let (pid_sender, pid_receiver) = tokio::sync::oneshot::channel();
-    cloned_params.background_pid_sender = Some(Arc::new(Mutex::new(Some(pid_sender))));
-
-    // The job runs in a shell of its own, so only its status leaves it.
-    let join_handle = shell.task_spawner().spawn(async move {
-        let result = cloned_ao_list
-            .execute(&mut cloned_shell, &cloned_params)
-            .await;
-        Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
+    // Only a single pipeline can represent the whole job with a child PID.
+    // If setup can block, the worker releases the parent to use the job spec.
+    let receiver = ao_list.additional.is_empty().then(|| {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        child_params.background_pid_sender = Some(Arc::new(Mutex::new(Some(sender))));
+        receiver
     });
-    let representative_pid = pid_receiver.await.unwrap_or(None);
 
-    shell
-        .jobs_mut()
-        .add_as_current_background(
-            jobs::Job::new(
-                [jobs::JobTask::Internal(join_handle)],
-                ao_list.to_string(),
-                jobs::JobState::Running,
-            )
-            .with_representative_pid(representative_pid),
-        )
+    let task = spawn_background_job(child, ao_list.clone(), child_params).await;
+    shell.jobs_mut().add_as_current_background(jobs::Job::new(
+        [jobs::JobTask::Internal(task)],
+        ao_list.to_string(),
+        jobs::JobState::Running,
+    ));
+    if let Some(receiver) = receiver {
+        let pid = receiver.await.unwrap_or(None);
+        shell.jobs_mut().set_background_pid(pid);
+    }
+}
+
+fn spawn_background_job<SE: extensions::ShellExtensions>(
+    mut shell: Shell<SE>,
+    ao_list: ast::AndOrList,
+    params: ExecutionParameters,
+) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
+    let spawner = shell.task_spawner().clone();
+    spawner.spawn_blocking(async move {
+        let result = ao_list.execute(&mut shell, &params).await;
+        params.report_background_pid(None);
+        Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
+    })
 }
 
 #[async_trait::async_trait]
@@ -437,16 +443,10 @@ impl Execute for ast::Pipeline {
         // Spawn all the processes required for the pipeline, connecting outputs/inputs with pipes
         // as needed.
         let spawn_results = spawn_pipeline_processes(self, shell, &params).await?;
-        params.report_background_pid(
-            spawn_results
-                .iter()
-                .rev()
-                .find_map(|result| match result {
-                    ExecutionSpawnResult::StartedProcess(child) => child.pid(),
-                    _ => None,
-                }),
-        );
-
+        params.report_background_pid(match spawn_results.back() {
+            Some(ExecutionSpawnResult::StartedProcess(child)) => child.pid(),
+            _ => None,
+        });
 
         // Wait for the processes. This also has a side effect of updating pipeline status.
         let mut result =
@@ -734,10 +734,12 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                     // An owned shell is a discarded clone, so this stage can run asynchronously.
                     // That lets the pipeline start readers before writers fill the pipe.
                     commands::ShellForCommand::OwnedShell { target, .. } => {
+                        params.clear_background_pid_reporter();
                         let task = spawn_compound_in_subshell(*target, compound.clone(), params);
                         Ok(ExecutionSpawnResult::StartedTask(task.await))
                     }
                     commands::ShellForCommand::ParentShell(shell) => {
+                        params.report_background_pid(None);
                         Ok(compound.execute(shell, &params).await?.into())
                     }
                 }
@@ -838,6 +840,8 @@ impl Execute for ast::CoprocessCommand {
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
+        child_params.clear_background_pid_reporter();
+        child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
         child_params
             .open_files
             .set_fd(OpenFiles::STDIN_FD, stdin_reader.into());
@@ -847,12 +851,12 @@ impl Execute for ast::CoprocessCommand {
 
         let join_handle = spawn_coprocess(child_shell, self.body.clone(), child_params).await;
 
-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+        let job = shell.jobs_mut().add_as_current_background(jobs::Job::new(
             [jobs::JobTask::Internal(join_handle)],
             format!("coproc {name}"),
             jobs::JobState::Running,
         ));
-        let job_id = job.id;
+        let job_spec = format!("%{}", job.id);
 
         // Fill out the fd variable.
         let arr_value = ShellValue::from(vec![stdout_fd.to_string(), stdin_fd.to_string()]);
@@ -860,11 +864,11 @@ impl Execute for ast::CoprocessCommand {
             .env_mut()
             .set_global(name.clone(), ShellVariable::new(arr_value))?;
 
-        // Set the job ID for the coprocess in a separate variable with the _PID suffix.
+        // A coprocess task has a waitable job spec rather than its own PID.
         let pid_name = format!("{name}_PID");
         shell
             .env_mut()
-            .set_global(pid_name, ShellVariable::new(job_id.to_string()))?;
+            .set_global(pid_name, ShellVariable::new(job_spec))?;
 
         Ok(ExecutionResult::success())
     }
@@ -872,7 +876,7 @@ impl Execute for ast::CoprocessCommand {
 
 fn spawn_coprocess<SE: extensions::ShellExtensions>(
     mut shell: Shell<SE>,
-    body: ast::Command,
+    body: Box<ast::Command>,
     params: ExecutionParameters,
 ) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
     let spawner = shell.task_spawner().clone();
@@ -1490,6 +1494,7 @@ async fn execute_command(
     }
 
     if shell.options().print_commands_and_arguments {
+        params.report_background_pid(None);
         shell
             .trace_command(
                 &params,
@@ -1895,6 +1900,7 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
+                    params.report_background_pid(None);
                     let opened_file = shell
                         .open_file(&options, &expanded_file_path, params)
                         .map_err(|err| {
@@ -2062,6 +2068,7 @@ fn setup_redirect_output_and_error_to(
         .truncate(!append)
         .append(append);
 
+    params.report_background_pid(None);
     let stdout_file = shell
         .open_file(&file_options, &abs_file_path, params)
         .map_err(|err| {
@@ -2113,7 +2120,7 @@ fn spawn_process_substitution<SE: extensions::ShellExtensions>(
     // Set up execution parameters for the child execution.
     let mut child_params = params.clone();
     child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
-    child_params.background_pid_sender = None;
+    child_params.clear_background_pid_reporter();
 
     // Set up pipe so we can connect to the command.
     let (reader, writer) = sys::pipes::pipe()?;
