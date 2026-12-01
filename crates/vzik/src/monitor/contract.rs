@@ -27,16 +27,27 @@ pub(super) fn parse_class(value: &str) -> Option<Class> {
 
 #[derive(Default)]
 pub(super) struct DropCounts {
-    counts: HashMap<(Class, String), u64>,
+    counts: Mutex<HashMap<(Class, String), u64>>,
+}
+
+impl DropCounts {
+    fn record(&self, class: Class, provider: String) {
+        let mut counts = self.counts.lock().expect("drop counter lock");
+        *counts.entry((class, provider)).or_default() += 1;
+    }
+
+    pub(super) fn take(&self) -> HashMap<(Class, String), u64> {
+        std::mem::take(&mut *self.counts.lock().expect("drop counter lock"))
+    }
 }
 
 pub(super) struct Queue {
     sender: SyncSender<QueuedRecord>,
-    dropped: Arc<Mutex<DropCounts>>,
+    dropped: Arc<DropCounts>,
 }
 
 impl Queue {
-    pub(super) fn new(sender: SyncSender<QueuedRecord>, dropped: Arc<Mutex<DropCounts>>) -> Self {
+    pub(super) fn new(sender: SyncSender<QueuedRecord>, dropped: Arc<DropCounts>) -> Self {
         Self { sender, dropped }
     }
 
@@ -50,22 +61,12 @@ impl Queue {
             Ok(()) => true,
             Err(TrySendError::Full(record)) => {
                 if let Some(class) = record.class {
-                    let mut dropped = self.dropped.lock().expect("drop counter lock");
-                    *dropped.counts.entry((class, record.provider)).or_default() += 1;
+                    self.dropped.record(class, record.provider);
                 }
                 false
             }
             Err(TrySendError::Disconnected(_)) => false,
         }
-    }
-
-    pub(super) fn take_dropped(&self) -> Vec<(Class, String, u64)> {
-        let mut dropped = self.dropped.lock().expect("drop counter lock");
-        let counts = std::mem::take(&mut dropped.counts);
-        counts
-            .into_iter()
-            .map(|((class, provider), count)| (class, provider, count))
-            .collect()
     }
 }
 

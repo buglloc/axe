@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -177,6 +177,41 @@ impl<'a, W: Write> Output<'a, W> {
     }
 }
 
+struct Coordinator {
+    receiver: mpsc::Receiver<QueuedRecord>,
+    dropped: Arc<DropCounts>,
+    stop: Arc<AtomicBool>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Coordinator {
+    fn new(full: bool) -> (Self, SourceContext) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let dropped = Arc::new(DropCounts::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Queue::new(sender, Arc::clone(&dropped)));
+        let context = SourceContext::new(queue, Arc::clone(&stop), full);
+        (
+            Self {
+                receiver,
+                dropped,
+                stop,
+                workers: Vec::new(),
+            },
+            context,
+        )
+    }
+
+    fn spawn(
+        &mut self,
+        context: &SourceContext,
+        worker: impl FnOnce(SourceContext) + Send + 'static,
+    ) {
+        let context = context.clone();
+        self.workers.push(thread::spawn(move || worker(context)));
+    }
+}
+
 pub fn run(
     options: MonitorOptions,
     writer: &mut impl Write,
@@ -187,17 +222,12 @@ pub fn run(
     let files_enabled = selected.contains(&Class::Files);
     let sockets_enabled = selected.contains(&Class::Sockets);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-    let queue = Arc::new(Queue::new(
-        sender,
-        Arc::new(Mutex::new(DropCounts::default())),
-    ));
+    let (mut coordinator, context) = Coordinator::new(options.full);
     let mut output = Output::new(writer);
     let mut stats = HashMap::new();
 
     let process = if process_enabled {
-        process::prepare_process(&options, &queue)
+        process::prepare_process(&options, &context.queue)
     } else {
         None
     };
@@ -342,36 +372,48 @@ pub fn run(
     };
     let _ = output.snapshot(&selected, &process_items, &socket_items, &file_items);
 
-    let context = SourceContext::new(Arc::clone(&queue), Arc::clone(&stop), options.full);
-    let mut workers = Vec::new();
     if let Some(process) = process {
-        let context = context.clone();
-        workers.push(thread::spawn(move || {
+        coordinator.spawn(&context, move |context| {
             process::process_worker(context, process)
-        }));
+        });
     }
     if let Some(fanotify) = fanotify {
-        let context = context.clone();
-        workers.push(thread::spawn(move || {
+        coordinator.spawn(&context, move |context| {
             files::fanotify_worker(context, fanotify)
-        }));
+        });
     } else if let Some(files) = files {
-        let context = context.clone();
-        workers.push(thread::spawn(move || files::file_worker(context, files)));
+        coordinator.spawn(&context, move |context| files::file_worker(context, files));
     }
     if sockets_enabled {
-        let context = context.clone();
-        workers.push(thread::spawn(move || {
+        coordinator.spawn(&context, move |context| {
             sockets::socket_worker(context, sockets)
-        }));
+        });
     }
+    collect(coordinator, context, &options, output, interruption)
+}
+
+fn collect(
+    coordinator: Coordinator,
+    context: SourceContext,
+    options: &MonitorOptions,
+    mut output: Output<'_, impl Write>,
+    interruption: Option<&AtomicUsize>,
+) -> i32 {
+    // Only workers keep the queue connected during collection.
+    drop(context);
+    let Coordinator {
+        receiver,
+        dropped,
+        stop,
+        workers,
+    } = coordinator;
+    let selected = &options.classes;
 
     let start = Instant::now();
     let snapshot_interval = options.snapshot_interval;
     let mut next_snapshot = snapshot_interval.map(|interval| start + interval);
     let stop_reason = loop {
-        if context.stopped() || interruption.is_some_and(|value| value.load(Ordering::Relaxed) != 0)
-        {
+        if interruption.is_some_and(|value| value.load(Ordering::Relaxed) != 0) {
             break "signal";
         }
         if options
@@ -389,7 +431,7 @@ pub fn run(
         if let Some(deadline) = next_snapshot
             && Instant::now() >= deadline
         {
-            let process_items = if process_enabled {
+            let process_items = if selected.contains(&Class::Process) {
                 process::scan_processes(options.full)
                     .into_values()
                     .map(|state| state.value)
@@ -397,7 +439,7 @@ pub fn run(
             } else {
                 Vec::new()
             };
-            let socket_items = if sockets_enabled {
+            let socket_items = if selected.contains(&Class::Sockets) {
                 sockets::read_socket_states()
                     .unwrap_or_default()
                     .into_values()
@@ -406,13 +448,13 @@ pub fn run(
             } else {
                 Vec::new()
             };
-            let file_items = if files_enabled {
+            let file_items = if selected.contains(&Class::Files) {
                 files::file_snapshot(&options.filters, options.path_glob.as_deref())
             } else {
                 Vec::new()
             };
             if output
-                .snapshot(&selected, &process_items, &socket_items, &file_items)
+                .snapshot(selected, &process_items, &socket_items, &file_items)
                 .is_err()
             {
                 stop.store(true, Ordering::Relaxed);
@@ -421,7 +463,7 @@ pub fn run(
             next_snapshot = snapshot_interval.map(|interval| Instant::now() + interval);
         }
 
-        if let Err(error) = drain_drops(&queue, &mut output) {
+        if let Err(error) = drain_drops(&dropped, &mut output) {
             stop.store(true, Ordering::Relaxed);
             return if error.kind() == io::ErrorKind::BrokenPipe {
                 141
@@ -450,7 +492,7 @@ pub fn run(
     for worker in workers {
         let _ = worker.join();
     }
-    if let Err(error) = drain_drops(&queue, &mut output) {
+    if let Err(error) = drain_drops(&dropped, &mut output) {
         return if error.kind() == io::ErrorKind::BrokenPipe {
             141
         } else {
@@ -518,8 +560,8 @@ pub fn run(
     }
 }
 
-fn drain_drops<W: Write>(queue: &Queue, output: &mut Output<'_, W>) -> io::Result<()> {
-    for (class, provider, count) in queue.take_dropped() {
+fn drain_drops<W: Write>(dropped: &DropCounts, output: &mut Output<'_, W>) -> io::Result<()> {
+    for ((class, provider), count) in dropped.take() {
         output.gap(class, &provider, "output_queue", count, None)?;
     }
     Ok(())
@@ -528,6 +570,134 @@ fn drain_drops<W: Write>(queue: &Queue, output: &mut Output<'_, W>) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn monitor_options(classes: Vec<Class>) -> MonitorOptions {
+        MonitorOptions {
+            filters: Vec::new(),
+            path_glob: None,
+            classes,
+            duration: Some(Duration::from_secs(2)),
+            snapshot_interval: None,
+            max_events: None,
+            full: false,
+            verbose: false,
+        }
+    }
+
+    #[test]
+    fn collection_ends_after_zero_or_one_producers_and_flushes_provider_failure() {
+        let options = monitor_options(vec![Class::Files]);
+        for failed in [false, true] {
+            let (coordinator, context) = Coordinator::new(false);
+            if failed {
+                let source = context.clone();
+                source.provider_stopped(Class::Files, "inotify", "provider failed");
+            }
+
+            let mut bytes = Vec::new();
+            let mut output = Output::new(&mut bytes);
+            let stats = if failed {
+                Stats::new("inotify", "exact")
+            } else {
+                Stats::new("unavailable", "unavailable")
+            };
+            output.stats.insert(Class::Files, stats);
+            assert_eq!(collect(coordinator, context, &options, output, None), 3);
+
+            let records = serde_json::Deserializer::from_slice(&bytes)
+                .into_iter::<Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let end = records.last().unwrap();
+            assert_eq!(end["type"], "stream_end");
+            assert_eq!(end["stop_reason"], "provider_stopped");
+            assert_eq!(end["classes"]["files"]["gaps"], u64::from(failed));
+            if failed {
+                assert_eq!(records.len(), 3);
+                assert_eq!(records[0]["type"], "gap");
+                assert_eq!(records[0]["reason"], "provider_stopped");
+                assert_eq!(records[1]["type"], "diagnostic");
+                assert_eq!(records[1]["diagnostic"]["message"], "provider failed");
+            } else {
+                assert_eq!(records.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn collection_keeps_other_producers_active_after_a_failure() {
+        struct Records {
+            values: Vec<Value>,
+            active: SourceContext,
+        }
+
+        impl Write for Records {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let record: Value = serde_json::from_slice(bytes).unwrap();
+                if record["type"] == "gap" && record["class"] == "files" {
+                    self.active.event(
+                        Class::Sockets,
+                        "procfs",
+                        "socket_observed",
+                        json!({"inode":42}),
+                        "sampled",
+                    );
+                }
+                self.values.push(record);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut options = monitor_options(vec![Class::Files, Class::Sockets]);
+        options.max_events = Some(1);
+        let (coordinator, context) = Coordinator::new(false);
+        {
+            let source = context.clone();
+            source.provider_stopped(Class::Files, "inotify", "provider failed");
+        }
+        let mut records = Records {
+            values: Vec::new(),
+            active: context.clone(),
+        };
+        let mut output = Output::new(&mut records);
+        output
+            .stats
+            .insert(Class::Files, Stats::new("inotify", "exact"));
+        output
+            .stats
+            .insert(Class::Sockets, Stats::new("procfs", "sampled"));
+        assert_eq!(collect(coordinator, context, &options, output, None), 3);
+
+        assert_eq!(records.values.len(), 4);
+        assert_eq!(records.values[0]["reason"], "provider_stopped");
+        assert_eq!(records.values[2]["event"], "socket_observed");
+        let end = &records.values[3];
+        assert_eq!(end["stop_reason"], "max_events");
+        assert_eq!(end["classes"]["sockets"]["events"], 1);
+    }
+
+    #[test]
+    fn active_producer_does_not_prevent_duration_limit() {
+        let mut options = monitor_options(vec![Class::Sockets]);
+        options.duration = Some(Duration::from_millis(1));
+        let (coordinator, context) = Coordinator::new(false);
+        let active = context.clone();
+        let mut bytes = Vec::new();
+        let mut output = Output::new(&mut bytes);
+        output
+            .stats
+            .insert(Class::Sockets, Stats::new("procfs", "sampled"));
+        assert_eq!(collect(coordinator, context, &options, output, None), 3);
+        drop(active);
+
+        let end: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(end["type"], "stream_end");
+        assert_eq!(end["stop_reason"], "duration");
+    }
 
     #[test]
     fn connector_parser_keeps_only_process_events() {
