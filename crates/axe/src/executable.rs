@@ -560,7 +560,7 @@ impl Executable {
     fn selected_path_fallback(&self, materialize_relay: bool) -> Option<PathBuf> {
         let original = self.filesystem_path();
         let policy = original.as_deref().map(axe_paths::mount_execution_policy);
-        select_path_fallback(original, policy, || {
+        select_path_fallback(original, policy, self.proc.is_some(), || {
             if materialize_relay {
                 self.relay_path()
             } else {
@@ -627,7 +627,7 @@ impl Executable {
             proc: None,
             filesystem: Some(filesystem),
             #[cfg(target_os = "linux")]
-            relay: OnceLock::new(),
+            relay: OnceLock::from(Err(disabled_relay_failure())),
         })
     }
 
@@ -655,14 +655,14 @@ impl Executable {
 fn select_path_fallback(
     original: Option<PathBuf>,
     policy: Option<axe_paths::MountExecutionPolicy>,
+    has_proc_executable: bool,
     relay: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     match policy {
-        Some(axe_paths::MountExecutionPolicy::Supported) => original,
+        Some(axe_paths::MountExecutionPolicy::Supported) if has_proc_executable => original,
         Some(axe_paths::MountExecutionPolicy::NoExec) | None => relay(),
-        Some(
-            axe_paths::MountExecutionPolicy::Unknown | axe_paths::MountExecutionPolicy::Unsupported,
-        ) => relay().or(original),
+        // Without a proc executable, a private relay keeps published paths usable after unlink.
+        Some(_) => relay().or(original),
     }
 }
 
@@ -1754,6 +1754,7 @@ mod tests {
             select_path_fallback(
                 Some(original),
                 Some(axe_paths::MountExecutionPolicy::NoExec),
+                true,
                 || Some(relay.clone()),
             ),
             Some(relay)
@@ -1771,17 +1772,14 @@ mod tests {
         test_link_or_copy(current_executable().as_path(), &relay).expect("link relay executable");
         let original = fs::canonicalize(original).expect("canonicalize original executable");
         let relay = fs::canonicalize(relay).expect("canonicalize relay executable");
-        let executable =
+        let mut executable =
             Executable::from_filesystem_path(&original).expect("open original executable");
-        assert!(
-            executable
-                .relay
-                .set(Ok(
-                    FilesystemExecutable::open(&relay, None).expect("open relay executable"),
-                ))
-                .is_ok(),
-            "install relay"
+        executable.proc = Some(
+            ProcExecutable::from_file(File::open(&original).unwrap(), original.clone()).unwrap(),
         );
+        executable.relay = OnceLock::from(Ok(
+            FilesystemExecutable::open(&relay, None).expect("open relay executable")
+        ));
 
         assert_eq!(
             executable.bridge_path().as_deref(),
@@ -1798,7 +1796,6 @@ mod tests {
         let path = scratch.0.join("axe");
         test_link_or_copy(current_executable().as_path(), &path).expect("link executable");
         let executable = Executable::from_filesystem_path(&path).expect("open copied executable");
-        let _ = executable.relay.set(Err(disabled_relay_failure()));
 
         fs::remove_file(&path).expect("remove original inode");
         use std::os::unix::fs::symlink;
@@ -1841,7 +1838,6 @@ mod tests {
         let path = scratch.0.join("axe");
         test_link_or_copy(current_executable().as_path(), &path).expect("link executable");
         let executable = Executable::from_filesystem_path(&path).expect("open copied executable");
-        let _ = executable.relay.set(Err(disabled_relay_failure()));
         fs::remove_file(&path).expect("unlink copied executable");
 
         let status = executable

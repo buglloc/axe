@@ -282,44 +282,13 @@ pub fn has_option(options: &[u8], expected: &[u8]) -> bool {
         .any(|option| option == expected)
 }
 
-/// Reports the execution policy of the most specific mount containing `path`.
+/// Reports the mount's execution flag for an existing path.
 #[cfg(target_os = "linux")]
 pub fn mount_execution_policy(path: &Path) -> MountExecutionPolicy {
-    let Ok(bytes) = fs::read("/proc/self/mountinfo") else {
-        return MountExecutionPolicy::Unknown;
-    };
-    let mut best = None;
-
-    for line in bytes.split(|byte| *byte == b'\n') {
-        let fields = line
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|field| !field.is_empty())
-            .collect::<Vec<_>>();
-        let Some(separator) = fields.iter().position(|field| *field == b"-") else {
-            continue;
-        };
-        if fields.len() <= separator + 3 || fields.len() <= 5 {
-            continue;
-        }
-
-        let mount = decode_mount(fields[4]);
-        if path.starts_with(&mount)
-            && best
-                .as_ref()
-                .is_none_or(|(candidate, _): &(PathBuf, bool)| {
-                    mount.components().count() > candidate.components().count()
-                })
-        {
-            let noexec =
-                has_option(fields[5], b"noexec") || has_option(fields[separator + 3], b"noexec");
-            best = Some((mount, noexec));
-        }
-    }
-
-    match best {
-        Some((_, true)) => MountExecutionPolicy::NoExec,
-        Some((_, false)) => MountExecutionPolicy::Supported,
-        None => MountExecutionPolicy::Unknown,
+    match filesystem_stats(path) {
+        Ok(stat) if stat.f_flag & libc::ST_NOEXEC != 0 => MountExecutionPolicy::NoExec,
+        Ok(_) => MountExecutionPolicy::Supported,
+        Err(_) => MountExecutionPolicy::Unknown,
     }
 }
 
@@ -436,6 +405,24 @@ fn check_available_space(_root: &Path, _required_bytes: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn execution_policy_follows_symlinks_and_requires_an_existing_path() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            mount_execution_policy(&exe),
+            MountExecutionPolicy::Supported
+        );
+        assert_eq!(
+            mount_execution_policy(Path::new("/proc/self/exe")),
+            MountExecutionPolicy::Supported
+        );
+        assert_eq!(
+            mount_execution_policy(&exe.join("not-a-directory")),
+            MountExecutionPolicy::Unknown
+        );
+    }
 
     #[test]
     fn runtime_candidates_ignore_mounts_and_use_fixed_order() {

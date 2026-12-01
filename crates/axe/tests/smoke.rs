@@ -2094,7 +2094,7 @@ fn no_proc_uses_filesystem_reexec_and_cleans_unusable_bridge() {
         assert!(policy.stdout.ends_with(b"a\nb\n<x>\n"));
         assert!(
             policy_work.join(".axe-self").exists(),
-            "unknown mount policy without procfs must prefer a checked relay"
+            "without procfs, published paths must survive loss of the original executable"
         );
 
         let degraded_blocker = root.join("degraded-blocker");
@@ -2171,8 +2171,8 @@ fn no_proc_uses_filesystem_reexec_and_cleans_unusable_bridge() {
             "final launch snapshot must include the relay materialized by active probes"
         );
         assert_eq!(
-            probe["filesystem"]["mount_execution_policy"]["status"],
-            "unknown"
+            probe["filesystem"]["mount_execution_policy"]["value"],
+            "supported"
         );
         assert_eq!(probe["filesystem"]["cleanup"]["value"], true);
 
