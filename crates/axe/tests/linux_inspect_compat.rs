@@ -142,13 +142,6 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
     }
     let output = axe("lsof", &["-t", "-p", &pid, "-c", "axe-absent-command"], &[]);
     assert_eq!(success(&output), format!("{pid}\n"));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let filter = format!("-iTCP:{}", listener.local_addr().unwrap().port());
-    let output = axe("lsof", &["-nP", "-t", "-a", "-p", &pid, &filter], &[]);
-    assert_eq!(success(&output), format!("{pid}\n"));
-    let output = axe("lsof", &["-nP", "-t", "-a", "-p", &pid, &filter], &[&held]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(output.stdout.is_empty());
     let null = File::open("/dev/null").unwrap();
     let output = axe(
         "lsof",
@@ -156,6 +149,79 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
         &[Path::new("/dev/null")],
     );
     assert!(success(&output).contains(&format!("f{}\ntCHR\n", null.as_raw_fd())));
+}
+
+#[test]
+fn lsof_network_selection_combines_with_pid_and_path_selectors() {
+    let scratch = Scratch::new();
+    let held = scratch.file("held", b"held open\n");
+    let _file = File::open(&held).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let filter = format!("-iTCP:{}", address.port());
+    let fd = listener.as_raw_fd();
+    let pid = std::process::id().to_string();
+    let expected = format!("f{fd}\ntIPv4\nn{address}\n");
+
+    let output = axe("lsof", &["-nP", "-Fftn", &filter], &[]);
+    assert_eq!(process_fields(success(&output), &pid), expected);
+    let output = axe("lsof", &["-nP", "-Fftn", "-a", "-p", &pid, &filter], &[]);
+    assert_eq!(success(&output), format!("p{pid}\n{expected}"));
+
+    let mut other = Command::new(env!("CARGO_BIN_EXE_axe"))
+        .args(["--applet", "sleep", "--", "60"])
+        .current_dir(&scratch.0)
+        .stdin(File::open(&held).unwrap())
+        .spawn()
+        .unwrap();
+    let other_pid = other.id().to_string();
+    let output = axe("lsof", &["-nP", "-Fftn", "-p", &other_pid, &filter], &[]);
+    let path_union = axe("lsof", &["-nP", "-Fftn", &filter], &[&scratch.0]);
+    let _ = other.kill();
+    let _ = other.wait();
+    let text = success(&output);
+    assert_eq!(process_fields(text, &pid), expected);
+    let other_fields = process_fields(text, &other_pid);
+    assert!(other_fields.lines().any(|field| field == "fcwd"), "{text}");
+    assert_eq!(
+        descriptor_fields(other_fields, 0),
+        ["tREG", &format!("n{}", held.display())]
+    );
+    let text = success(&path_union);
+    assert_eq!(process_fields(text, &pid), expected);
+    assert!(
+        process_fields(text, &other_pid)
+            .contains(&format!("fcwd\ntDIR\nn{}\n", scratch.0.display())),
+        "{text}"
+    );
+
+    let socket_link = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+    let output = axe("lsof", &["-nP", "-Fftn", "-a", &filter], &[&socket_link]);
+    assert_eq!(success(&output), format!("p{pid}\n{expected}"));
+    for (args, paths) in [
+        (vec!["-nP", "-ta", "-p", "4294967295", &filter], vec![]),
+        (
+            vec!["-nP", "-ta", "-p", &pid, &filter],
+            vec![held.as_path()],
+        ),
+    ] {
+        let output = axe("lsof", &args, &paths);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+fn process_fields<'a>(text: &'a str, pid: &str) -> &'a str {
+    let header = format!("p{pid}\n");
+    let body = text
+        .strip_prefix(header.as_str())
+        .or_else(|| {
+            text.split_once(&format!("\n{header}"))
+                .map(|(_, body)| body)
+        })
+        .unwrap_or_else(|| panic!("missing PID {pid}: {text}"));
+    body.find("\np").map_or(body, |end| &body[..=end])
 }
 
 fn descriptor_row(text: &str, fd: i32, access: char) -> Vec<&str> {
@@ -963,7 +1029,10 @@ fn lsof_lists_mapped_files_once_and_deleted_ones_as_del() {
     fs::remove_file(&deleted).unwrap();
 
     let pid = std::process::id().to_string();
-    let output = axe("lsof", &["-a", "-p", &pid, "-Ffain"], &[]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let filter = format!("-iTCP:{}", address.port());
+    let output = axe("lsof", &["-nP", "-p", &pid, "-Ffain", &filter], &[]);
     for (address, length) in mappings {
         // SAFETY: each pair is a live mapping created above and unmapped once.
         unsafe { libc::munmap(address, length) };

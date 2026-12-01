@@ -1282,16 +1282,15 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
     let mut table = OpenTable::default();
     for pid in processes {
         let base = Path::new("/proc").join(pid.to_string());
-        let mut command = fs::read(base.join("comm")).unwrap_or_default();
-        if command.last() == Some(&b'\n') {
-            command.pop();
-        }
-        let uid = process_uid(&base).unwrap_or_default();
+        let command = (!command_filters.is_empty()).then(|| process_command(&base));
+        let uid = (!user_filter.is_empty()).then(|| process_uid(&base));
         let pid_match = pids.contains(&pid);
-        let command_match = command_filters
-            .iter()
-            .any(|filter| command.starts_with(filter));
-        let user_match = user_filter.contains(&uid);
+        let command_match = command.as_ref().is_some_and(|command| {
+            command_filters
+                .iter()
+                .any(|filter| command.starts_with(filter))
+        });
+        let user_match = uid.is_some_and(|uid| user_filter.contains(&uid));
         let process_selected = if and_selection {
             (pids.is_empty() || pid_match)
                 && (command_filters.is_empty() || command_match)
@@ -1304,6 +1303,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
         }
 
         let mut emitter = OpenEmitter {
+            base: &base,
             command,
             command_width,
             pid,
@@ -1325,25 +1325,28 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             table: &mut table,
             table_process: None,
         };
-        for (fd, path) in [
-            ("cwd", base.join("cwd")),
-            ("rtd", base.join("root")),
-            ("txt", base.join("exe")),
-        ] {
-            if let Ok(target) = fs::read_link(&path) {
-                emitter.emit(Cow::Borrowed(fd), &path, &target);
+        if networks.is_empty() || (!and_selection && (process_selected || has_path_filters)) {
+            for (fd, path) in [
+                ("cwd", base.join("cwd")),
+                ("rtd", base.join("root")),
+                ("txt", base.join("exe")),
+            ] {
+                if let Ok(target) = fs::read_link(&path) {
+                    emitter.emit(Cow::Borrowed(fd), &path, &target);
+                }
             }
+            emitter.emit_mappings(&base);
         }
-        emitter.emit_mappings(&base);
         if let Ok(entries) = fs::read_dir(base.join("fd")) {
             let mut entries = entries.flatten().collect::<Vec<_>>();
             entries.sort_unstable_by_key(|entry| entry.file_name());
             for entry in entries {
-                let Ok(target) = fs::read_link(entry.path()) else {
+                let path = entry.path();
+                let Ok(target) = fs::read_link(&path) else {
                     continue;
                 };
                 let fd = entry.file_name().to_string_lossy().into_owned();
-                emitter.emit(Cow::Owned(fd), &entry.path(), &target);
+                emitter.emit(Cow::Owned(fd), &path, &target);
             }
         }
     }
@@ -1689,10 +1692,11 @@ fn read_fd_info(link: &Path, fd: &str) -> FdInfo {
 }
 
 struct OpenEmitter<'a> {
-    command: Vec<u8>,
+    base: &'a Path,
+    command: Option<Vec<u8>>,
     command_width: usize,
     pid: u32,
-    uid: u32,
+    uid: Option<u32>,
     terse: bool,
     fields: Option<&'a OpenFields>,
     process_selected: bool,
@@ -1779,6 +1783,16 @@ fn mismatch_note(metadata: &fs::Metadata, device: u64, inode: u64) -> String {
 }
 
 impl OpenEmitter<'_> {
+    fn take_command(&mut self) -> Vec<u8> {
+        self.command
+            .take()
+            .unwrap_or_else(|| process_command(self.base))
+    }
+
+    fn uid(&self) -> u32 {
+        self.uid.unwrap_or_else(|| process_uid(self.base))
+    }
+
     fn emit(&mut self, fd: Cow<'static, str>, link: &Path, target: &Path) {
         let stat = || {
             fs::metadata(link)
@@ -1861,24 +1875,27 @@ impl OpenEmitter<'_> {
         note: &str,
         stat: impl FnOnce() -> Option<FileStat>,
     ) {
+        let socket_inode = procfs::socket_inode(target.as_os_str().as_bytes());
+        let socket = socket_inode.and_then(|inode| self.sockets.get(&inode));
+        let network_match = socket.is_some_and(|socket| {
+            self.networks
+                .iter()
+                .any(|filter| socket_matches(socket, filter))
+        });
+        if self.and_selection && !self.networks.is_empty() && !network_match {
+            return;
+        }
         let mut stat = Some(stat);
         let early = if self.has_path_filters {
             stat.take().and_then(|stat| stat())
         } else {
             None
         };
-        let socket_inode = procfs::socket_inode(target.as_os_str().as_bytes());
-        let socket = socket_inode.and_then(|inode| self.sockets.get(&inode));
         let path_match = early
             .as_ref()
             .is_some_and(|file| self.identities.contains(&(file.device, file.inode)));
-        let network_match = socket.is_some_and(|socket| {
-            self.networks
-                .iter()
-                .any(|filter| socket_matches(socket, filter))
-        });
         let file_selected = if self.and_selection {
-            (!self.has_path_filters || path_match) && (self.networks.is_empty() || network_match)
+            !self.has_path_filters || path_match
         } else {
             path_match || network_match
         };
@@ -1959,10 +1976,15 @@ impl OpenEmitter<'_> {
         if let Some(fields) = self.fields {
             if first_process_row {
                 fields.emit('p', self.pid);
-                fields.emit('c', ProcText(&self.command));
-                fields.emit('u', self.uid);
-                if let Some(user) = self.names.users.get(&self.uid) {
-                    fields.emit('L', LsofText(user.as_bytes()));
+                if fields.selected.contains(&'c') {
+                    fields.emit('c', ProcText(&self.take_command()));
+                }
+                if fields.selected.contains(&'u') || fields.selected.contains(&'L') {
+                    let uid = self.uid();
+                    fields.emit('u', uid);
+                    if let Some(user) = self.names.users.get(&uid) {
+                        fields.emit('L', LsofText(user.as_bytes()));
+                    }
                 }
                 fields.end_set();
             }
@@ -2022,13 +2044,11 @@ impl OpenEmitter<'_> {
         let process = match self.table_process {
             Some(index) => index,
             None => {
-                let index = self.table.add_process(
-                    std::mem::take(&mut self.command),
-                    self.command_width,
-                    self.pid,
-                    self.uid,
-                    self.names,
-                );
+                let command = self.take_command();
+                let uid = self.uid();
+                let index =
+                    self.table
+                        .add_process(command, self.command_width, self.pid, uid, self.names);
                 self.table_process = Some(index);
                 index
             }
@@ -2309,8 +2329,19 @@ fn format_endpoint(
     }
 }
 
-fn process_uid(base: &Path) -> Option<u32> {
-    procfs::status_uid(&fs::read(base.join("status")).ok()?)
+fn process_command(base: &Path) -> Vec<u8> {
+    let mut command = fs::read(base.join("comm")).unwrap_or_default();
+    if command.last() == Some(&b'\n') {
+        command.pop();
+    }
+    command
+}
+
+fn process_uid(base: &Path) -> u32 {
+    fs::read(base.join("status"))
+        .ok()
+        .and_then(|status| procfs::status_uid(&status))
+        .unwrap_or_default()
 }
 
 fn truncate(value: &str, length: usize) -> &str {
