@@ -888,29 +888,14 @@ fn observe_cgroups(proc: &Path, sys: &Path) -> CgroupObservation {
         }
         Err(error) => unavailable_read(&membership_path, error),
     };
-    let Observation {
-        status,
-        value: bytes,
-        reason,
-        error,
-        evidence,
-    } = raw_membership;
-    // Mount lookup borrows the original path bytes, not its encoded wire representation.
     let membership = parse_observation(
-        Observation {
-            status,
-            value: bytes.as_deref(),
-            reason,
-            error,
-            evidence,
-        },
+        raw_membership,
         |bytes| parse_cgroup_membership(bytes).ok(),
         "cgroup membership",
     );
     let unified_root = visible_cgroup_root(
         proc,
         &membership,
-        bytes.as_deref().unwrap_or_default(),
         sys.parent().unwrap_or_else(|| Path::new("/")),
     );
     let accounting = |name: &str| {
@@ -955,41 +940,74 @@ fn observe_cgroups(proc: &Path, sys: &Path) -> CgroupObservation {
 fn visible_cgroup_root(
     proc: &Path,
     membership: &Observation<Vec<CgroupMembership>>,
-    bytes: &[u8],
     collector_root: &Path,
 ) -> Observation<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-
     let Some(entries) = membership.value.as_deref() else {
         return missing_observation(membership);
     };
     let mut unified = entries
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| matches!(&entry.hierarchy, CgroupHierarchy::Unified));
-    let Some((index, _)) = unified.next() else {
+        .filter(|entry| matches!(&entry.hierarchy, CgroupHierarchy::Unified));
+    let Some(current) = unified.next() else {
         return Observation::not_applicable("cgroup v2 membership was not observed");
     };
-    let raw_path = bytes
-        .split(|byte| *byte == b'\n')
-        .nth(index)
-        .and_then(|line| line.splitn(3, |byte| *byte == b':').nth(2))
-        .expect("parsed cgroup membership contains its original path");
-    let current = Path::new(std::ffi::OsStr::from_bytes(raw_path));
-    if unified.next().is_some() || !safe_absolute_path(current) {
-        return Observation::unknown(
-            "cgroup v2 membership is malformed or outside the visible namespace",
+    let invalid_membership = || {
+        Observation::unknown("cgroup v2 membership is malformed or outside the visible namespace")
+            .with_evidence(
+                proc.join("self/cgroup").display().to_string(),
+                "membership is not a safe absolute path",
+            )
+    };
+    if unified.next().is_some() {
+        return invalid_membership();
+    }
+
+    let mountinfo = proc.join("self/mountinfo");
+    match resolve_cgroup_v2_mount(
+        &mountinfo,
+        current.namespace_relative_path.as_bytes(),
+        collector_root,
+    ) {
+        Ok(CgroupV2Mount::Found(path)) => Observation::available(path).with_evidence(
+            mountinfo.display().to_string(),
+            "current visible cgroup v2 directory; ancestor limits are not evaluated",
+        ),
+        Ok(CgroupV2Mount::Absent) => {
+            Observation::absent("no cgroup v2 mount is visible to the collector")
+        }
+        Ok(CgroupV2Mount::InvalidMembership) => invalid_membership(),
+        Ok(CgroupV2Mount::NoMatch) => Observation::unknown(
+            "current cgroup v2 membership cannot be located within a visible mount",
         )
         .with_evidence(
-            proc.join("self/cgroup").display().to_string(),
-            "membership is not a safe absolute path",
-        );
+            mountinfo.display().to_string(),
+            "no safe containing cgroup v2 mount matched",
+        ),
+        Err(error) => unavailable_read(mountinfo, error),
     }
-    let mountinfo_path = proc.join("self/mountinfo");
-    let mountinfo = match read_bytes_with_limit(&mountinfo_path, TEXT_SOURCE_LIMIT) {
-        Ok(text) => text,
-        Err(error) => return unavailable_read(mountinfo_path, error),
-    };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum CgroupV2Mount {
+    Found(PathBuf),
+    Absent,
+    InvalidMembership,
+    NoMatch,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_cgroup_v2_mount(
+    mountinfo: &Path,
+    membership: &[u8],
+    collector_root: &Path,
+) -> io::Result<CgroupV2Mount> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let current = Path::new(std::ffi::OsStr::from_bytes(membership));
+    if !safe_absolute_path(current) || membership.contains(&0) {
+        return Ok(CgroupV2Mount::InvalidMembership);
+    }
+    let mountinfo = read_bytes_with_limit(mountinfo, TEXT_SOURCE_LIMIT)?;
     let mut selected = None;
     let mut unified_mount_seen = false;
     for line in mountinfo.split(|byte| *byte == b'\n') {
@@ -1027,26 +1045,15 @@ fn visible_cgroup_root(
             selected = Some((depth, mountpoint.join(relative)));
         }
     }
-    match selected {
+    Ok(match selected {
         Some((_, path)) if safe_absolute_path(&path) => {
             let visible =
                 collector_root.join(path.strip_prefix("/").expect("absolute cgroup path"));
-            Observation::available(visible).with_evidence(
-                mountinfo_path.display().to_string(),
-                "current visible cgroup v2 directory; ancestor limits are not evaluated",
-            )
+            CgroupV2Mount::Found(visible)
         }
-        _ if !unified_mount_seen => {
-            Observation::absent("no cgroup v2 mount is visible to the collector")
-        }
-        _ => Observation::unknown(
-            "current cgroup v2 membership cannot be located within a visible mount",
-        )
-        .with_evidence(
-            mountinfo_path.display().to_string(),
-            "no safe containing cgroup v2 mount matched",
-        ),
-    }
+        _ if !unified_mount_seen => CgroupV2Mount::Absent,
+        _ => CgroupV2Mount::NoMatch,
+    })
 }
 
 #[cfg(target_os = "linux")]

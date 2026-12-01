@@ -11,6 +11,7 @@ use super::{
     source_failure, systemd_unit_type, text, unavailable,
 };
 use crate::cli::{CapabilityId, Invocation};
+use crate::environment::{CgroupV2Mount, resolve_cgroup_v2_mount};
 use crate::procfs::parse_u64;
 use crate::protocol::{
     CapabilityReport, Coverage, ExecutionContext, ProtocolError, RecordSink, check_deadline,
@@ -25,7 +26,7 @@ pub fn run<W: Write>(
     deadline: ExecutionContext<'_>,
 ) -> Result<CapabilityReport, ProtocolError> {
     match invocation.capability {
-        CapabilityId::CgroupInspect => cgroup(sink, deadline),
+        CapabilityId::CgroupInspect => cgroup(Path::new("/"), sink, deadline),
         CapabilityId::PackageList => packages(invocation, sink, deadline),
         CapabilityId::ServiceList => services(invocation, sink, deadline),
         CapabilityId::ScheduleList => schedules(invocation, sink, deadline),
@@ -34,20 +35,22 @@ pub fn run<W: Write>(
 }
 
 fn cgroup<W: Write>(
+    root: &Path,
     sink: &mut RecordSink<'_, W>,
     deadline: ExecutionContext<'_>,
 ) -> Result<CapabilityReport, ProtocolError> {
     let capability = CapabilityId::CgroupInspect;
     let mut coverage = Coverage::default();
-    let path = Path::new("/proc/self/cgroup");
-    let (bytes, truncated) = match read_bounded(path, SMALL_SOURCE) {
+    let path = root.join("proc/self/cgroup");
+    let (bytes, truncated) = match read_bounded(&path, SMALL_SOURCE) {
         Ok(value) => value,
-        Err(error) => return unavailable(sink, capability, path, error, coverage),
+        Err(error) => return unavailable(sink, capability, &path, error, coverage),
     };
 
     coverage.scanned = bytes.len() as u64;
     let mut partial = truncated;
     let mut unified_path = None;
+    let mut duplicate_unified = false;
 
     for line in bytes.split(|byte| *byte == b'\n') {
         check_deadline(deadline)?;
@@ -55,25 +58,26 @@ fn cgroup<W: Write>(
             continue;
         }
 
-        let fields = line.splitn(3, |byte| *byte == b':').collect::<Vec<_>>();
-        if fields.len() != 3 {
+        let mut fields = line.splitn(3, |byte| *byte == b':');
+        let (Some(hierarchy), Some(controllers), Some(member_path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             partial = true;
             coverage.skipped += 1;
             continue;
-        }
+        };
 
-        if fields[0] == b"0" {
-            let relative = fields[2].strip_prefix(b"/").unwrap_or(fields[2]);
-            unified_path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(relative)));
+        if hierarchy == b"0" && controllers.is_empty() {
+            duplicate_unified |= unified_path.replace(member_path).is_some();
         }
 
         let data = json!({
-            "hierarchy_id":parse_u64(fields[0]).unwrap_or(0),
-            "controllers":fields[1].split(|byte| *byte == b',').filter(|value| !value.is_empty()).map(text).collect::<Vec<_>>(),
-            "path":text(fields[2]),
-            "version":if fields[0] == b"0" {2} else {1},
+            "hierarchy_id":parse_u64(hierarchy).unwrap_or(0),
+            "controllers":controllers.split(|byte| *byte == b',').filter(|value| !value.is_empty()).map(text).collect::<Vec<_>>(),
+            "path":text(member_path),
+            "version":if hierarchy == b"0" {2} else {1},
             "scope":"self",
-            "source":path_value(path),
+            "source":path_value(&path),
         });
 
         if !emit(sink, capability, data, &mut coverage)? {
@@ -81,8 +85,22 @@ fn cgroup<W: Write>(
         }
     }
 
-    if let Some(unified_path) = unified_path {
-        let current_root = Path::new("/sys/fs/cgroup").join(unified_path);
+    partial |= duplicate_unified;
+    if let Some(unified_path) = unified_path.filter(|_| !truncated && !duplicate_unified) {
+        check_deadline(deadline)?;
+        let mountinfo = root.join("proc/self/mountinfo");
+        let current_root = match resolve_cgroup_v2_mount(&mountinfo, unified_path, root) {
+            Ok(CgroupV2Mount::Found(path)) => path,
+            Ok(CgroupV2Mount::Absent) => return Ok(finish(coverage, partial, None)),
+            Ok(CgroupV2Mount::InvalidMembership | CgroupV2Mount::NoMatch) => {
+                coverage.skipped += 1;
+                return Ok(finish(coverage, true, None));
+            }
+            Err(error) => {
+                source_failure(sink, capability, &mountinfo, &error, &mut coverage)?;
+                return Ok(finish(coverage, true, None));
+            }
+        };
         for name in [
             "cgroup.controllers",
             "cgroup.subtree_control",
@@ -1062,7 +1080,129 @@ fn is_cron_environment(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
+    use crate::cli::{self, Action};
+    use crate::protocol::execute_with;
+
+    struct CgroupFixture(PathBuf);
+
+    impl CgroupFixture {
+        fn new() -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is after epoch")
+                .as_nanos();
+            let pid = std::process::id();
+            let root = std::env::temp_dir().join(format!("vzik-cgroup-{pid}-{nonce}"));
+            let fixture = Self(root);
+            fs::create_dir_all(fixture.0.join("proc/self")).expect("create proc fixture");
+            fs::write(fixture.0.join("proc/self/cgroup"), "0::/workload/service\n")
+                .expect("write self membership");
+            fixture
+        }
+
+        fn collect(&self) -> Vec<Value> {
+            let args = ["vzik", "cgroup", "inspect"].map(OsString::from).to_vec();
+            let Action::Execute(execution) = cli::parse(args).expect("parse cgroup inspect") else {
+                panic!("cgroup inspect must execute");
+            };
+            let mut output = Vec::new();
+            execute_with(&mut output, execution, None, |_, sink, context| {
+                cgroup(&self.0, sink, context)
+            })
+            .expect("cgroup inspection closes the stream");
+            output
+                .split_inclusive(|byte| *byte == b'\n')
+                .map(|line| serde_json::from_slice(line).expect("JSON record"))
+                .collect()
+        }
+    }
+
+    impl Drop for CgroupFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cgroup_inspect_reads_zero_from_the_delegated_mount() {
+        let fixture = CgroupFixture::new();
+        let delegated = fixture.0.join("delegated cg/service");
+        let standard = fixture.0.join("sys/fs/cgroup/workload/service");
+        fs::create_dir_all(&delegated).expect("create delegated cgroup");
+        fs::create_dir_all(&standard).expect("create standard cgroup");
+        fs::write(
+            fixture.0.join("proc/self/mountinfo"),
+            b"20 1 0:20 /workload /delegated\\040cg rw - cgroup2 cgroup rw\n\
+              21 1 0:20 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+        )
+        .expect("write cgroup mounts");
+        let source = delegated.join("memory.current");
+        fs::write(&source, "0\n").expect("write delegated usage");
+        fs::write(standard.join("memory.current"), "42\n").expect("write standard usage");
+        fs::write(fixture.0.join("delegated cg/memory.max"), "4096\n")
+            .expect("write ancestor limit");
+
+        let records = fixture.collect();
+        let properties = records
+            .iter()
+            .map(|record| &record["data"])
+            .filter(|data| data.get("property").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            properties,
+            [&json!({
+                "version":2,
+                "scope":"self",
+                "property":"memory.current",
+                "value":"0",
+                "source":path_value(&source),
+            })]
+        );
+        assert_eq!(records.last().unwrap()["collection_outcome"], "complete");
+    }
+
+    #[test]
+    fn cgroup_inspect_keeps_membership_when_mountinfo_exceeds_the_read_bound() {
+        let fixture = CgroupFixture::new();
+        let current = fixture.0.join("delegated/service");
+        fs::create_dir_all(&current).expect("create cgroup directory");
+        fs::write(current.join("memory.current"), "0\n").expect("write current usage");
+        let mut mountinfo = b"20 1 0:20 /workload /delegated rw - cgroup2 cgroup rw\n".to_vec();
+        mountinfo.resize(SMALL_SOURCE as usize + 1, b'x');
+        let mountinfo_path = fixture.0.join("proc/self/mountinfo");
+        fs::write(&mountinfo_path, mountinfo).expect("write oversized mountinfo");
+
+        let records = fixture.collect();
+        let data = records
+            .iter()
+            .filter(|record| record["type"] == "data")
+            .map(|record| &record["data"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            data,
+            [&json!({
+                "hierarchy_id":0,
+                "controllers":[],
+                "path":"/workload/service",
+                "version":2,
+                "scope":"self",
+                "source":path_value(&fixture.0.join("proc/self/cgroup")),
+            })]
+        );
+        let diagnostic = records
+            .iter()
+            .find(|record| record["type"] == "diagnostic")
+            .expect("mountinfo failure diagnostic");
+        assert_eq!(
+            diagnostic["diagnostic"]["source"],
+            path_value(&mountinfo_path)
+        );
+        assert_eq!(records.last().unwrap()["collection_outcome"], "degraded");
+    }
 
     #[test]
     fn nix_v3_manifest_preserves_profile_state_and_store_paths() {
