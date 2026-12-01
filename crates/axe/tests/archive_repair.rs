@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 struct Scratch(PathBuf);
 
@@ -31,8 +34,8 @@ impl Drop for Scratch {
     }
 }
 
-fn run(directory: &Path, applet: &str, args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
+fn spawn(directory: &Path, applet: &str, args: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_axe"))
         .args(["--applet", applet, "--"])
         .args(args)
         .current_dir(directory)
@@ -44,7 +47,11 @@ fn run(directory: &Path, applet: &str, args: &[&str], input: &[u8]) -> Output {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn applet");
+        .expect("spawn applet")
+}
+
+fn run(directory: &Path, applet: &str, args: &[&str], input: &[u8]) -> Output {
+    let mut child = spawn(directory, applet, args);
     child
         .stdin
         .take()
@@ -249,25 +256,48 @@ fn gzip_member(payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn gzip_concatenated_listing_ratio_includes_member_framing() {
+fn gzip_listing_counts_members_and_zero_padding_for_files_and_stdin() {
     let scratch = Scratch::new("gzip-list-ratio");
-    let mut compressed = gzip_member(b"first member\0\xff\n");
-    let single_size = compressed.len();
-    fs::write(scratch.path().join("single.gz"), &compressed).unwrap();
-    compressed.extend_from_slice(&gzip_member(b"second member\n"));
-    fs::write(scratch.path().join("concat.gz"), &compressed).unwrap();
-    for (file, compressed_size, plain_size, overhead) in [
-        ("single.gz", single_size, 15, 18),
-        ("concat.gz", compressed.len(), 29, 0),
+    let single = gzip_member(b"first member\0\xff\n");
+    let mut concat = single.clone();
+    concat.extend_from_slice(&gzip_member(b"second member\n"));
+    let mut padded = concat.clone();
+    padded.resize(padded.len() + 8193, 0);
+    let empty = gzip_member(b"");
+    for (name, compressed, plain_size, overhead) in [
+        ("single", single, 15, 18),
+        ("concat", concat, 29, 0),
+        ("padded", padded, 29, 0),
+        ("empty", empty, 0, 18),
     ] {
-        let output = run(scratch.path(), "gzip", &["-l", file], b"");
-        assert!(output.status.success(), "{output:?}");
-        let text = String::from_utf8(output.stdout).unwrap();
-        let fields: Vec<_> = text.lines().nth(1).unwrap().split_whitespace().collect();
-        assert_eq!(fields[0], compressed_size.to_string());
-        assert_eq!(fields[1], plain_size.to_string());
-        let ratio = 100.0 - (compressed_size - overhead) as f64 * 100.0 / plain_size as f64;
-        assert_eq!(fields[2], format!("{ratio:.1}%"));
+        let file = format!("{name}.gz");
+        fs::write(scratch.path().join(&file), &compressed).unwrap();
+        let compressed_size = compressed.len();
+        let ratio = if plain_size == 0 {
+            0.0
+        } else {
+            100.0 - (compressed_size - overhead) as f64 * 100.0 / plain_size as f64
+        };
+        for (args, input, output_name) in [
+            (&["-l", file.as_str()][..], b"".as_slice(), name),
+            (&["-l"][..], compressed.as_slice(), "-"),
+            (&["-l", "-"][..], compressed.as_slice(), "-"),
+        ] {
+            let output = run(scratch.path(), "gzip", args, input);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let fields: Vec<_> = text.lines().nth(1).unwrap().split_whitespace().collect();
+            assert_eq!(
+                fields,
+                [
+                    compressed_size.to_string().as_str(),
+                    plain_size.to_string().as_str(),
+                    format!("{ratio:.1}%").as_str(),
+                    output_name,
+                ],
+                "{name}: {args:?}",
+            );
+        }
     }
 }
 
@@ -297,6 +327,55 @@ fn gzip_listing_rejects_trailing_junk_without_publishing_a_row_or_header() {
     }
     assert_eq!(fs::read(scratch.path().join("junk.gz")).unwrap(), junk);
     assert!(!scratch.path().join("junk").exists());
+}
+
+#[test]
+fn gzip_listing_rejects_junk_without_waiting_for_stdin_eof() {
+    let scratch = Scratch::new("gzip-list-stream");
+    let mut compressed = gzip_member(b"payload\n");
+    compressed.extend_from_slice(b"\0\0GARBAGE");
+    let mut child = spawn(scratch.path(), "gzip", &["-l"]);
+    let mut input = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    input.write_all(&compressed).unwrap();
+    let result = receiver.recv_timeout(Duration::from_secs(10));
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    let stdout = result
+        .expect("gzip -l must reject junk before EOF")
+        .unwrap();
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn gzip_listing_does_not_publish_a_header_for_a_corrupt_later_member() {
+    let scratch = Scratch::new("gzip-list-corrupt");
+    let mut compressed = gzip_member(b"first member\n");
+    compressed.extend_from_slice(&gzip_member(b"corrupt member\n"));
+    let checksum = compressed.len() - 8;
+    compressed[checksum] ^= 1;
+    fs::write(scratch.path().join("corrupt.gz"), &compressed).unwrap();
+    for (args, input) in [
+        (&["-l", "corrupt.gz"][..], b"".as_slice()),
+        (&["-l"][..], compressed.as_slice()),
+    ] {
+        let output = run(scratch.path(), "gzip", args, input);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
 }
 
 #[test]

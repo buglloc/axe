@@ -1023,14 +1023,13 @@ impl Options {
             xz.print(path.display());
             totals.xz.add(&xz)?;
         } else {
-            let compressed = if stdin {
-                read_stdin()?
+            let (size, decoded) = if stdin {
+                scan_gzip_listing(io::stdin().lock())?
             } else {
-                fs::read(path)?
+                scan_gzip_listing(File::open(path)?)?
             };
             let name = output_path(path, true, self.format, self.suffix.as_deref())
                 .unwrap_or_else(|_| path.to_path_buf());
-            let decoded = self.decode(compressed.as_slice(), io::sink(), false)?;
             if decoded.trailing_garbage {
                 self.report_trailing_garbage(&name.to_string_lossy(), true);
                 return Ok(self.trailing_status(true));
@@ -1038,7 +1037,6 @@ impl Options {
             if totals.files == 0 {
                 println!("         compressed        uncompressed  ratio uncompressed_name");
             }
-            let size = compressed.len() as u64;
             print_gzip_listing(
                 &name.to_string_lossy(),
                 size,
@@ -1484,6 +1482,15 @@ struct ListingTotals {
     plain: u64,
     overhead: u64,
     xz: XzListing,
+}
+
+fn scan_gzip_listing(input: impl Read) -> io::Result<(u64, Decoded)> {
+    let mut input = CountRead {
+        inner: input,
+        bytes: 0,
+    };
+    let decoded = decode_gzip(&mut input, io::sink(), false)?;
+    Ok((input.bytes, decoded))
 }
 
 fn print_gzip_listing(name: &str, compressed: u64, plain: u64, overhead: u64) {
