@@ -97,6 +97,55 @@ fn fuser_silent_no_match_has_status_one() {
 }
 
 #[test]
+fn fuser_inode_matching_finds_hard_links_and_preserves_mount_matching() {
+    let scratch = Scratch::new("fuser-inode");
+    let original = scratch.path().join("open");
+    let alias = scratch.path().join("hard-link");
+    let _open = fs::File::create(&original).expect("open original");
+    fs::hard_link(&original, &alias).expect("create hard link");
+
+    let pid = std::process::id().to_string();
+    for (flag, path) in [("-I", alias.as_path()), ("-Im", scratch.path())] {
+        let output = run(
+            &scratch,
+            "fuser",
+            &[flag, path.to_str().expect("UTF-8 path")],
+        );
+        assert!(output.status.success());
+        let pids = String::from_utf8(output.stdout).expect("fuser PIDs are ASCII");
+        assert!(
+            pids.split_whitespace().any(|entry| entry == pid.as_str()),
+            "{pids}"
+        );
+    }
+}
+
+#[test]
+fn fuser_inode_matching_ignores_equal_inodes_on_other_devices() {
+    use std::os::unix::fs::MetadataExt;
+
+    let open = fs::File::open("/proc").expect("open procfs root");
+    let proc = open.metadata().expect("stat procfs root");
+    let dev = fs::metadata("/dev").expect("stat /dev root");
+    if proc.dev() == dev.dev() || proc.ino() != dev.ino() {
+        // The mount layout may not supply this collision; the matcher unit test does.
+        return;
+    }
+
+    let scratch = Scratch::new("fuser-inode-collision");
+    let pid = std::process::id().to_string();
+    for (path, expected) in [("/proc", true), ("/dev", false)] {
+        let output = run(&scratch, "fuser", &["-I", path]);
+        let pids = String::from_utf8(output.stdout).expect("fuser PIDs are ASCII");
+        assert_eq!(
+            pids.split_whitespace().any(|entry| entry == pid.as_str()),
+            expected,
+            "{path}: {pids}"
+        );
+    }
+}
+
+#[test]
 fn lslocks_json_has_typed_root() {
     let scratch = Scratch::new("lslocks");
     let output = run(&scratch, "lslocks", &["-J", "-n", "-o", "PID,TYPE,MODE"]);

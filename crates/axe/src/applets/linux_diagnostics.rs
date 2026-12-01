@@ -440,7 +440,6 @@ struct FuserOptions {
     namespace: Option<String>,
     users: bool,
     verbose: bool,
-    inode: bool,
     is_mountpoint: bool,
     kill: bool,
     interactive: bool,
@@ -569,7 +568,7 @@ fn run_fuser(args: Vec<OsString>) -> Result<i32, String> {
             eprintln!(
                 "Usage: fuser [-avsuIM] [-4|-6] [-c|-m] [-n file|tcp|udp] NAME...\n\
                  -a show unused names, -s silent, -u show users, -v verbose,\n\
-                 -I compare inodes, -M require mount point, -k kill (read-only access scan)\n\
+                 -I compare files by device and inode, -M require mount point, -k kill (read-only access scan)\n\
                  -i ask before killing, -w kill only writable users, -l list signals\n\
                  -f is accepted and ignored; -SIGNAL and -NUM select a signal"
             );
@@ -597,7 +596,6 @@ fn run_fuser(args: Vec<OsString>) -> Result<i32, String> {
             "--silent" => options.silent = true,
             "--user" => options.users = true,
             "--verbose" => options.verbose = true,
-            "--inode" => options.inode = true,
             "--ismountpoint" => options.is_mountpoint = true,
             "--ipv4" => options.ipv4 = true,
             "--ipv6" => options.ipv6 = true,
@@ -606,7 +604,8 @@ fn run_fuser(args: Vec<OsString>) -> Result<i32, String> {
             "--interactive" => options.interactive = true,
             "--writeonly" => options.writeonly = true,
             "--list-signals" => options.list_signals = true,
-            "--force" => {}
+            // File matching already uses device and inode.
+            "--inode" | "--force" => {}
             _ => {
                 if let Some(signal) = parse_signal_option(&value)? {
                     options.signal = signal;
@@ -628,9 +627,8 @@ fn run_fuser(args: Vec<OsString>) -> Result<i32, String> {
                         'c' | 'm' => options.mount = true,
                         'u' => options.users = true,
                         'v' => options.verbose = true,
-                        'I' => options.inode = true,
                         'M' => options.is_mountpoint = true,
-                        'f' => {}
+                        'I' | 'f' => {}
                         'k' => options.kill = true,
                         'i' => options.interactive = true,
                         'w' => options.writeonly = true,
@@ -844,13 +842,16 @@ fn fd_is_writable(pid: u32, fd: &OsStr) -> bool {
         .unwrap_or(false)
 }
 
+fn file_identity_matches(target: (u64, u64), candidate: (u64, u64), mount: bool) -> bool {
+    candidate.0 == target.0 && (mount || candidate.1 == target.1)
+}
+
 fn file_matches(
     processes: &[ProcessInfo],
     target: &Metadata,
     options: &FuserOptions,
 ) -> Vec<FuserMatch> {
-    let target_dev = target.dev();
-    let target_ino = target.ino();
+    let target = (target.dev(), target.ino());
     let mut matches = Vec::new();
     for process in processes {
         let mut access = None;
@@ -861,14 +862,7 @@ fn file_matches(
             let Some(metadata) = fd.metadata else {
                 continue;
             };
-            let matched = if options.mount {
-                metadata.dev() == target_dev
-            } else if options.inode {
-                metadata.ino() == target_ino
-            } else {
-                metadata.dev() == target_dev && metadata.ino() == target_ino
-            };
-            if matched {
+            if file_identity_matches(target, (metadata.dev(), metadata.ino()), options.mount) {
                 access = Some(if fd.name == OsStr::new("cwd") {
                     "c"
                 } else if fd.name == OsStr::new("root") {
@@ -3428,6 +3422,17 @@ mod tests {
         assert_eq!(query.local_port, Some(8080));
         assert_eq!(query.remote_host.as_deref(), Some("127.0.0.1"));
         assert_eq!(query.remote_port, Some(443));
+    }
+
+    #[test]
+    fn fuser_file_identity_requires_same_device_even_for_equal_inodes() {
+        let target = (7, 42);
+        for mount in [false, true] {
+            assert!(!file_identity_matches(target, (8, 42), mount));
+            assert!(file_identity_matches(target, (7, 42), mount));
+        }
+        assert!(!file_identity_matches(target, (7, 43), false));
+        assert!(file_identity_matches(target, (7, 43), true));
     }
 
     fn test_tree_process(pid: u32, ppid: u32, name: &[u8]) -> TreeProcess {
