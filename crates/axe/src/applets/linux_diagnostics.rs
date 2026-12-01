@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1827,45 +1828,7 @@ fn run_pstree(args: Vec<OsString>) -> Result<(), String> {
         output.push_str(&chain.join("---"));
         output.push('\n');
     } else {
-        let mut children = HashMap::<u32, Vec<u32>>::new();
-        for process in processes.values() {
-            if processes.contains_key(&process.ppid) && process.ppid != process.pid {
-                children.entry(process.ppid).or_default().push(process.pid);
-            }
-        }
-        for ids in children.values_mut() {
-            if options.numeric {
-                ids.sort_unstable();
-            } else if let Some(namespace) = options.ns_sort.as_deref() {
-                ids.sort_unstable_by_key(|pid| {
-                    processes
-                        .get(pid)
-                        .and_then(|process| process.namespaces.get(namespace))
-                        .copied()
-                        .unwrap_or_default()
-                });
-            } else {
-                ids.sort_unstable_by_key(|pid| {
-                    processes
-                        .get(pid)
-                        .map(|process| process.name.to_ascii_lowercase())
-                        .unwrap_or_default()
-                });
-            }
-        }
-        for (index, pid) in selected.iter().enumerate() {
-            if index != 0 {
-                output.push('\n');
-            }
-            let Some(root) = processes.get(pid) else {
-                continue;
-            };
-            output.push_str(&tree_display(root, &options));
-            render_tree_children(*pid, "", &processes, &children, &options, &mut output);
-        }
-        if !output.is_empty() {
-            output.push('\n');
-        }
+        render_pstree_forest(&processes, &selected, &options, &mut output);
     }
     print!("{output}");
     Ok(())
@@ -2050,159 +2013,228 @@ fn tree_display(process: &TreeProcess, options: &PstreeOptions) -> String {
     value
 }
 
-fn subtree_signature(
+#[derive(Clone, Copy)]
+struct TreeBranch {
     pid: u32,
+    count: usize,
+}
+
+fn render_pstree_forest(
     processes: &BTreeMap<u32, TreeProcess>,
-    children: &HashMap<u32, Vec<u32>>,
-) -> String {
-    fn visit(
-        pid: u32,
-        processes: &BTreeMap<u32, TreeProcess>,
-        children: &HashMap<u32, Vec<u32>>,
-        active: &mut HashSet<u32>,
-        depth: usize,
-    ) -> String {
-        let Some(process) = processes.get(&pid) else {
-            return String::new();
-        };
-        if depth > 128 || !active.insert(pid) {
-            return format!("{}[]", ProcText(&process.name));
+    roots: &[u32],
+    options: &PstreeOptions,
+    output: &mut String,
+) {
+    let mut children = HashMap::<u32, Vec<TreeBranch>>::new();
+    for process in processes.values() {
+        if processes.contains_key(&process.ppid) && process.ppid != process.pid {
+            children.entry(process.ppid).or_default().push(TreeBranch {
+                pid: process.pid,
+                count: 1,
+            });
         }
-        let mut child_signatures = children
-            .get(&pid)
-            .into_iter()
-            .flatten()
-            .map(|child| visit(*child, processes, children, active, depth + 1))
-            .collect::<Vec<_>>();
-        child_signatures.sort_unstable();
-        active.remove(&pid);
-        format!(
-            "{}[{}]",
-            ProcText(&process.name),
-            child_signatures.join("|")
-        )
     }
 
-    visit(pid, processes, children, &mut HashSet::new(), 0)
+    // The BTreeMap already gives siblings in PID order.
+    if !options.numeric {
+        for siblings in children.values_mut() {
+            if let Some(namespace) = options.ns_sort.as_deref() {
+                siblings.sort_unstable_by_key(|child| {
+                    processes[&child.pid]
+                        .namespaces
+                        .get(namespace)
+                        .copied()
+                        .unwrap_or_default()
+                });
+            } else if options.no_compact {
+                siblings.sort_unstable_by(|a, b| {
+                    processes[&a.pid]
+                        .name
+                        .iter()
+                        .map(u8::to_ascii_lowercase)
+                        .cmp(processes[&b.pid].name.iter().map(u8::to_ascii_lowercase))
+                });
+            } else {
+                siblings.sort_unstable_by_key(|child| &processes[&child.pid].name);
+            }
+        }
+    }
+
+    if !options.no_compact
+        && !options.pids
+        && !options.groups
+        && !options.arguments
+        && !options.ns_changes
+        && !options.uid_changes
+        && !options.security
+        && options.ns_sort.is_none()
+        && options.highlight_pid.is_none()
+    {
+        compact_tree_children(processes, roots, &mut children, options.hide_threads);
+    }
+
+    let mut prefix = String::new();
+    for (index, pid) in roots.iter().enumerate() {
+        if index != 0 {
+            output.push('\n');
+        }
+        output.push_str(&tree_display(&processes[pid], options));
+        render_tree_children(*pid, &mut prefix, processes, &children, options, output);
+    }
+    if !output.is_empty() {
+        output.push('\n');
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct TreeIdentity<'a> {
+    name: &'a [u8],
+    children: Vec<(usize, usize)>,
+    threads: Vec<&'a [u8]>,
+}
+
+fn compact_tree_children(
+    processes: &BTreeMap<u32, TreeProcess>,
+    roots: &[u32],
+    children: &mut HashMap<u32, Vec<TreeBranch>>,
+    hide_threads: bool,
+) {
+    let mut identities = HashMap::new();
+    let mut interned = HashMap::new();
+    let mut pending = Vec::new();
+    for &root in roots {
+        pending.push((root, false));
+        while let Some((pid, expanded)) = pending.pop() {
+            if !expanded {
+                let std::collections::hash_map::Entry::Vacant(entry) = identities.entry(pid) else {
+                    continue;
+                };
+                entry.insert(None);
+                pending.push((pid, true));
+                if let Some(branches) = children.get(&pid) {
+                    pending.extend(branches.iter().map(|branch| (branch.pid, false)));
+                }
+                continue;
+            }
+
+            let process = &processes[&pid];
+            let identity = TreeIdentity {
+                name: &process.name,
+                children: children
+                    .get_mut(&pid)
+                    .map_or_else(Vec::new, |branches| compact_siblings(branches, &identities)),
+                threads: if hide_threads {
+                    Vec::new()
+                } else {
+                    process
+                        .threads
+                        .iter()
+                        .map(|thread| thread.name.as_slice())
+                        .collect()
+                },
+            };
+            let next_id = interned.len();
+            let id = *interned.entry(identity).or_insert(next_id);
+            identities.insert(pid, Some(id));
+        }
+    }
+}
+
+fn compact_siblings(
+    branches: &mut Vec<TreeBranch>,
+    identities: &HashMap<u32, Option<usize>>,
+) -> Vec<(usize, usize)> {
+    if let [branch] = branches.as_slice() {
+        if let Some(id) = identities[&branch.pid] {
+            return vec![(id, 1)];
+        }
+        branches.clear();
+        return Vec::new();
+    }
+
+    let mut groups = HashMap::<usize, usize>::new();
+    let mut kept = 0;
+    for index in 0..branches.len() {
+        let branch = branches[index];
+        // An unfinished child is a back edge in the /proc snapshot.
+        let Some(id) = identities[&branch.pid] else {
+            continue;
+        };
+        let group = *groups.entry(id).or_insert(kept);
+        if group == kept {
+            branches[kept] = branch;
+            kept += 1;
+        } else {
+            branches[group].count += 1;
+        }
+    }
+    branches.truncate(kept);
+
+    let mut counts = groups
+        .into_iter()
+        .map(|(id, group)| (id, branches[group].count))
+        .collect::<Vec<_>>();
+    counts.sort_unstable();
+    counts
+}
+
+fn tree_branch(options: &PstreeOptions, last: bool) -> (&'static str, &'static str) {
+    if options.unicode {
+        if last {
+            ("└─ ", "   ")
+        } else {
+            ("├─ ", "│  ")
+        }
+    } else if last {
+        ("`- ", "   ")
+    } else if options.vt100 {
+        ("q- ", "x  ")
+    } else {
+        ("|- ", "|  ")
+    }
 }
 
 fn render_tree_children(
     pid: u32,
-    prefix: &str,
+    prefix: &mut String,
     processes: &BTreeMap<u32, TreeProcess>,
-    children: &HashMap<u32, Vec<u32>>,
+    children: &HashMap<u32, Vec<TreeBranch>>,
     options: &PstreeOptions,
     output: &mut String,
 ) {
-    let mut ids = children.get(&pid).cloned().unwrap_or_default();
-    if options.numeric {
-        ids.sort_unstable();
-    } else if let Some(namespace) = options.ns_sort.as_deref() {
-        ids.sort_unstable_by_key(|child| {
-            processes
-                .get(child)
-                .and_then(|process| process.namespaces.get(namespace))
-                .copied()
-                .unwrap_or_default()
-        });
-    } else if !options.no_compact {
-        ids.sort_unstable_by_key(|child| processes.get(child).map(|process| process.name.clone()));
-    }
-    let compact_ids = ids.clone();
-    let thread_count = processes
-        .get(&pid)
-        .filter(|_| !options.hide_threads)
-        .map_or(0, |process| process.threads.len());
-    let child_count = ids.len();
-    let total = child_count + thread_count;
-    for (index, child) in ids.into_iter().enumerate() {
-        let last = index + 1 == total;
-        let (branch, next) = if options.unicode {
-            (
-                if last { "└─ " } else { "├─ " },
-                if last { "   " } else { "│  " },
-            )
-        } else if options.vt100 {
-            (
-                if last { "`- " } else { "q- " },
-                if last { "   " } else { "x  " },
-            )
-        } else {
-            (
-                if last { "`- " } else { "|- " },
-                if last { "   " } else { "|  " },
-            )
-        };
-        let Some(process) = processes.get(&child) else {
-            continue;
-        };
-        let compact = !options.no_compact
-            && !options.pids
-            && !options.groups
-            && !options.arguments
-            && !options.ns_changes
-            && !options.uid_changes
-            && !options.security
-            && options.ns_sort.is_none()
-            && options.highlight_pid.is_none();
-        let signature = compact.then(|| subtree_signature(child, processes, children));
-        let repeat_count = signature.as_ref().map_or(1, |signature| {
-            compact_ids
-                .iter()
-                .filter(|other| {
-                    subtree_signature(**other, processes, children).as_str() == signature.as_str()
-                })
-                .count()
-        });
-        if repeat_count > 1
-            && compact_ids[..index].iter().any(|other| {
-                subtree_signature(*other, processes, children).as_str()
-                    == signature.as_deref().unwrap_or_default()
-            })
-        {
-            continue;
-        }
-        let mut display = tree_display(process, options);
-        if repeat_count > 1 {
-            display.push_str(&format!("---{repeat_count}*"));
-        }
+    let branches = children.get(&pid).map_or(&[][..], Vec::as_slice);
+    let threads = if options.hide_threads {
+        &[]
+    } else {
+        processes[&pid].threads.as_slice()
+    };
+    for (index, child) in branches.iter().enumerate() {
+        let (branch, next) =
+            tree_branch(options, index + 1 == branches.len() && threads.is_empty());
         output.push('\n');
         output.push_str(prefix);
         output.push_str(branch);
-        output.push_str(&display);
-        render_tree_children(
-            child,
-            &format!("{prefix}{next}"),
-            processes,
-            children,
-            options,
-            output,
-        );
+        output.push_str(&tree_display(&processes[&child.pid], options));
+        if child.count > 1 {
+            let _ = write!(output, "---{}*", child.count);
+        }
+        let prefix_len = prefix.len();
+        prefix.push_str(next);
+        render_tree_children(child.pid, prefix, processes, children, options, output);
+        prefix.truncate(prefix_len);
     }
-    if let Some(process) = processes.get(&pid)
-        && !options.hide_threads
-    {
-        for (offset, thread) in process.threads.iter().enumerate() {
-            let last = child_count + offset + 1 == total;
-            let (branch, _) = if options.unicode {
-                (if last { "└─ " } else { "├─ " }, "")
-            } else if options.vt100 {
-                (if last { "`- " } else { "q- " }, "")
-            } else {
-                (if last { "`- " } else { "|- " }, "")
-            };
-            let mut value = if options.thread_names {
-                ProcText(&thread.name).to_string()
-            } else {
-                format!("{{{}}}", ProcText(&thread.name))
-            };
-            if options.pids {
-                value.push_str(&format!("({})", thread.tid));
-            }
-            output.push('\n');
-            output.push_str(prefix);
-            output.push_str(branch);
-            output.push_str(&value);
+    for (index, thread) in threads.iter().enumerate() {
+        let (branch, _) = tree_branch(options, index + 1 == threads.len());
+        output.push('\n');
+        output.push_str(prefix);
+        output.push_str(branch);
+        if options.thread_names {
+            let _ = write!(output, "{}", ProcText(&thread.name));
+        } else {
+            let _ = write!(output, "{{{}}}", ProcText(&thread.name));
+        }
+        if options.pids {
+            let _ = write!(output, "({})", thread.tid);
         }
     }
 }
@@ -3396,6 +3428,97 @@ mod tests {
         assert_eq!(query.local_port, Some(8080));
         assert_eq!(query.remote_host.as_deref(), Some("127.0.0.1"));
         assert_eq!(query.remote_port, Some(443));
+    }
+
+    fn test_tree_process(pid: u32, ppid: u32, name: &[u8]) -> TreeProcess {
+        TreeProcess {
+            pid,
+            ppid,
+            pgrp: pid,
+            uid: 0,
+            name: name.into(),
+            arguments: Vec::new(),
+            threads: Vec::new(),
+            namespaces: BTreeMap::new(),
+            security: None,
+        }
+    }
+
+    #[test]
+    fn pstree_compacts_wide_nonadjacent_siblings_in_first_seen_order() {
+        let mut processes = BTreeMap::from([(1, test_tree_process(1, 0, b"root"))]);
+        for pid in 2..=513 {
+            processes.insert(pid, test_tree_process(pid, 1, b"worker"));
+        }
+        processes.insert(3, test_tree_process(3, 1, b"other"));
+        for pid in 514..=1025 {
+            let ppid = pid - 512;
+            if ppid != 3 {
+                processes.insert(pid, test_tree_process(pid, ppid, b"helper"));
+            }
+        }
+        let options = PstreeOptions {
+            numeric: true,
+            ..PstreeOptions::default()
+        };
+        let mut output = String::new();
+        render_pstree_forest(&processes, &[1], &options, &mut output);
+        assert_eq!(output, "root\n|- worker---511*\n|  `- helper\n`- other\n");
+    }
+
+    #[test]
+    fn pstree_compaction_distinguishes_visible_thread_names_and_counts() {
+        let mut processes = BTreeMap::from([(1, test_tree_process(1, 0, b"root"))]);
+        for (pid, names) in [
+            (2, &[b"io".as_slice()][..]),
+            (3, &[b"db".as_slice()][..]),
+            (4, &[b"io".as_slice(), b"io".as_slice()][..]),
+            (5, &[b"io".as_slice()][..]),
+        ] {
+            let mut process = test_tree_process(pid, 1, b"worker");
+            process.threads = names
+                .iter()
+                .zip(10 * pid..)
+                .map(|(&name, tid)| TreeThread {
+                    tid,
+                    name: name.into(),
+                })
+                .collect();
+            processes.insert(pid, process);
+        }
+        let mut options = PstreeOptions::default();
+        let mut output = String::new();
+        render_pstree_forest(&processes, &[1], &options, &mut output);
+        assert_eq!(
+            output,
+            "root\n|- worker---2*\n|  `- {io}\n|- worker\n|  `- {db}\n`- worker\n   |- {io}\n   `- {io}\n"
+        );
+
+        options.hide_threads = true;
+        output.clear();
+        render_pstree_forest(&processes, &[1], &options, &mut output);
+        assert_eq!(output, "root\n`- worker---4*\n");
+    }
+
+    #[test]
+    fn pstree_does_not_confuse_name_punctuation_with_tree_structure() {
+        let processes = [
+            test_tree_process(1, 0, b"root"),
+            test_tree_process(2, 1, b"worker"),
+            test_tree_process(3, 1, b"worker"),
+            test_tree_process(4, 2, b"x[]|y"),
+            test_tree_process(5, 3, b"x"),
+            test_tree_process(6, 3, b"y"),
+        ]
+        .into_iter()
+        .map(|process| (process.pid, process))
+        .collect();
+        let mut output = String::new();
+        render_pstree_forest(&processes, &[1], &PstreeOptions::default(), &mut output);
+        assert_eq!(
+            output,
+            "root\n|- worker\n|  `- x[]|y\n`- worker\n   |- x\n   `- y\n"
+        );
     }
 
     #[test]
