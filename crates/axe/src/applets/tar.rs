@@ -465,17 +465,7 @@ impl Options {
             Some(path) if path != OsStr::new("-") => Box::new(File::open(path)?),
             _ => Box::new(io::stdin().lock()),
         };
-        let mut input = BufReader::new(input);
-        let compression = self
-            .compression
-            .or_else(|| detect_compression(input.fill_buf().ok()?));
-        let input: Box<dyn Read> = match compression {
-            Some(Compression::Gzip) => Box::new(MultiGzDecoder::new(input)),
-            Some(Compression::Bzip2) => Box::new(MultiBzDecoder::new(input)),
-            Some(Compression::Xz) => Box::new(XzReader::new(input, true)),
-            Some(Compression::Zstd) => Box::new(zstd::stream::read::Decoder::new(input)?),
-            None => Box::new(input),
-        };
+        let (input, compressed) = archive_reader(input, self.compression)?;
 
         let mut archive = tar::Archive::new(input);
         if !list && !self.to_stdout {
@@ -619,7 +609,7 @@ impl Options {
 
         // The tar end marker can precede the compression trailer.
         if reached_end
-            && compression.is_some()
+            && compressed
             && let Err(error) = io::copy(&mut archive.into_inner(), &mut io::sink())
         {
             eprintln!("tar: {error}");
@@ -1072,6 +1062,36 @@ fn detect_compression(prefix: &[u8]) -> Option<Compression> {
     } else {
         None
     }
+}
+
+fn archive_reader(
+    mut input: impl Read + 'static,
+    compression: Option<Compression>,
+) -> io::Result<(Box<dyn Read>, bool)> {
+    let mut prefix = [0; 6];
+    let mut length = 0;
+    let compression = if compression.is_none() {
+        while length < prefix.len() {
+            match input.read(&mut prefix[length..]) {
+                Ok(0) => break,
+                Ok(count) => length += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        detect_compression(&prefix[..length])
+    } else {
+        compression
+    };
+    let input = io::Cursor::new(prefix).take(length as u64).chain(input);
+    let reader: Box<dyn Read> = match compression {
+        Some(Compression::Gzip) => Box::new(MultiGzDecoder::new(input)),
+        Some(Compression::Bzip2) => Box::new(MultiBzDecoder::new(input)),
+        Some(Compression::Xz) => Box::new(XzReader::new(BufReader::new(input), true)),
+        Some(Compression::Zstd) => Box::new(zstd::stream::read::Decoder::new(input)?),
+        None => Box::new(BufReader::new(input)),
+    };
+    Ok((reader, compression.is_some()))
 }
 
 fn pattern_path_bytes(path: &Path) -> &[u8] {
@@ -1724,4 +1744,77 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn done() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_reader_detects_and_replays_fragmented_signatures() {
+        struct ByteReads {
+            input: io::Cursor<Vec<u8>>,
+            interrupt: bool,
+        }
+
+        impl Read for ByteReads {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let length = buffer.len().min(1);
+                self.input.read(&mut buffer[..length])
+            }
+        }
+
+        let payload = b"archive payload".as_slice();
+        let mut gzip = GzEncoder::new(Vec::new(), GzipCompression::default());
+        gzip.write_all(payload).unwrap();
+        let mut bzip2 = BzEncoder::new(Vec::new(), Bzip2Compression::default());
+        bzip2.write_all(payload).unwrap();
+        let mut xz = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
+        xz.write_all(payload).unwrap();
+        let zstd = zstd::stream::encode_all(payload, 1).unwrap();
+        let mut skippable = b"\x5f\x2a\x4d\x18\x04\0\0\0skip".to_vec();
+        skippable.extend_from_slice(&zstd);
+        for (format, bytes, expected) in [
+            ("plain", payload.to_vec(), payload),
+            ("short prefix", b"\xfd7zX".to_vec(), b"\xfd7zX".as_slice()),
+            ("gzip", gzip.finish().unwrap(), payload),
+            ("bzip2", bzip2.finish().unwrap(), payload),
+            ("xz", xz.finish().unwrap(), payload),
+            ("zstd", zstd, payload),
+            ("zstd with skippable frame", skippable, payload),
+        ] {
+            let (mut reader, _) = archive_reader(
+                ByteReads {
+                    input: io::Cursor::new(bytes),
+                    interrupt: true,
+                },
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{format}: {error}"));
+            let mut output = Vec::new();
+            reader
+                .read_to_end(&mut output)
+                .unwrap_or_else(|error| panic!("{format}: {error}"));
+            assert_eq!(output, expected, "{format}");
+        }
+    }
+
+    #[test]
+    fn archive_reader_propagates_io_errors_after_a_partial_signature() {
+        struct Fails;
+
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("archive probe failed"))
+            }
+        }
+
+        let Err(error) = archive_reader(b"\x1f".as_slice().chain(Fails), None) else {
+            panic!("archive reader swallowed a probe error");
+        };
+        assert_eq!(error.to_string(), "archive probe failed");
+    }
 }

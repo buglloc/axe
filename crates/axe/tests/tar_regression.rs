@@ -1525,6 +1525,34 @@ fn auto_compression_and_zstd_detection_preserve_archive_contents() {
 }
 
 #[test]
+fn zstd_skippable_frame_is_detected_before_a_tar_archive_on_stdin() {
+    let scratch = Scratch::new();
+    let mut builder = Builder::new(Vec::new());
+    member(
+        &mut builder,
+        Encoding::Header,
+        "data",
+        EntryType::Regular,
+        None,
+        b"streamed payload\n",
+    );
+    let archive = builder.into_inner().unwrap();
+    let mut compressed = b"\x50\x2a\x4d\x18\x04\0\0\0skip".to_vec();
+    compressed.extend(zstd::stream::encode_all(archive.as_slice(), 1).unwrap());
+    let mut child = command(scratch.path())
+        .args(["--applet", "tar", "--", "-xOf", "-", "data"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start streaming tar");
+    child.stdin.take().unwrap().write_all(&compressed).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_status(&output, 0);
+    assert_eq!(output.stdout, b"streamed payload\n");
+}
+
+#[test]
 fn dereference_creates_regular_files_and_directory_contents_but_rejects_cycles() {
     let scratch = Scratch::new();
     fs::create_dir(scratch.path().join("real")).unwrap();
