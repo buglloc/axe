@@ -131,6 +131,8 @@ Naabu supports embedded service fingerprinting and opt-in UDP payloads with `-uP
 
 The `nuclei` package includes pinned `nuclei-templates`; no separate template download is needed on first run.
 
+`osv-scanner scan source -r .` scans project dependencies against OSV.dev. Online scans send dependency metadata to the services described in [OSV-Scanner's privacy notes](https://github.com/google/osv-scanner#data-sources-and-privacy). To scan without network access, use `osv-scanner scan source --offline -r .` and provision the [local OSV database](https://google.github.io/osv-scanner/usage/offline-mode/) separately. The Store package does not bundle that database.
+
 `betterleaks` embeds its default detection rules, tokenizer, and word list. Filesystem and stdin scans do not require Git; history and clone modes require `git` on `PATH`. Live credential validation is opt-in with `--validation` and sends detected credentials to provider APIs. Use `--redact` when writing reports that must not expose secrets.
 
 Pass `--config FILE` for repository-specific Betterleaks rules. Loading `.betterleaks.toml` and `.gitleaks.toml` automatically requires `--unsafe-auto-load-config`; using local Git configuration requires `--trust-local-git-config`. Enable either only for trusted repositories.

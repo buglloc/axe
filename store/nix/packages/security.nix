@@ -243,4 +243,54 @@ in {
     packageFor = nucleiPackageFor;
     entrypoint = "bin/nuclei";
   };
+
+  osv-scanner = mkNixpkgsBinary {
+    name = "osv-scanner";
+    synopsis = "Scan project dependencies and container images for known vulnerabilities";
+    systems = portableSystems;
+    packageFor = _: targetPkgs:
+      buildPkgs.buildGo127Module (finalAttrs: {
+        pname = "osv-scanner";
+        version = "2.7.1";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "google";
+          repo = "osv-scanner";
+          rev = "02f96a40691c2d155fdda799af436e111231e365";
+          hash = "sha256-eIfrC9g7Y93DsuzN39X6GZAtS4xsKFyE4eXxL56tn+g=";
+        };
+        vendorHash = "sha256-8fB4ktq0sgFmWJ64NyiMYJZ1Q9sPiLlHpyFmIuu25iA=";
+        env.CGO_ENABLED = 0;
+        ldflags = [
+          "-s"
+          "-w"
+          "-linkmode=internal"
+          "-X=github.com/google/osv-scanner/v2/internal/version.OSVVersion=${finalAttrs.version}"
+          "-X=github.com/google/osv-scanner/v2/cmd/osv-scanner/internal/cmd.commit=${finalAttrs.src.rev}"
+        ];
+        # Keep every target on the Linux builder, including the Mach-O binary.
+        postConfigure = ''
+          export GOOS=${targetPkgs.go_1_27.GOOS} GOARCH=${targetPkgs.go_1_27.GOARCH}
+          # The relative scan path is not a runtime dependency. Keep its
+          # components separate so the Go string table cannot form /nix/store/.
+          extractor=vendor/github.com/google/osv-scalibr/extractor/filesystem/os/nix/nix.go
+          chmod u+w "$extractor"
+          substituteInPlace "$extractor" \
+            --replace-fail '!strings.HasPrefix(path, "nix/store/")' \
+              'len(path) < 10 || path[:4] != "nix/" || path[4:10] != "store/"'
+        '';
+        buildPhase = ''
+          runHook preBuild
+          go build -buildmode=exe -p "$NIX_BUILD_CORES" -ldflags "''${ldflags[*]}" \
+            -o "$TMPDIR/osv-scanner" ./cmd/osv-scanner
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 "$TMPDIR/osv-scanner" "$out/bin/osv-scanner"
+          runHook postInstall
+        '';
+        dontStrip = true;
+        doCheck = false;
+      });
+  };
 }
