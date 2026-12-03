@@ -2,6 +2,27 @@
 title = "Changelog"
 +++
 
+## [v0.21.0](https://github.com/buglloc/axe/releases/tag/v0.21.0) — 2026-12-03
+
+### Highlights
+
+- AXE Store adds OSV-Scanner 2.7.1 for scanning project dependencies and container images for known vulnerabilities. Dependency scans can run online or offline. ([4409501](https://github.com/buglloc/axe/commit/44095018441791b27109b1952a30a62134c1c834))
+
+### Changes
+
+- `gzip -l` streams compressed input from files and standard input instead of loading it all into memory. ([c1f4b28](https://github.com/buglloc/axe/commit/c1f4b2847135455a1e3c0c7684279c018f507b8a))
+- Socket-only `lsof` queries skip probes for working directories, root directories, executables, and mapped files. ([1243006](https://github.com/buglloc/axe/commit/1243006bd93cf558ab02ac1673e8f3f87b27b189))
+
+### Fixes
+
+- On Linux, AXE can determine whether an executable’s mount is `noexec` without `/proc/self/mountinfo`. The check follows symlinks to the executable. ([26ff189](https://github.com/buglloc/axe/commit/26ff189d591953c631df9a130e39535ad9317e4c))
+- `tar` detects compression even when the signature arrives across several short reads, such as on piped input. ([23876ad](https://github.com/buglloc/axe/commit/23876ad348c750d8351fe8a38dea8a35d979ee68))
+- `vzik cgroup inspect` reads the current cgroup’s properties from its visible cgroup v2 mount, including delegated mounts outside `/sys/fs/cgroup`. ([57d0b36](https://github.com/buglloc/axe/commit/57d0b3617dd33b7bfe8db58027188b189dbd96dc))
+- Vzik tracks internet sockets with inode zero by their local and remote endpoints, so one TCP `TIME_WAIT` socket can disappear without masking another. ([66aa08b](https://github.com/buglloc/axe/commit/66aa08b3b108d4f8d00ef76c9e79aca7c2be9b7e))
+- Vzik monitoring ends when the last provider exits. If one provider fails while others are still active, monitoring continues. ([ef0cba4](https://github.com/buglloc/axe/commit/ef0cba4a4fe3ad48d26179f81c492b7ac38bc810))
+- `fuser -I` matches files by both device and inode. Hard links still match, but files on different devices with the same inode number do not. ([0cdf32a](https://github.com/buglloc/axe/commit/0cdf32a12d366687251893bb6e554d2a2331a114))
+- In compact output, `pstree` groups identical sibling subtrees even when they are not adjacent, and keeps branches separate when their visible thread names or counts differ. ([52af79a](https://github.com/buglloc/axe/commit/52af79a318c187b14c2731d1fe81dc8b2500dd37))
+
 ## [v0.20.0](https://github.com/buglloc/axe/releases/tag/v0.20.0) — 2026-11-28
 
 ### Highlights
