@@ -303,6 +303,8 @@ To regenerate the inventory, build and publish the packages, and replace the edi
 just store-sync
 ```
 
+The publisher retries temporary S3 read failures, including interrupted downloads. Existing objects are still checked before the Index is updated.
+
 Publication rejects attempts to remove previously published tool, channel, or target entries. For an intentional removal, review the affected consumers before running `AXE_STORE_ALLOW_TARGET_REMOVAL=1 just store-sync`. This override permits removal; it does not migrate installed binaries.
 
 Review and commit the updated `store/bootstrap.json` and `store/bootstrap-index.cbor.zst` together before an AXE release. Store publication does not publish AXE binaries; follow [Local releases](release.md) for that.

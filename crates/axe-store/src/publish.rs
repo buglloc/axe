@@ -670,6 +670,7 @@ impl ObjectSink for DirectorySink {
 
 const S3_SIGNED_URL_TTL: Duration = Duration::from_secs(15 * 60);
 const S3_ERROR_BODY_LIMIT: u64 = 64 * 1024;
+const S3_GET_ATTEMPTS: usize = 3;
 const S3_IMMUTABLE_PUT_ATTEMPTS: usize = 12;
 const S3_MULTIPART_MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 const S3_MULTIPART_MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -1143,20 +1144,21 @@ impl S3Sink {
         expected_size: u64,
         expected_digest: Digest,
     ) -> Result<Option<bool>, String> {
-        let Some(mut response) = self.get_response(key)? else {
-            return Ok(None);
-        };
-        if response
-            .body()
-            .content_length()
-            .is_some_and(|size| size != expected_size)
-        {
-            return Ok(Some(false));
-        }
-        let reader = response.body_mut().as_reader();
-        digest_matches(reader, expected_size, expected_digest)
-            .map(Some)
-            .map_err(|error| format!("read s3://{}/{key}: {error}", self.bucket.name()))
+        self.get_with_retry(key, |mut response| {
+            if response
+                .body()
+                .content_length()
+                .is_some_and(|size| size != expected_size)
+            {
+                return Ok(false);
+            }
+            digest_matches(
+                response.body_mut().as_reader(),
+                expected_size,
+                expected_digest,
+            )
+            .map_err(ureq::Error::from)
+        })
     }
 
     fn read_multipart_completion(
@@ -1399,44 +1401,66 @@ impl S3Sink {
         })
     }
 
-    fn get_response(&self, key: &str) -> Result<Option<ureq::http::Response<ureq::Body>>, String> {
+    fn get_with_retry<T>(
+        &self,
+        key: &str,
+        read: impl Fn(ureq::http::Response<ureq::Body>) -> Result<T, ureq::Error>,
+    ) -> Result<Option<T>, String> {
         let object = self.key(key);
         let action = self.bucket.get_object(Some(&self.credentials), &object);
-        let url = action.sign(S3_SIGNED_URL_TTL);
-        let mut response = self
-            .agent
-            .get(url.as_str())
-            .call()
-            .map_err(|error| self.request_error("GET", key, error))?;
+        for attempt in 1..=S3_GET_ATTEMPTS {
+            let url = action.sign(S3_SIGNED_URL_TTL);
+            let (failure, retryable) = match self.agent.get(url.as_str()).call() {
+                Ok(mut response) => match response.status() {
+                    ureq::http::StatusCode::NOT_FOUND => return Ok(None),
+                    status if status.is_success() => match read(response) {
+                        Ok(value) => return Ok(Some(value)),
+                        Err(error) => {
+                            let retryable = retryable_s3_request_error(&error);
+                            (self.request_error("read", key, error), retryable)
+                        }
+                    },
+                    status => (
+                        self.response_error("GET", key, &mut response),
+                        retryable_s3_status(status),
+                    ),
+                },
+                Err(error) => {
+                    let retryable = retryable_s3_request_error(&error);
+                    (self.request_error("GET", key, error), retryable)
+                }
+            };
+            if !retryable || attempt == S3_GET_ATTEMPTS {
+                return Err(failure);
+            }
 
-        if response.status() == ureq::http::StatusCode::NOT_FOUND {
-            return Ok(None);
+            let delay = s3_retry_delay(attempt);
+            eprintln!(
+                "axe-store: {failure}; retrying GET in {}s (attempt {}/{})",
+                delay.as_secs(),
+                attempt + 1,
+                S3_GET_ATTEMPTS
+            );
+            std::thread::sleep(delay);
         }
-        if !response.status().is_success() {
-            return Err(self.response_error("GET", key, &mut response));
-        }
-        Ok(Some(response))
+        unreachable!("GET retry loop always returns")
     }
 
     fn get_limited(&self, key: &str, limit: u64) -> Result<Option<RemoteObject>, String> {
-        let Some(mut response) = self.get_response(key)? else {
-            return Ok(None);
-        };
-
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(|error| format!("read s3://{}/{key}: {error}", self.bucket.name()))?;
-
-        Ok(Some(RemoteObject { bytes, etag }))
+        self.get_with_retry(key, |mut response| {
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_vec()?;
+            Ok(RemoteObject { bytes, etag })
+        })
     }
 
     pub(crate) fn put_file(
@@ -1980,6 +2004,54 @@ mod tests {
     }
 
     #[test]
+    fn immutable_put_retries_get_after_conflict() {
+        let object = b"existing object";
+        let key = Digest::of(object).object_path();
+        let server_key = key.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut put, _) = listener.accept().unwrap();
+            let (request, body) = read_http_request_with_headers(&mut put);
+            assert!(request.starts_with("PUT "));
+            assert!(request.contains(&server_key));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("\r\nif-none-match: *\r\n")
+            );
+            assert_eq!(body, object);
+            send_http_response(&mut put, "412 Precondition Failed", "", b"");
+            drop(put);
+
+            for attempt in 1..=3 {
+                let (mut get, _) = listener.accept().unwrap();
+                let (request, _) = read_http_request(&mut get);
+                assert!(request.starts_with("GET "));
+                assert!(request.contains(&server_key));
+                match attempt {
+                    1 => {} // Disconnect before sending headers.
+                    2 => {
+                        write!(
+                            get,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            object.len()
+                        )
+                        .unwrap();
+                        get.write_all(&object[..1]).unwrap();
+                    }
+                    _ => send_http_response(&mut get, "200 OK", "", object),
+                }
+            }
+        });
+
+        sink(endpoint)
+            .put_immutable(&key, object)
+            .expect("reuse the existing object after interrupted GETs");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn multipart_embedded_error_cannot_commit_index_without_object() {
         let signing = ed25519_dalek::SigningKey::from_bytes(&[47; 32]);
         let workspace = TempWorkspace::new(&signing);
@@ -2100,13 +2172,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for attempt in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let (request, body) = read_http_request(&mut stream);
                 assert!(request.starts_with("GET "), "{request}");
                 assert!(request.contains(&served_key));
                 assert!(body.is_empty());
-                send_http_response(&mut stream, "200 OK", "", &object);
+                if attempt == 0 {
+                    send_http_response(&mut stream, "503 Service Unavailable", "", b"");
+                } else {
+                    send_http_response(&mut stream, "200 OK", "", &object);
+                }
             }
             listener
         });
