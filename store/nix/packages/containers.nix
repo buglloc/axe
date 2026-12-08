@@ -112,7 +112,14 @@
     });
 
   kubectlMinimal = system: packageSet:
-    packageSet.kubectl.overrideAttrs (old: {
+    packageSet.kubectl.overrideAttrs (final: _: {
+      version = "1.37.3";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "kubernetes";
+        repo = "kubernetes";
+        tag = "v${final.version}";
+        hash = "sha256-XVsl1qAY7OGQUwvTVE5R8GkcucdAKANoJ293khEB/ow=";
+      };
       env.CGO_ENABLED = 0;
       outputs = ["out"];
       buildPhase = ''
@@ -139,7 +146,7 @@
           then "notest,grpcnotrace"
           else "selinux,notest,grpcnotrace"
         } \
-          -ldflags '-linkmode internal -s -w -X k8s.io/client-go/pkg/version.gitVersion=v${old.version} -X k8s.io/component-base/version.gitVersion=v${old.version}' \
+          -ldflags '-linkmode internal -s -w -X k8s.io/client-go/pkg/version.gitVersion=v${final.version} -X k8s.io/component-base/version.gitVersion=v${final.version}' \
           -o kubectl \
           ./cmd/kubectl
         runHook postBuild
