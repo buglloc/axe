@@ -69,14 +69,24 @@
     synopsis = "Search, lint, and rewrite source code by syntax";
     systems = portableSystems;
     darwinSystemLibraries = ["libiconv.2.dylib"];
-    packageFor = target: pkgs:
-      if target == "x86_64-linux"
-      then
-        (staticSetFor target pkgs).ast-grep.overrideAttrs (old: {
-          # Static musl cannot run the package's dynamic-language test suite.
-          doCheck = false;
-        })
-      else (packageSetFor target pkgs).ast-grep;
+    packageFor = target: pkgs: let
+      packageSet =
+        if target == "x86_64-linux"
+        then staticSetFor target pkgs
+        else packageSetFor target pkgs;
+    in
+      packageSet.ast-grep.overrideAttrs (final: old: {
+        version = "0.51.3";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "ast-grep";
+          repo = "ast-grep";
+          tag = final.version;
+          hash = "sha256-GAWLOX5e12YOpYGBK9Oq7xtsKU3EpejyBzoEGP+zivI=";
+        };
+        cargoHash = "sha256-HklIyYa3lGwlrDgiUMUZCE95mf8h83TJofDP9QcSRL0=";
+        # Static musl cannot run the package's dynamic-language test suite.
+        doCheck = target != "x86_64-linux" && old.doCheck;
+      });
   };
 
   jq = mkNixpkgsBinary {
