@@ -103,13 +103,13 @@
       patches = (old.patches or []) ++ [../patches/interactsh-client-disable-update-check.patch];
     });
 
-  nucleiTemplates = buildPkgs.nuclei-templates.overrideAttrs (old: {
-    version = "10.5.2";
+  nucleiTemplates = buildPkgs.nuclei-templates.overrideAttrs (final: old: {
+    version = "10.5.4";
     src = buildPkgs.fetchFromGitHub {
       owner = "projectdiscovery";
       repo = "nuclei-templates";
-      rev = "5442582a875f96887bfe403c6de562de460897e7";
-      hash = "sha256-d3+1GcqLNCcr+HlOY6y3Jkh39uCPQHN6DvXLIN68AzY=";
+      tag = "v${final.version}";
+      hash = "sha256-S4+nlF+ktvajUigNff7nfzovemjowrvCbCJpt1pIQX4=";
     };
     installPhase =
       (old.installPhase or "")
