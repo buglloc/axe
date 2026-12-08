@@ -5,13 +5,13 @@
   packageSetFor,
   ...
 }: let
-  version = "1.6.2";
-  commit = "d240566762a098e570bf4fc670177e7436999e6c";
+  version = "1.6.4";
+  commit = "80b8073f0ec41a1dc24332301896931d4bf2f460";
   src = buildPkgs.fetchFromGitHub {
     owner = "deveshctl";
     repo = "layerx";
     tag = "v${version}";
-    hash = "sha256-7E27ld6nrfJFLjsWF/LwaR224nyQysH+h0Z3gBkxH4g=";
+    hash = "sha256-JHp6LAE/e63jHPxuSSi2qdrXyLuQEr+8BQq+O0Fi1To=";
   };
 
   packageFor = system: pkgs: let
@@ -20,10 +20,10 @@
       if isDarwin
       then buildPkgs
       else packageSetFor system pkgs;
-    package = packageSet.buildGoModule {
+    package = packageSet.buildGo127Module {
       pname = "layerx";
       inherit version src;
-      vendorHash = "sha256-xTq1p7/0puYIGgTX4eCsDwLNdN+6KqAsNLWqeOlWqXE=";
+      vendorHash = "sha256-j79xFXZ5TsjaTs8WJfmiWDf3tIX0mrxLOmkZjl7NewM=";
       subPackages = ["."];
       env.CGO_ENABLED = 0;
       ldflags = [
@@ -32,7 +32,7 @@
         "-linkmode=internal"
         "-X main.version=${version}"
         "-X main.commit=${commit}"
-        "-X main.date=2026-10-07T07:14:45Z"
+        "-X main.date=2026-10-19T10:05:39Z"
       ];
       doCheck = system == "x86_64-linux";
       checkPhase = ''
