@@ -305,6 +305,16 @@
         + ''
           cp ${axePortableCaBundle} src/axe-ca-bundle.pem
         '';
+      # The ring provider needs no AWS-LC, and onig_sys builds its bundled
+      # Oniguruma as a static archive for syntect on every target.
+      buildInputs = [];
+      propagatedBuildInputs = [];
+      env = builtins.removeAttrs (old.env or {}) ["OPENSSL_NO_VENDOR"];
+      preBuild =
+        (old.preBuild or "")
+        + ''
+          export RUSTONIG_SYSTEM_LIBONIG=0
+        '';
       buildNoDefaultFeatures = true;
       buildFeatures = ["rustls"];
       outputs = ["out"];
