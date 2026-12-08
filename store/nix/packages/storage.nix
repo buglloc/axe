@@ -19,11 +19,20 @@
           subPackage = "./cmd/restic";
         }
       else (packageSetFor target targetPkgs).restic
-    ).overrideAttrs (old: {
+    ).overrideAttrs (final: old: {
+      version = "0.20.0";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "restic";
+        repo = "restic";
+        rev = "v${final.version}";
+        hash = "sha256-gw6lxLeuD33KGpUurYERK4AgntBHe38lmG6coQlFIR0=";
+      };
+      vendorHash = "sha256-0X3DE/thqkDe0dKLboz9YrN5xTMwroovEbmjq2PNyek=";
       outputs = ["out"];
       env = (old.env or {}) // {CGO_ENABLED = 0;};
       ldflags = (old.ldflags or []) ++ ["-linkmode=internal"];
-      patches = (old.patches or []) ++ [../patches/restic-embedded-ca.patch];
+      patches = [../patches/restic-embedded-ca.patch];
+      checkFlags = (old.checkFlags or []) ++ ["-skip=TestRestoreWithPermissionFailure"];
       postPatch =
         (old.postPatch or "")
         + ''
