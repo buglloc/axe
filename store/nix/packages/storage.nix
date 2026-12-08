@@ -201,6 +201,10 @@ in {
           url = "https://download.samba.org/pub/rsync/src/rsync-3.5.2.tar.gz";
           hash = "sha256-oQ1ZGCUlHgcPdMmN89qtGV3vTtgbSi3hYWkCauoz9sg=";
         };
+        # Darwin's static set propagates libidn2; configure needs it as a direct input.
+        buildInputs =
+          (old.buildInputs or [])
+          ++ buildPkgs.lib.optional (target == "aarch64-darwin") packageSet.libidn2;
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [packageSet.buildPackages.pkg-config];
         nativeCheckInputs =
           (old.nativeCheckInputs or [])
