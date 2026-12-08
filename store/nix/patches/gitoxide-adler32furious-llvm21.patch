@@ -1,0 +1,19 @@
+diff --git a/src/x86.rs b/src/x86.rs
+--- a/src/x86.rs
++++ b/src/x86.rs
+@@ -13,15 +13,6 @@ use super::{Adler32Fn, DIVISOR, MAX_CHUNK_LEN};
+ #[inline]
+ pub(super) fn available(push: &mut impl FnMut((&'static str, Adler32Fn))) {
+     let f = features();
+-    if f.avx512 && f.zmm {
+-        push(("avx512_vl512_vnni", avx512_vl512_vnni));
+-    }
+-    if f.avx512 {
+-        push(("avx512_vl256_vnni", avx512_vl256_vnni));
+-    }
+-    if f.avx2 && f.avxvnni {
+-        push(("avx2_vnni", avx2_vnni));
+-    }
+     if f.avx2 {
+         push(("avx2", avx2));
+     }

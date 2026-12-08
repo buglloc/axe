@@ -43,11 +43,34 @@
       '';
     };
 
+  gixVersion = "0.62.0";
+  gixSrc = buildPkgs.fetchFromGitHub {
+    owner = "GitoxideLabs";
+    repo = "gitoxide";
+    rev = "541b4db0a59644b617a8b706b83af23e0b17f7f3";
+    hash = "sha256-5r3hDf/MEN3DCmIRpudi7N6SluJ7CRZhuT9luqeMnQI=";
+  };
+
   gixPackageFor = target: targetPkgs: let
     packageSet = packageSetFor target targetPkgs;
   in
     packageSet.gitoxide.overrideAttrs (old: {
+      version = gixVersion;
+      src = gixSrc;
+      cargoHash = "sha256-RGpIsz7/1/VQ6Octf09pvEmryVRu8VMDsKAcaNiWebI=";
+      meta =
+        old.meta
+        // {
+          changelog = "https://github.com/GitoxideLabs/gitoxide/blob/${gixSrc.rev}/CHANGELOG.md";
+        };
       buildInputs = [];
+      prePatch =
+        (old.prePatch or "")
+        + packageSet.lib.optionalString (target == "x86_64-linux") ''
+          # LLVM 21 lacks the VNNI intrinsic signatures used by this Rust toolchain.
+          patch -d "$cargoDepsCopy/source-registry-0/adler32furious-0.1.1" -p1 \
+            < ${../patches/gitoxide-adler32furious-llvm21.patch}
+        '';
       cargoBuildFlags = [
         "--bin"
         "gix"
@@ -68,11 +91,10 @@
       postInstall = "";
     });
 
-  gixVersion = "0.59.0";
   gixDarwinArchiveName = "gitoxide-max-pure-v${gixVersion}-aarch64-apple-darwin";
   gixDarwinArchive = buildPkgs.fetchurl {
     url = "https://github.com/GitoxideLabs/gitoxide/releases/download/v${gixVersion}/${gixDarwinArchiveName}.tar.gz";
-    hash = "sha256-y6TVrRhbk8vuVNy4alWmgScry4/TieKcQm8ymCX7uMI=";
+    hash = "sha256-51Ga2XzipyE5xIMGng7hqyPbNC973jT3VmmKArAIEGc=";
   };
   gixDarwinPackage = buildPkgs.stdenvNoCC.mkDerivation {
     pname = "gix";
