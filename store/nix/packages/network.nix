@@ -46,7 +46,14 @@
       withExtras = false;
       libpcap' = libpcapMinimal staticSet;
     }).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "4.6.10";
+      src = buildPkgs.fetchFromGitLab {
+        owner = "wireshark";
+        repo = "wireshark";
+        tag = "v${final.version}";
+        hash = "sha256-+fC9LSCBuQsA6c3rXfOXvm7ICU3u1K7hgupPWJgjD0E=";
+      };
       outputs = ["out"];
       buildInputs = [
         staticSet.c-ares
