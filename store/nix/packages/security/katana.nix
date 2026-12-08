@@ -4,18 +4,32 @@
   packageSetFor,
   portableSystems,
   goDarwin,
+  buildPkgs,
+  buildGo1274Module,
   ...
 }: let
-  katanaPackageFor = target: targetPkgs:
+  version = "1.9.0";
+  katanaPackageFor = target: targetPkgs: let
+    packageSet = packageSetFor target targetPkgs;
+  in
     (
       if target == "aarch64-darwin"
       then
         goDarwin {
           package = "katana";
           subPackage = "./cmd/katana";
+          buildGoModule = buildGo1274Module buildPkgs;
         }
-      else (packageSetFor target targetPkgs).katana
+      else packageSet.katana.override {buildGoModule = buildGo1274Module packageSet;}
     ).overrideAttrs (old: {
+      inherit version;
+      src = buildPkgs.fetchFromGitHub {
+        owner = "projectdiscovery";
+        repo = "katana";
+        tag = "v${version}";
+        hash = "sha256-WRMzoJoOx8q9QSKOwNBu202+iumc2i6SFFxfMlynA6g=";
+      };
+      vendorHash = "sha256-XN2/NB39I/c3XVNWflXjc3Klwh/ZcuxsXVow4wmVwkg=";
       outputs = ["out"];
       env =
         (old.env or {})
