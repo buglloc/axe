@@ -126,6 +126,22 @@
         ];
     });
 
+  buildGo1274Module = packageSet: let
+    go = packageSet.buildPackages.go_1_27;
+  in
+    if lib.versionAtLeast go.version "1.27.4"
+    then packageSet.buildGo127Module
+    else
+      packageSet.buildGo127Module.override {
+        go = go.overrideAttrs (final: _: {
+          version = "1.27.4";
+          src = buildPkgs.fetchurl {
+            url = "https://go.dev/dl/go${final.version}.src.tar.gz";
+            hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
+          };
+        });
+      };
+
   # Build pure-Go Darwin binaries on the Linux builder. Starting from the
   # Linux package keeps the derivation's build system x86_64-linux; changing
   # GOOS/GOARCH on a native Darwin derivation would still require a Mac.
@@ -133,8 +149,13 @@
     package,
     subPackage,
     binary ? package,
+    buildGoModule ? null,
   }:
-    buildPkgs.${package}.overrideAttrs (old: {
+    (
+      if buildGoModule == null
+      then buildPkgs.${package}
+      else buildPkgs.${package}.override {inherit buildGoModule;}
+    ).overrideAttrs (old: {
       env =
         (old.env or {})
         // {
@@ -421,6 +442,7 @@ in {
     packageSetFor
     targetStrip
     portableNcurses
+    buildGo1274Module
     goDarwin
     disableCdncheckIPv6Probe
     mkPackageSet

@@ -12,6 +12,7 @@
   packageSetFor,
   targetStrip,
   goDarwin,
+  buildGo1274Module,
   disableCdncheckIPv6Probe,
   ...
 } @ helpers: let
@@ -888,7 +889,10 @@ in {
     name = "httpx";
     synopsis = "Probe HTTP services and identify live web targets";
     systems = portableSystems;
-    packageFor = target: targetPkgs:
+    packageFor = target: targetPkgs: let
+      packageSet = packageSetFor target targetPkgs;
+      version = "1.13.1";
+    in
       disableCdncheckIPv6Probe (
         (
           if target == "aarch64-darwin"
@@ -896,10 +900,19 @@ in {
             goDarwin {
               package = "httpx";
               subPackage = "./cmd/httpx";
+              buildGoModule = buildGo1274Module buildPkgs;
             }
-          else (packageSetFor target targetPkgs).httpx
+          else packageSet.httpx.override {buildGoModule = buildGo1274Module packageSet;}
         ).overrideAttrs
         (old: {
+          inherit version;
+          src = buildPkgs.fetchFromGitHub {
+            owner = "projectdiscovery";
+            repo = "httpx";
+            tag = "v${version}";
+            hash = "sha256-r+2FfLsEDLLNq9g3QnxuYJmJC8faM1mZFb69gFxAFas=";
+          };
+          vendorHash = "sha256-XMfEuJULKRSIHx/Tlze+K96K5TY+7zLIezjsB/kHsEE=";
           patches = (old.patches or []) ++ [../patches/httpx-axe-defaults.patch];
         })
       );
