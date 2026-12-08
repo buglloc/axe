@@ -161,17 +161,35 @@
       dontStrip = true;
     });
 
-  sternPackageFor = target: targetPkgs:
-    (
+  sternPackageFor = target: targetPkgs: let
+    packageSet =
       if target == "aarch64-darwin"
-      then
-        goDarwin {
-          package = "stern";
-          subPackage = ".";
-        }
-      else (packageSetFor target targetPkgs).stern
-    ).overrideAttrs
-    (old: {
+      then buildPkgs
+      else packageSetFor target targetPkgs;
+  in
+    (
+      (
+        if target == "aarch64-darwin"
+        then
+          goDarwin {
+            package = "stern";
+            subPackage = ".";
+          }
+        else packageSet.stern
+      ).override {
+        buildGoModule = packageSet.buildGo127Module;
+      }
+    )
+    .overrideAttrs
+    (final: old: {
+      version = "1.35.0";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "stern";
+        repo = "stern";
+        tag = "v${final.version}";
+        hash = "sha256-E5LydpORm2uGFG6b7XWBzhWkGkDUdU20hoH+X5Xa9tE=";
+      };
+      vendorHash = "sha256-a76DtJOd8SDDToiulu5Ybw9/K7p/UcVaP2xe7P/MD6E=";
       outputs = ["out"];
       env =
         (old.env or {})
