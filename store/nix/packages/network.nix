@@ -956,27 +956,31 @@ in {
     packageFor = target: targetPkgs: valkeyCliMinimal (staticSetFor target targetPkgs);
   };
 
-  yc = mkUpstreamBinaries {
-    name = "yc";
-    version = "1.25.0";
-    synopsis = "Manage Yandex Cloud resources";
-    sources = {
-      x86_64-linux = {
-        url = "https://storage.yandexcloud.net/yandexcloud-yc/release/1.25.0/linux/amd64/yc";
-        hash = "sha256-7lnoJM4gILuuAMA/do65obg6bqqMsaIW4sgsmMBqWLg=";
-      };
-      aarch64-linux = {
-        url = "https://storage.yandexcloud.net/yandexcloud-yc/release/1.25.0/linux/arm64/yc";
-        hash = "sha256-2z6qThMXOoN15EaheESrq/xHD49/F5Q401U8oRDwW+k=";
-        buildSystem = "x86_64-linux";
-      };
-      aarch64-darwin = {
-        url = "https://storage.yandexcloud.net/yandexcloud-yc/release/1.25.0/darwin/arm64/yc";
-        hash = "sha256-1hwZh8b9FnYjhryJ/XrFUBm1F4SJVLERwLfCSVJvfZI=";
-        buildSystem = "x86_64-linux";
+  yc = let
+    version = "1.51.0";
+    base = "https://storage.yandexcloud.net/yandexcloud-yc/release/${version}";
+  in
+    mkUpstreamBinaries {
+      name = "yc";
+      inherit version;
+      synopsis = "Manage Yandex Cloud resources";
+      sources = {
+        x86_64-linux = {
+          url = "${base}/linux/amd64/yc";
+          hash = "sha256-Q4KttOag7CW1BkTu4ACslc4wRRs/OnRQmg7mbeGnnng=";
+        };
+        aarch64-linux = {
+          url = "${base}/linux/arm64/yc";
+          hash = "sha256-+uXgPAQP3bS14K9JtdNNBTofHDi/0dPLY9jfu77W68o=";
+          buildSystem = "x86_64-linux";
+        };
+        aarch64-darwin = {
+          url = "${base}/darwin/arm64/yc";
+          hash = "sha256-j53CUlQFlgxmOMeUaMGkpoE/bdPiBBPi5rlsa3KRc+E=";
+          buildSystem = "x86_64-linux";
+        };
       };
     };
-  };
 
   masscan = mkNixpkgsBinary {
     name = "masscan";
