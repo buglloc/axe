@@ -7,22 +7,15 @@
   goDarwin,
   ...
 }: let
-  caddyPackageFor = target: targetPkgs: let
-    packageSet =
-      if target == "aarch64-darwin"
-      then buildPkgs
-      else packageSetFor target targetPkgs;
-  in
+  caddyPackageFor = target: targetPkgs:
     (
-      (
-        if target == "aarch64-darwin"
-        then
-          goDarwin {
-            package = "caddy";
-            subPackage = "./cmd/caddy";
-          }
-        else packageSet.caddy
-      ).override {buildGoModule = packageSet.buildGoLatestModule;}
+      if target == "aarch64-darwin"
+      then
+        goDarwin {
+          package = "caddy";
+          subPackage = "./cmd/caddy";
+        }
+      else (packageSetFor target targetPkgs).caddy
     ).overrideAttrs (old: {
       version = "2.11.9";
       src = buildPkgs.fetchFromGitHub {
@@ -42,7 +35,7 @@
           runHook preBuild
           export GOCACHE="$TMPDIR/go-cache"
           export GOTOOLCHAIN=local
-          go build -buildmode=exe -trimpath -ldflags "$ldflags" \
+          go build -buildmode=exe -trimpath -ldflags "''${ldflags[*]}" \
             -o "$TMPDIR/caddy" ./cmd/caddy
           runHook postBuild
         ''

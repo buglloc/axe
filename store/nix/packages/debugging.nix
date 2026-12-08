@@ -154,11 +154,10 @@
     }).overrideAttrs
     (old: {
       outputs = ["out"];
+      patches = (old.patches or []) ++ [../patches/ltrace-portable-binary-format.patch];
       postPatch =
         (old.postPatch or "")
         + ''
-          substituteInPlace configure.ac \
-            --replace-fail 'linux-gnu*) HOST_OS' 'linux-gnu*|linux-musl*) HOST_OS'
           substituteInPlace proc.h \
             --replace-fail '#include <sys/time.h>' $'#include <sys/types.h>\n#include <sys/time.h>'
         '';
@@ -187,7 +186,7 @@
       enableDebuginfod = false;
       hostCpuOnly = true;
       dejagnu = null;
-      sourceHighlight = null;
+      source-highlight = null;
       safePaths = [];
     }).overrideAttrs
     (old: {

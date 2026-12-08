@@ -1,0 +1,44 @@
+--- a/lens_default.c
++++ b/lens_default.c
+@@ -61,11 +61,26 @@
+ 
+ #undef READER
+ 
+-#ifndef PRIb64  // Underlying format supported by bookworm glibc, but macros not exposed until 2.38
+-#ifndef __PRI64_PREFIX
+-#define __PRI64_PREFIX "ll"
+-#endif
+-#define PRIb64 __PRI64_PREFIX "b"
+-#endif
++static int
++format_binary(FILE *stream, uint64_t value)
++{
++	char digits[2 + 64];
++	char *end = digits + sizeof(digits);
++	char *start = end;
++
++	if (value == 0)
++		return fputc('0', stream) == EOF ? -1 : 1;
++
++	do {
++		*--start = '0' + (value & 1);
++		value >>= 1;
++	} while (value != 0);
++	*--start = 'b';
++	*--start = '0';
++
++	size_t len = end - start;
++	return fwrite(start, 1, len, stream) == len ? (int)len : -1;
++}
++
+ #define HANDLE_WIDTH(BITS)						\
+ 	do {								\
+@@ -87,7 +102,7 @@
+ 		case INT_FMT_o:						\
+ 			return fprintf(stream, "0%"PRIo64, v);		\
+ 		case INT_FMT_b:						\
+-			return fprintf(stream, "%#"PRIb64, v);		\
++			return format_binary(stream, v);		\
+ 		}							\
+ 	} while (0)
+ 
