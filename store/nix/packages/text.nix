@@ -49,12 +49,19 @@
     rewriteBuildConfigurationPaths = true;
     darwinSystemLibraries = ["libiconv.2.dylib"];
     packageFor = target: targetPkgs:
-      if target == "aarch64-darwin"
-      then
-        (packageSetFor target targetPkgs).difftastic.overrideAttrs (old: {
-          patches = (old.patches or []) ++ [../patches/difftastic-no-jemalloc-darwin.patch];
-        })
-      else (packageSetFor target targetPkgs).difftastic;
+      (packageSetFor target targetPkgs).difftastic.overrideAttrs (final: old: {
+        version = "0.72.0";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "wilfred";
+          repo = "difftastic";
+          tag = final.version;
+          hash = "sha256-3soIU2TmHlUDVznmDm77iK+io8QZnhQ9/BkH71x89io=";
+        };
+        cargoHash = "sha256-KRgJ+9Sjm3elkXS+lkW6NeKyymp/3crpsuBNEQKnkvY=";
+        patches =
+          (old.patches or [])
+          ++ buildPkgs.lib.optional (target == "aarch64-darwin") ../patches/difftastic-no-jemalloc-darwin.patch;
+      });
   };
 
   ast-grep = mkNixpkgsBinary {
