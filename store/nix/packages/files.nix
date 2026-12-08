@@ -157,7 +157,22 @@ in {
     name = "rg";
     synopsis = "Search file contents with regular expressions";
     systems = portableSystems;
-    packageFor = target: pkgs: (staticSetFor target pkgs).ripgrep;
+    packageFor = target: pkgs: let
+      staticSet = staticSetFor target pkgs;
+    in
+      staticSet.ripgrep.overrideAttrs (final: old: {
+        version = "16.0.0";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "BurntSushi";
+          repo = "ripgrep";
+          tag = final.version;
+          hash = "sha256-EW+k5vMcWYUdaTKpcyZcXj9DgIfsiesuJPrOD+5O/O8=";
+        };
+        cargoHash = "sha256-jq74hAlDGhkKHKkiLezAwnR0UDKc7Ydt3KYdMajagz4=";
+        buildInputs =
+          old.buildInputs
+          ++ staticSet.lib.optional staticSet.stdenv.hostPlatform.isStatic staticSet.rust-jemalloc-sys;
+      });
     rewriteBuildConfigurationPaths = true;
     darwinSystemLibraries = ["libiconv.2.dylib"];
   };
