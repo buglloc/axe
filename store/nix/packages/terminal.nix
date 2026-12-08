@@ -131,6 +131,8 @@
       };
     });
 
+  zellijVersion = "0.46.1";
+
   zellijMinimal = packageSet: let
     openssl = zellijOpenSsl packageSet;
     curl = zellijCurl packageSet openssl;
@@ -138,11 +140,26 @@
     (packageSet.zellij-unwrapped.override {
       inherit curl openssl;
     }).overrideAttrs (old: {
+      version = zellijVersion;
+      src = buildPkgs.fetchFromGitHub {
+        owner = "zellij-org";
+        repo = "zellij";
+        tag = "v${zellijVersion}";
+        hash = "sha256-sLH3ox4DY6JkrQAaI8IxnA7or1458gF4nEKBuPuQPI8=";
+      };
+      cargoHash = "sha256-qkXg4Vt+x3r1zka5htPtlO28B6bh+oiKGsinCdBASFA=";
+      postPatch = ''
+        substituteInPlace zellij-utils/src/desktop_integration/mod.rs \
+          --replace-fail '.starts_with("/nix/store")' \
+            '.strip_prefix("/nix").is_ok_and(|p| p.starts_with("store"))'
+      '';
       buildNoDefaultFeatures = true;
       buildFeatures = ["web_server_capability"];
+      dontUseCmakeConfigure = true;
       env =
         (old.env or {})
         // {
+          AWS_LC_SYS_USE_SYSTEM = "0";
           OPENSSL_STATIC = "1";
           PKG_CONFIG_ALL_STATIC = "1";
           PREFIX = "/usr";
@@ -151,7 +168,10 @@
       # curl-sys invokes curl-config on the build host, even for cross builds.
       nativeBuildInputs =
         (buildPkgs.lib.filter (input: input != buildPkgs.lib.getDev curl) (old.nativeBuildInputs or []))
-        ++ [(buildPkgs.lib.getDev buildPkgs.curlMinimal)];
+        ++ [
+          (buildPkgs.lib.getDev buildPkgs.curlMinimal)
+          buildPkgs.cmake
+        ];
       outputs = ["out"];
       postInstall = "";
       doInstallCheck = false;
@@ -160,17 +180,21 @@
 
   zellijDarwin = buildPkgs.stdenvNoCC.mkDerivation {
     pname = "zellij";
-    version = buildPkgs.zellij-unwrapped.version;
+    version = zellijVersion;
     archive = buildPkgs.fetchurl {
-      url = "https://github.com/zellij-org/zellij/releases/download/v${buildPkgs.zellij-unwrapped.version}/zellij-aarch64-apple-darwin.tar.gz";
-      hash = "sha256-wCm6T+GSe3mtnwzdWRVcTf+Ad3hjyFhX1NCbiLVvmJE=";
+      url = "https://github.com/zellij-org/zellij/releases/download/v${zellijVersion}/zellij-aarch64-apple-darwin.tar.gz";
+      hash = "sha256-l6zo4Xm5hXbevZY4cEJM8gjh70/JvWGA48c/8deYCH0=";
     };
     dontUnpack = true;
-    nativeBuildInputs = [buildPkgs.gnutar];
+    dontStrip = true;
+    nativeBuildInputs = [buildPkgs.gnutar buildPkgs.perl buildPkgs.rcodesign];
     installPhase = ''
       runHook preInstall
       tar -xzf "$archive" zellij
       install -Dm755 zellij "$out/bin/zellij"
+      # The Nix-install probe is adjacent to another literal beginning with "/".
+      perl -0pi -e 's{/nix/store(?=/home/linuxbrew/)}{/dev/null/}g' "$out/bin/zellij"
+      rcodesign sign "$out/bin/zellij"
       runHook postInstall
     '';
     meta.mainProgram = "zellij";
