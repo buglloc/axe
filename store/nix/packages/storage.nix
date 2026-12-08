@@ -201,7 +201,6 @@ in {
           url = "https://download.samba.org/pub/rsync/src/rsync-3.5.2.tar.gz";
           hash = "sha256-oQ1ZGCUlHgcPdMmN89qtGV3vTtgbSi3hYWkCauoz9sg=";
         };
-        buildInputs = (old.buildInputs or []) ++ [packageSet.libidn2];
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [packageSet.buildPackages.pkg-config];
         nativeCheckInputs =
           (old.nativeCheckInputs or [])
@@ -209,11 +208,10 @@ in {
         preBuild =
           (old.preBuild or "")
           + buildPkgs.lib.optionalString (target != "aarch64-darwin") ''
+            substituteInPlace Makefile \
+              --replace-fail 'T_ACL_OBJ = t_acl.o lib/acl.o' 'T_ACL_OBJ = t_acl.o lib/acl.o lib/snprintf.o'
             substituteInPlace testsuite/rrsync-receiver-file-arg_test.py \
-              --replace-fail '#!/usr/bin/env python3' '#!${buildPkgs.python3}/bin/python3' \
               --replace-fail '#!/bin/sh' '#!${buildPkgs.stdenv.shell}'
-            substituteInPlace testsuite/rsync-ssl-type-option_test.py \
-              --replace-fail '#!/usr/bin/env bash' '#!${buildPkgs.stdenv.shell}'
             substituteInPlace testsuite/hardlinks-emlink-recovery_test.py \
               --replace-fail "['cc', '-shared'" "[os.environ.get('CC', 'cc'), '-shared'"
           '';
