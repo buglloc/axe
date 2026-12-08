@@ -4,7 +4,7 @@
   ...
 }: let
   pythonVersion = "3.14";
-  version = "3.14.10-web.2";
+  version = "3.14.10-web.3";
 
   pythonSources = {
     aarch64-linux = {
@@ -33,14 +33,14 @@
       hash = "sha256-1viN5i4dTjjssQd+uXJM0O/ynSoIyhakAem56T8RfPk=";
     }
     {
-      name = "certifi-2026.10.23-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/32/d1/a3652fe2c19134d0d15922177821d863cbd7e842d53a21bbe7e8e3a1b5ac/certifi-2026.10.23-py3-none-any.whl";
-      hash = "sha256-6bVN525TC7bPDM0DZ4cQOstY/UK6kw6ov5SN26ovYdE=";
+      name = "certifi-2026.11.20-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl";
+      hash = "sha256-dCLfJSQ3Z7mHcDGiJIyxTQndrJvu6Eb0zvPVyRkdSI8=";
     }
     {
-      name = "charset_normalizer-3.5.2-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/fc/ad/d07d7862a62ffa6d79d68074d14823243dd235a77c45262acbf6adeb28bf/charset_normalizer-3.5.2-py3-none-any.whl";
-      hash = "sha256-trdRJ0rLadd7MyPWt9uqPH/fweuCm362HSYvMuGvloU=";
+      name = "charset_normalizer-3.5.3-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/d2/0d/07ab8eb9b7015274353eac2add4067bde1ab1b51912bbae505392905eedd/charset_normalizer-3.5.3-py3-none-any.whl";
+      hash = "sha256-luJosMvaAWrFGVEylPzRcDImQIW2AKuqxYuTBJR34TI=";
     }
     {
       name = "distro-1.9.0-py3-none-any.whl";
@@ -58,14 +58,14 @@
       hash = "sha256-LUAHRqQGaPyd7JgQI5BytAtEhLZAqMOP1lSgJMehv1U=";
     }
     {
-      name = "httpx-0.28.1-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl";
-      hash = "sha256-2Qn8zMEQ+Mf6+BTKgqmk2Ba8Wm2/6iXWWR1phbi6Wa0=";
+      name = "httpx-0.29.0-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/82/c6/dddba524648da23345e446e6413530474e19e44122dba752d34ae7c4ae57/httpx-0.29.0-py3-none-any.whl";
+      hash = "sha256-ZzTc90LO1ugBjkXT+fdyiXW2s+EIWiTz4sBWBp2Fi9E=";
     }
     {
-      name = "idna-3.20-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/58/a2/bb081bab032533a855d44de1d56f8e8426114ff1ba5d1f07a438a0a654f8/idna-3.20-py3-none-any.whl";
-      hash = "sha256-q3rnEil0VTNw8L25GeGpYLLNG8HvAnZBbYltuBwUWCw=";
+      name = "idna-3.21-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl";
+      hash = "sha256-OHqwu+oe56GW6lsk6wB7rQJCzDEn/pZxOTmUK8nnINc=";
     }
     {
       name = "requests-2.34.2-py3-none-any.whl";
