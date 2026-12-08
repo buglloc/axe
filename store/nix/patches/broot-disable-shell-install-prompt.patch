@@ -3,7 +3,7 @@ diff --git a/src/cli/install_launch_args.rs b/src/cli/install_launch_args.rs
 +++ b/src/cli/install_launch_args.rs
 @@ -6,7 +6,6 @@ use {
          },
-         errors::ProgramError,
+         program_error::ProgramError,
      },
 -    std::env,
  };

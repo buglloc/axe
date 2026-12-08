@@ -32,7 +32,7 @@
      #[serde(skip)]
      pub files: Vec<PathBuf>,
  
-@@ -195,37 +194,31 @@
+@@ -195,37 +194,35 @@
          hjson_file
      }
  
@@ -74,7 +74,12 @@
      ) -> Option<PathBuf> {
          if path_has_ext(path, "toml") || path_has_ext(path, "hjson") {
              for conf_file in self.files.iter().rev() {
-                 let solved = path_from(conf_file, PathAnchor::Parent, path);
+-                let solved = path_from(conf_file, PathAnchor::Parent, path);
++                let solved = if default_dir.is_some() && !Path::new(path).is_absolute() && !TILDE_REGEX.is_match(path) {
++                    normalize_path(conf_file.with_file_name(path))
++                } else {
++                    path_from(conf_file, PathAnchor::Parent, path)
++                };
 -                if solved.exists() {
 +                let embedded = default_dir
 +                    .and_then(|dir| solved.strip_prefix(dir).ok())
@@ -83,7 +88,7 @@
                      return Some(solved);
                  }
              }
-@@ -241,8 +234,26 @@
+@@ -241,8 +238,26 @@
          &mut self,
          path: PathBuf,
      ) -> Result<(), ProgramError> {
@@ -111,7 +116,7 @@
          overwrite!(self, default_flags, conf);
          overwrite!(self, date_time_format, conf);
          overwrite!(self, icon_theme, conf);
-@@ -290,17 +301,76 @@
+@@ -290,17 +305,76 @@
                  debug!("skipping not applying conf file : {file:?}");
                  continue;
              }
@@ -209,14 +214,10 @@
  /// overwriting existing ones
 --- a/src/preview/preview_transformer.rs
 +++ b/src/preview/preview_transformer.rs
-@@ -1,9 +1,6 @@
- use {
--    crate::{
--        errors::*,
--        path::path_has_ext,
--        preview::PreviewMode,
--    },
-+    crate::{errors::*, path::path_has_ext, preview::PreviewMode},
+@@ -4,6 +4,7 @@
+         path::path_has_ext,
+         preview::PreviewMode,
+     },
 +    once_cell::sync::OnceCell,
      serde::Deserialize,
      std::{
