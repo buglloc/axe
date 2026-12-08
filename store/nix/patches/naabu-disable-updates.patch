@@ -35,7 +35,7 @@ diff --git a/pkg/runner/options.go b/pkg/runner/options.go
  )
  
  var (
-@@ -409,15 +408,6 @@
+@@ -417,15 +416,6 @@
  		os.Exit(0)
  	}
  

@@ -289,18 +289,18 @@
     then opensshClientMinimal buildPkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic
     else opensshClientMinimal targetPkgs.pkgsStatic;
 
-  naabuVersion = "2.7.0";
+  naabuVersion = "2.8.0";
   naabuSource = buildPkgs.fetchFromGitHub {
     owner = "projectdiscovery";
     repo = "naabu";
     tag = "v${naabuVersion}";
-    hash = "sha256-Xd1mFbEogXboTIj3cLj+BM97hZNgWd1sUoWPZHSpp3Q=";
+    hash = "sha256-BAfO77rb6ZfQToROFUXJhswr8Dc3IGoNEKhn8Guviw4=";
   };
   naabuPatches = [
     ../patches/naabu-disable-updates.patch
     ../patches/naabu-fully-static.patch
   ];
-  naabuVendorHash = "sha256-ZC5yzuGTPSVnY40BYBau9yEaLIBjqRHvrsYhhvtEGBw=";
+  naabuVendorHash = "sha256-4OPbrlU7szXngipwL6QK4t6y4xZSLIZASqCf4/SrTQA=";
   naabuMinimal = staticSet:
     disableCdncheckIPv6Probe (
       staticSet.naabu.overrideAttrs (old: {
@@ -308,19 +308,20 @@
         src = naabuSource;
         patches = (old.patches or []) ++ naabuPatches;
         vendorHash = naabuVendorHash;
+        buildInputs = [];
+        env = (old.env or {}) // {CGO_ENABLED = 0;};
         ldflags = (old.ldflags or []) ++ ["-w"];
         doCheck = staticSet.stdenv.buildPlatform.canExecute staticSet.stdenv.hostPlatform;
-        checkPhase =
-          (old.checkPhase or "")
-          + ''
-            go test ./pkg/runner ./pkg/scan \
-              -run '^(TestCheckConnectErrors.*|TestCheckRawWriteErrors.*|TestAddTargetScopedIPv6.*|TestLinuxCaptureFilter|TestConnectHostAddsLinkLocalZoneFromInterface|TestWriteWithConn6UsesSourceAndInterface)$'
-          '';
+        checkPhase = ''
+          runHook preCheck
+          go test ./pkg/runner ./pkg/scan \
+            -run '^(TestCheckConnectErrors.*|TestCheckRawWriteErrors.*|TestAddTargetScopedIPv6.*|TestLinuxCaptureFilter|TestConnectHostAddsLinkLocalZoneFromInterface|TestWriteWithConn6UsesSourceAndInterface)$'
+          runHook postCheck
+        '';
       })
     );
 
-  # The fully-static patch removes the runtime libpcap dependency. Build the
-  # Darwin binary with CGO disabled so it only references macOS system APIs.
+  # Darwin capture loads the system libpcap dynamically without CGO.
   naabuDarwin = disableCdncheckIPv6Probe (
     (goDarwin {
       package = "naabu";
