@@ -10,12 +10,12 @@
     ncurses = portableNcurses packageSet;
   in
     (packageSet.vim.override {inherit ncurses;}).overrideAttrs (old: {
-      version = "9.2.1351";
+      version = "9.2.1491";
       src = buildPkgs.fetchFromGitHub {
         owner = "vim";
         repo = "vim";
-        rev = "v9.2.1351";
-        hash = "sha256-jkcpNtpBLqS+9ngQwGfJ5oXO0BZFL7DVUSKpQJFztcg=";
+        rev = "v9.2.1491";
+        hash = "sha256-PLKHaJYs1SLPJ8WDryuY4ZdR2RQCJCChWcmedvicWS0=";
       };
       outputs = ["out"];
       meta = old.meta // {outputsToInstall = ["out"];};
