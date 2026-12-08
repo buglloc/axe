@@ -123,6 +123,8 @@ This table comes from [`store/bootstrap.json`](../store/bootstrap.json).
 
 ## Package notes
 
+`age` warns on legacy non-post-quantum keys. If you encrypt to hardware-plugin recipients, update the plugin on the decrypting host before using `age` 1.4 or newer to encrypt new files.
+
 `difft` (Difftastic) compares files locally and does not check for updates or send telemetry.
 
 Nmap NSE script threads are interrupted after five seconds without yielding; allocations beyond 400 MB fail. Long-running custom scripts must yield during computation.

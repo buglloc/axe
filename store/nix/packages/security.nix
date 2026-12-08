@@ -46,7 +46,14 @@
         }
       else (packageSetFor target targetPkgs).age
     ).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "1.4.0";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "FiloSottile";
+        repo = "age";
+        tag = "v${final.version}";
+        hash = "sha256-nigbTdhVWlG9Hc6zuMg2Fdxub3AxMul9YIlV1yGhKtA=";
+      };
       outputs = ["out"];
       subPackages = ["cmd/age"];
       env =
