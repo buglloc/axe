@@ -4,20 +4,20 @@
   ...
 }: let
   pythonVersion = "3.14";
-  version = "3.14.10-web.1";
+  version = "3.14.10-web.2";
 
   pythonSources = {
     aarch64-linux = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.14.10%2B20261026-aarch64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
-      hash = "sha256-XSlsiLmUgTrmWoNVcn8CjXmxvhS+acYG1SBTWXjxDkw=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-aarch64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
+      hash = "sha256-Eq+8fIxqxKNwbcJgekJq1UcoD9M0ahYcSRLfuZf5B/0=";
     };
     aarch64-darwin = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.14.10%2B20261026-aarch64-apple-darwin-pgo%2Blto-full.tar.zst";
-      hash = "sha256-E321ESQfdpPdxXWGrxdEx7Y3WYKrTDHEqC0QEVZX1GI=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-aarch64-apple-darwin-pgo%2Blto-full.tar.zst";
+      hash = "sha256-E9N9e795vEKRDkoz5Z4sJ3/4M2naQkb8+96hWdqgZrU=";
     };
     x86_64-linux = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.14.10%2B20261026-x86_64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
-      hash = "sha256-WHM7wBmH+aW250Nvcdwzix2eR+xHE+ehIwUPQtkWDKw=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-x86_64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
+      hash = "sha256-5N1ERdaIQp0hGIEVFba0lCsJduqcjDRDR5SoWfnc8Aw=";
     };
   };
 
@@ -73,9 +73,9 @@
       hash = "sha256-Kg1gwXL4OsarMeRVSQbA87NYjTe1y5ObHAYfSQfieOA=";
     }
     {
-      name = "soupsieve-3.0.4-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/07/66/473f7ca0be0b06e38ee8c85ee2db184e3981bd769fac2e7c19c8a8865211/soupsieve-3.0.4-py3-none-any.whl";
-      hash = "sha256-hBKCZhT5xjIicGfQmFrrn1hL0V78hSlVQw4Jep/nr78=";
+      name = "soupsieve-4.1.4-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/e6/50/3ff53ec2d16bac3a7b21def7c2773a32a5aebe45d01c6adf96b685cb6504/soupsieve-4.1.4-py3-none-any.whl";
+      hash = "sha256-A7uxaRXB4TpHRv3ISpflmZiIquMghRZgTXv8eGq6Cu8=";
     }
     {
       name = "typing_extensions-4.16.0-py3-none-any.whl";
