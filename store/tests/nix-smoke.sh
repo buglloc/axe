@@ -85,7 +85,7 @@ cat >"$tmp/flake.nix" <<'EOF'
 }
 EOF
 
-cargo build --quiet -p axe -p axe-store
+just --quiet --justfile "$root/justfile" _build-store-smoke-client "$tmp/edition"
 "$target_dir/debug/axe-store" keys generate \
     --output "$tmp/keys/store" --trusted-output "$tmp/store/trusted" >/dev/null
 signing_key=$(cat "$tmp/keys/store/signing.key")

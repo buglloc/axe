@@ -267,10 +267,19 @@ store-sync: _sync-store-snapshot
 store-sync-remote:
     AXE_STORE_REMOTE=1 just store-sync
 
-store-smoke: _prepare-axe-dev-keys
+# A release snapshot can outrank the fixtures' generation-one Index.
+_build-store-smoke-client edition:
+    mkdir -m 0700 "{{edition}}"
+    mkdir "{{edition}}/config"
+    cp "{{source_root}}"/config/{edition,store}.json "{{edition}}/config/"
+    AXE_EDITION_ROOT="{{edition}}" just generate-dev-keys
+    rm "{{edition}}/keys/store/signing.key"
+    AXE_EDITION_ROOT="{{edition}}" cargo build --locked --quiet -p axe -p axe-store
+
+store-smoke:
     bash store/tests/smoke.sh
 
-store-nix-smoke: _prepare-axe-dev-keys
+store-nix-smoke:
     bash store/tests/nix-smoke.sh
 
 store-bootstrap:

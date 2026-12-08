@@ -49,7 +49,7 @@ start_store_server() {
     store_port=$(cat "$tmp/store.port")
 }
 
-cargo build --quiet -p axe -p axe-store
+just --quiet --justfile "$root/justfile" _build-store-smoke-client "$tmp/edition"
 mkdir -p "$tmp/workspace/config" "$tmp/workspace/fixtures/package/bin" \
     "$tmp/path" "$tmp/published"
 
