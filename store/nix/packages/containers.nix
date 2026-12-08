@@ -180,7 +180,15 @@
         }
       else (packageSetFor target targetPkgs).kubernetes-helm
     ).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "4.3.3";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "helm";
+        repo = "helm";
+        rev = "v${final.version}";
+        hash = "sha256-8u4ljh+3Ue6Qggr+/bYjSs9nMLp/FSXK9T1LZjs4IHo=";
+      };
+      vendorHash = "sha256-CgdPLbO+yLfxB6T4tGwyqaNF9J1AdPybjHsvPYbVRfA=";
       outputs = ["out"];
       env = (old.env or {}) // {CGO_ENABLED = 0;};
       ldflags = (old.ldflags or []) ++ ["-linkmode=internal"];
