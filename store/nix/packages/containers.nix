@@ -239,23 +239,23 @@
       postInstall = "";
     });
 
-  podmanVersion = "6.2.0";
+  podmanVersion = "6.2.1";
   podmanSources = {
     aarch64-darwin = {
       url = "https://github.com/podman-container-tools/podman/releases/download/v${podmanVersion}/podman-remote-release-darwin_arm64.zip";
-      hash = "sha256-NLSiTip0nRrV4u2srwHvzywsyJF15duMlT/Ua6Zj0X4=";
+      hash = "sha256-xT6lJeXpAt0CvQOCKZtnQsDrwZVfOIU+ZKFikNqRJ7o=";
       path = "podman-${podmanVersion}/usr/bin/podman";
       archive = "zip";
     };
     aarch64-linux = {
       url = "https://github.com/podman-container-tools/podman/releases/download/v${podmanVersion}/podman-remote-static-linux_arm64.tar.gz";
-      hash = "sha256-70giY07ILrHPYrkA4SgEKaSN15ezv3qsdWmSmHRCpYQ=";
+      hash = "sha256-KXxpOljUn8PkJ1awEFul2/MCt9EC/BYu8pCQvWdUkcY=";
       path = "bin/podman-remote-static-linux_arm64";
       archive = "tar";
     };
     x86_64-linux = {
       url = "https://github.com/podman-container-tools/podman/releases/download/v${podmanVersion}/podman-remote-static-linux_amd64.tar.gz";
-      hash = "sha256-qKmhiW/gg24tWBBSWWZ6a41IRAoFsH7/Geltd0tqNc8=";
+      hash = "sha256-4suc+eOqSGzaTeoYA27jyZr3qAqBRdSaFubqnFm9TSo=";
       path = "bin/podman-remote-static-linux_amd64";
       archive = "tar";
     };
