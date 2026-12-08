@@ -1,7 +1,7 @@
 diff --git a/src/gori/update/channel.cr b/src/gori/update/channel.cr
 --- a/src/gori/update/channel.cr
 +++ b/src/gori/update/channel.cr
-@@ -89,7 +89,10 @@ module Gori::Update
+@@ -105,7 +105,10 @@ module Gori::Update
    NIX_STORE_SEGMENT = /(?:\A|\/)nix\/store\/[0-9a-df-np-sv-z]{32}-/
  
    def self.nix_path?(path : String) : Bool

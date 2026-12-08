@@ -1,4 +1,4 @@
-# Production dependencies from gori 0.9.1's nix/shards.nix.
+# Production dependencies pinned by Gori's shard.lock.
 {
   cvss = {
     url = "https://github.com/hahwul/cvss.cr.git";
@@ -22,7 +22,7 @@
   };
   termisu = {
     url = "https://github.com/hahwul/termisu.git";
-    rev = "ca964e5f9256990d9d1e6aa5ca3aa1fb2635fb6b";
-    sha256 = "sha256-UnzoYfw8W67whoCX2pnFO53+qXBxpISkuS97HcsjoT8=";
+    rev = "8fbb3fd51a784996b4e63ee915142b290fcfa4c3";
+    sha256 = "sha256-VCcXqmfeexkUtjRj/I9Lt/HRqU4bQlSd7wjHaeD7JM8=";
   };
 }

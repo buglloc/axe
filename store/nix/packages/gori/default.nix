@@ -9,12 +9,12 @@
   packageSet,
 }: let
   # Gori requires Crystal >= 1.22; the pinned nixpkgs compiler is 1.19.
-  crystal = stdenvNoCC.mkDerivation {
+  crystal = stdenvNoCC.mkDerivation rec {
     pname = "gori-crystal";
-    version = "1.22.2";
+    version = "1.22.3";
     src = fetchurl {
-      url = "https://github.com/crystal-lang/crystal/releases/download/1.22.2/crystal-1.22.2-1-linux-x86_64-bundled.tar.gz";
-      hash = "sha256-DcXD/xtXEMOYHiB6YkH8Bswo+ttmItX9shmZrfHKIwk=";
+      url = "https://github.com/crystal-lang/crystal/releases/download/${version}/crystal-${version}-1-linux-x86_64-bundled.tar.gz";
+      hash = "sha256-FAMC7LYxa2ICiVyvOkdkgQoNYLDKLYHIFWiRFx3C/2A=";
     };
     dontStrip = true;
     installPhase = ''
@@ -69,12 +69,12 @@
 in
   packageSet.stdenv.mkDerivation {
     pname = "gori";
-    version = "0.9.1";
+    version = "0.10.0";
     src = fetchFromGitHub {
       owner = "hahwul";
       repo = "gori";
-      rev = "0dcf7e017b8ee49ff6217592ceef18a92475e9bb";
-      hash = "sha256-/sgOTe6WEruBfeBcpwy2JMyzYsdx8SXhJfAEsuYSkXY=";
+      rev = "f6326562df3699b7b3d90323bb045d3106b3c052";
+      hash = "sha256-jvARW0xpqhy78leYnMB6kfuu8PoDPgr8Yhd6/xk9Ijk=";
     };
     patches = [
       ../../patches/gori-disable-automatic-update-check.patch
