@@ -267,12 +267,11 @@
   binutilsPackages = buildPkgs.lib.genAttrs linuxSystems (
     target: binutilsMinimal (staticSetFor target (pkgsFor target))
   );
-  fsmonVersion = "0.5.6";
-  fsmonSource = buildPkgs.fetchFromGitHub {
-    owner = "lenitain";
-    repo = "fsmon";
-    rev = "4235788d4062733064af7aa6a399b5c86a6dff1c";
-    hash = "sha256-fJkjl6j1ANVqEIHSfvHNBWj3eG/evRnpTF7ACnKyHkI=";
+  fsmonVersion = "0.5.7";
+  fsmonSource = buildPkgs.fetchCrate {
+    pname = "fsmon";
+    version = fsmonVersion;
+    hash = "sha256-7iANqXypyPp7RtwOcWAU7oAZepWSmpgGoqy/AP0WjNc=";
   };
   fsmonPackageFor = target: targetPkgs: let
     packageSet = staticSetFor target targetPkgs;
@@ -281,7 +280,7 @@
       pname = "fsmon";
       version = fsmonVersion;
       src = fsmonSource;
-      cargoHash = "sha256-IV2ZHBvKeK/hBcw9lnzZYYVn6QFjglexj35ag/x4z/g=";
+      cargoHash = "sha256-Qo/IS5Z4ObSGbPuakHdgcwd49V7vhK8TeXLN6cBWml8=";
       cargoBuildFlags = ["--bin" "fsmon"];
       postPatch = ''
         patch -p1 < ${../patches/fsmon-musl-cmsg.patch}
