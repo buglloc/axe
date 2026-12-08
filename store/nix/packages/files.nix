@@ -71,6 +71,12 @@
           patch -d "$cargoDepsCopy/source-registry-0/adler32furious-0.1.1" -p1 \
             < ${../patches/gitoxide-adler32furious-llvm21.patch}
         '';
+      preBuild =
+        (old.preBuild or "")
+        + ''
+          # Override cargoUseSystemLibs after preConfigure to use prefixed vendored AWS-LC.
+          export AWS_LC_SYS_USE_SYSTEM=0
+        '';
       cargoBuildFlags = [
         "--bin"
         "gix"
