@@ -11,15 +11,15 @@
   system = "x86_64-linux";
   buildPkgs = pkgsFor system;
 
-  fdVersion = "10.5.0";
+  fdVersion = "10.5.2";
   fdSources = {
     aarch64-darwin = {
       url = "https://github.com/sharkdp/fd/releases/download/v${fdVersion}/fd-v${fdVersion}-aarch64-apple-darwin.tar.gz";
-      hash = "sha256-tn4YNsRo5C5BGYS1blL6er7AjCvSLIZzmOfME0qsXhI=";
+      hash = "sha256-gb+YoW09cjDkqRI/zt4kPXHqMaV3ETR27UPxzfR3MWI=";
     };
     x86_64-linux = {
       url = "https://github.com/sharkdp/fd/releases/download/v${fdVersion}/fd-v${fdVersion}-x86_64-unknown-linux-musl.tar.gz";
-      hash = "sha256-dhxy3I4SDYWyIpIGO+inluLusg6z5POLj6I0PM81FKc=";
+      hash = "sha256-fi0H+iuIB2QqrsZ7filyqfvk2yb8s0CnNyOS20KyZpQ=";
     };
   };
 
