@@ -12,7 +12,14 @@
   utilLinuxMinimal = system: pkgs: (staticSetFor system pkgs).util-linuxMinimal;
 
   bubblewrapMinimal = staticSet:
-    staticSet.bubblewrap.overrideAttrs (old: {
+    staticSet.bubblewrap.overrideAttrs (final: old: {
+      version = "0.13.1";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "containers";
+        repo = "bubblewrap";
+        rev = "v${final.version}";
+        hash = "sha256-sgIATYiBYbHaftA+ShIqfxS3OScz7VurjPciL2WB1oQ=";
+      };
       outputs = ["out"];
       nativeBuildInputs = [
         buildPkgs.meson
