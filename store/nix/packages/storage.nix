@@ -47,7 +47,15 @@
       withGnuplot = false;
       withLibnbd = false;
     }).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "3.43";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "axboe";
+        repo = "fio";
+        tag = "fio-${final.version}";
+        hash = "sha256-5/3Q4ObLIxL2EukxGzujrN6n7kagjI8WYZYDkmYH4cE=";
+      };
+      patches = [];
       outputs = ["out"];
       buildInputs =
         [
