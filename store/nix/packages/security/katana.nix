@@ -9,19 +9,8 @@
   ...
 }: let
   version = "1.9.0";
-  katanaPackageFor = target: targetPkgs: let
-    packageSet = packageSetFor target targetPkgs;
-  in
-    (
-      if target == "aarch64-darwin"
-      then
-        goDarwin {
-          package = "katana";
-          subPackage = "./cmd/katana";
-          buildGoModule = buildGo1274Module buildPkgs;
-        }
-      else packageSet.katana.override {buildGoModule = buildGo1274Module packageSet;}
-    ).overrideAttrs (old: {
+  patchKatana = package:
+    package.overrideAttrs (old: {
       inherit version;
       src = buildPkgs.fetchFromGitHub {
         owner = "projectdiscovery";
@@ -47,6 +36,21 @@
           cp ${axePortableCaBundle} cmd/katana/axe-ca-bundle.pem
         '';
     });
+  katanaDarwin = patchKatana (goDarwin {
+    package = "katana";
+    subPackage = "./cmd/katana";
+    buildGoModule = buildGo1274Module buildPkgs;
+  });
+  katanaPackageFor = target: targetPkgs:
+    if target == "aarch64-darwin"
+    then katanaDarwin
+    else let
+      packageSet = packageSetFor target targetPkgs;
+    in
+      (patchKatana (packageSet.katana.override {buildGoModule = buildGo1274Module packageSet;})).overrideAttrs (_: {
+        # The same vendor tree serves all platforms; download it once.
+        inherit (katanaDarwin) goModules;
+      });
 in
   mkNixpkgsBinary {
     name = "katana";
