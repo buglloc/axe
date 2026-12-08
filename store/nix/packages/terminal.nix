@@ -159,12 +159,17 @@
       env =
         (old.env or {})
         // {
-          AWS_LC_SYS_USE_SYSTEM = "0";
           OPENSSL_STATIC = "1";
           PKG_CONFIG_ALL_STATIC = "1";
           PREFIX = "/usr";
           RUSTFLAGS = (old.env.RUSTFLAGS or "") + " -C relocation-model=static";
         };
+      preBuild =
+        (old.preBuild or "")
+        + ''
+          # Override cargoUseSystemLibs after preConfigure so AWS-LC stays prefixed alongside OpenSSL.
+          export AWS_LC_SYS_USE_SYSTEM=0
+        '';
       # curl-sys invokes curl-config on the build host, even for cross builds.
       nativeBuildInputs =
         (buildPkgs.lib.filter (input: input != buildPkgs.lib.getDev curl) (old.nativeBuildInputs or []))
