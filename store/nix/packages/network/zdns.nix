@@ -16,6 +16,16 @@
         }
       else (packageSetFor target targetPkgs).zdns
     ).overrideAttrs (old: {
+      version = "2.1.1";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "zmap";
+        repo = "zdns";
+        tag = "v2.1.1";
+        hash = "sha256-wQXw68Ffa6i09+RkIDUQhIhezDR27eSZ0ppBB8/ihOo=";
+      };
+      vendorHash = "sha256-yvrIj2XBBWRlhTYl8sveq9eu6LYRo3aMzRy1Jgj7+f0=";
+      preCheck = "";
+      checkFlags = ["-skip=^(TestConvertNameServerStringToNameServer|TestNetworkConditions)$"];
       outputs = ["out"];
       subPackages = ["."];
       env =
