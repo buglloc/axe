@@ -1,0 +1,16 @@
+--- a/capture/capture_sync.c
++++ b/capture/capture_sync.c
+@@ -257,8 +257,11 @@ init_pipe_args(int *argc) {
+     char *exename;
+     char **argv;
+ 
+-    /* Find the absolute path of the dumpcap executable. */
+-    exename = get_executable_path("dumpcap");
++    /* Prefer a capture-capable wrapper on PATH over a sibling executable. */
++    exename = g_find_program_in_path("dumpcap");
++    if (exename == NULL) {
++        exename = get_executable_path("dumpcap");
++    }
+     if (exename == NULL) {
+         return NULL;
+     }

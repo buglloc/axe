@@ -171,6 +171,8 @@ Uploads and remote streams are explicit network operations and use host TLS trus
 
 `dig` includes CA roots for certificate-verified DNS-over-TLS and HTTPS queries. Use `+tls-ca` to enable verification, or `+tls-ca=FILE` for an explicit CA file.
 
+`dumpcap` 5.0 drops the `TCP@host:port` capture input. For an existing TCP capture stream, relay it to a FIFO and pass the FIFO as the capture interface.
+
 `usql` includes PostgreSQL, MySQL, SQLite, and ClickHouse drivers. PostgreSQL connections using `sslmode=verify-full` use the edition's embedded CA bundle when `sslrootcert` is not set; an explicit `sslrootcert` takes precedence.
 
 `valkey-cli` supports TLS. With `--tls`, it uses the edition's embedded CA bundle unless `--cacert` or `--cacertdir` is given.
