@@ -22,12 +22,13 @@
  
  	variable "github.com/yorukot/superfile/src/config"
  	internal "github.com/yorukot/superfile/src/internal"
-@@ -28,14 +23,17 @@
+@@ -28,15 +23,17 @@
  	// Enable custom colored help output
  	cli.HelpPrinter = CustomHelpPrinter //nolint:reassign // Intentionally reassigning to customize help output
  
--	// Before we open log file, set all "non debug" logs to stdout
--	utils.SetRootLoggerToStdout(false)
+-	// Before we open log file, send all "non debug" logs to stderr, so they
+-	// never corrupt the stdout of commands like `path-list`
+-	utils.SetRootLoggerToStderr(false)
 +	slog.SetDefault(slog.New(slog.NewTextHandler(
 +		os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})))
  
@@ -272,10 +273,10 @@
  	// The table (map) for editor by file extension
  	OpenWith map[string]string `toml:"open_with" comment:"\nCustom open commands by file extension."`
  
--	AutoCheckUpdate        bool   `toml:"auto_check_update" comment:"\nAuto check for update"`
- 	CdOnQuit               bool   `toml:"cd_on_quit" comment:"\nCd on quit (For more details, please check out https://superfile.dev/configure/superfile-config/#cd_on_quit)"`
+-	AutoCheckUpdate        bool   `toml:"auto_check_update"         comment:"\nAuto check for update"`
+ 	CdOnQuit               bool   `toml:"cd_on_quit"                comment:"\nCd on quit (For more details, please check out https://superfile.dev/configure/superfile-config/#cd_on_quit)"`
  	DefaultOpenFilePreview bool   `toml:"default_open_file_preview" comment:"\nWhether to open file preview automatically every time superfile is opened."`
- 	ShowImagePreview       bool   `toml:"show_image_preview" comment:"\nWhether to show image preview."`
+ 	ShowImagePreview       bool   `toml:"show_image_preview"        comment:"\nWhether to show image preview."`
 --- a/src/internal/common/default_config.go
 +++ b/src/internal/common/default_config.go
 @@ -2,9 +2,8 @@
@@ -292,9 +293,9 @@
  var Theme ThemeType
 --- a/src/internal/common/load_config.go
 +++ b/src/internal/common/load_config.go
-@@ -18,6 +18,8 @@
- 	variable "github.com/yorukot/superfile/src/config"
+@@ -19,6 +19,8 @@
  	"github.com/yorukot/superfile/src/config/icon"
+ 	"github.com/yorukot/superfile/src/internal/trash"
  )
 +
 +var embeddedConfig embed.FS
@@ -437,8 +438,8 @@
 --- a/src/internal/config_function.go
 +++ b/src/internal/config_function.go
 @@ -30,24 +30,26 @@
- // This is the only usecase of named returns, distinguish between multiple return values
- func initialConfig(firstPanelPaths []string) (toggleDotFile bool, //nolint: nonamedreturns // See above
+ //nolint:nonamedreturns // Named results distinguish the two boolean toggle states.
+ func initialConfig(firstPanelPaths []string) (toggleDotFile bool,
  	toggleFooter bool, zClient *zoxidelib.Client) {
 -	// Open log stream
 -	file, err := os.OpenFile(variable.LogFile, os.O_RDWR|os.O_CREATE|os.O_APPEND, utils.LogFilePerm)
@@ -852,9 +853,10 @@
  		}
  	}
  
-@@ -280,12 +309,3 @@
- 	// returns the first non-EOF error that was encountered by the [Scanner]
- 	return resultBuilder.String(), scanner.Err()
+@@ -311,13 +340,4 @@
+ 		sb.WriteRune(r)
+ 	}
+ 	return sb.String()
  }
 -
 -func InitJSONFile(path string) error {
@@ -867,10 +869,10 @@
 -}
 --- a/src/pkg/utils/file_utils_test.go
 +++ b/src/pkg/utils/file_utils_test.go
-@@ -144,6 +144,40 @@
- 			}
- 		})
- 	}
+@@ -259,6 +259,40 @@
+ 	err = LoadTomlFile(testFile, defaultData, &tomlVal, false, false)
+ 	require.NoError(t, err)
+ 	assert.Equal(t, expectedVal, tomlVal)
 +}
 +
 +func TestLoadTomlFileEmbeddedDefaults(t *testing.T) {
