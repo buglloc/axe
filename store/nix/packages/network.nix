@@ -38,7 +38,10 @@
         // {
           CGO_ENABLED = 0;
           GO_EXTLINK_ENABLED = 0;
-          GOFLAGS = "-tags=${buildPkgs.lib.concatStringsSep "," usqlTags}";
+        }
+        # goDarwin does not pass the buildGoModule tags argument to go build.
+        // buildPkgs.lib.optionalAttrs (target == "aarch64-darwin") {
+          GOFLAGS = "${old.env.GOFLAGS or ""} -tags=${buildPkgs.lib.concatStringsSep "," usqlTags}";
         };
       tags = usqlTags;
       subPackages = ["."];
@@ -50,13 +53,6 @@
           cp ${axePortableCaBundle} drivers/postgres/axe-ca-bundle.pem
         '';
       postInstall = "";
-      postFixup =
-        (old.postFixup or "")
-        + ''
-          ${buildPkgs.removeReferencesTo}/bin/remove-references-to \
-            -t ${packageSet.buildPackages.go} "$out/bin/usql"
-          sed -i 's|/nix/store/|/non/store/|g' "$out/bin/usql"
-        '';
       doCheck = false;
       doInstallCheck = false;
       nativeInstallCheckInputs = [];
@@ -841,7 +837,6 @@ in {
     name = "usql";
     synopsis = "Query PostgreSQL, MySQL, SQLite, and ClickHouse databases";
     systems = portableSystems;
-    rewriteBuildConfigurationPaths = true;
     packageFor = usqlPackageFor;
   };
 
