@@ -3053,17 +3053,22 @@ mod tests {
         )
         .await
         .expect("connect SSH client");
+        let user_key = Arc::new(user_key);
         let plain = client
             .authenticate_publickey(
                 principal,
-                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(user_key.clone()), None),
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::clone(&user_key), None),
             )
             .await
             .expect("try plain SSH public key");
         assert!(!plain.success(), "plain SSH public key authenticated");
 
         let auth = client
-            .authenticate_openssh_cert(principal, Arc::new(user_key), certificate)
+            .authenticate_openssh_cert(
+                principal,
+                russh::keys::PrivateKeyWithHashAlg::new(user_key, None),
+                certificate,
+            )
             .await
             .expect("authenticate SSH certificate");
         assert!(auth.success());

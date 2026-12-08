@@ -29,11 +29,11 @@ pub fn decode_pkcs5(
             Encryption::Aes256Cbc(_) => unimplemented!(),
         };
         // TODO: presumably pkcs5 could contain non-RSA keys?
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "key-rsa")]
         {
             super::decode_rsa_pkcs1_der(&sec).map(Into::into)
         }
-        #[cfg(not(feature = "rsa"))]
+        #[cfg(not(feature = "key-rsa"))]
         {
             drop(sec);
             Err(Error::UnsupportedKeyType {

@@ -59,7 +59,18 @@ uu_timeout = { version = "=0.13.0" }
 uu_test = { version = "=0.13.0" }
 uu_tty = { version = "=0.13.0" }
 uu_grep = { version = "0.2.0" }
-russh = { version = "0.65.4", default-features = false, features = ["ring"] }
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+] }
 russh-sftp = { version = "=3.0.1" }
 rustls.workspace = true
 rustls-pemfile.workspace = true
@@ -129,7 +140,7 @@ testcontainers = "0.28"
 [build-dependencies]
 axe-artifact.workspace = true
 ed25519-dalek.workspace = true
-ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "ecdsa"] }
+ssh-key = { version = "=0.7.0-rc.13", default-features = false, features = ["std", "ecdsa", "sha2"] }
 serde.workspace = true
 serde_json.workspace = true
 rustls-pemfile.workspace = true
