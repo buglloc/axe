@@ -64,6 +64,6 @@ Publication is not atomic across GitHub, S3, and Git. If a remote step fails bef
 
 If the process stops after creating the local metadata commit but before pushing it, rerun `just release-publish`; it resumes that push instead of rebuilding or republishing.
 
-Check the published URLs, hashes, metadata, README table, and `/changelog/` after the workflow completes. The website deploys on pushes to `main` and on published releases, using the release's `registry.json`; it skips deployment when that asset is missing.
+Check the published URLs, hashes, metadata, README table, and `/changelog/` after the workflow completes. The website deploys on pushes to `main` and on published releases. `/tools/` combines the release's `registry.json` with the stable Store versions pinned in `store/bootstrap.json` at the same tag. Deployment skips releases without `registry.json`.
 
 This procedure accepts only the public OSS edition root. Other editions need their own publisher, destination, and release process.

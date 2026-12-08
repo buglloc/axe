@@ -59,6 +59,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "${{ needs.registry.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern registry.json --dir web/data
 
+      - name: Download Store version pins from the same release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.registry.outputs.tag }}
+        run: |
+          gh api --method GET "repos/$GITHUB_REPOSITORY/contents/store/bootstrap.json" \
+            -f ref="$RELEASE_TAG" -H 'Accept: application/vnd.github.raw+json' > web/data/store_catalog.json
+
       - name: Download bootstrap inventory when published
         env:
           GH_TOKEN: ${{ github.token }}

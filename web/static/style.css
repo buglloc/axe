@@ -767,6 +767,8 @@ pre,
   font-size: 13px;
 }
 
+.tool-table__name .tool-table__version { overflow-wrap: anywhere; }
+
 .tool-table__name small code {
   color: var(--muted);
   font-size: 13px;
@@ -989,7 +991,7 @@ pre,
   .tool-table__col-source { width: 86px; }
   .tool-table th,
   .tool-table td { padding: 8px 10px; font-size: 14px; }
-  .tool-table__col-category { width: 0; }
+  .tool-table__col-category { display: none; }
   .tool-table__category { display: none; }
   .failure-table thead { display: none; }
   .failure-table tr { display: block; padding: 12px 14px; border-bottom: 1px solid var(--line); }

@@ -13,6 +13,7 @@ target/
 /web/.hugo_build.lock
 /web/data/registry.json
 /web/data/bootstrap.json
+/web/data/store_catalog.json
 /.axe-*
 /.axe/
 *.tar.gz

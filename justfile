@@ -35,6 +35,7 @@ _web-inventory axe inventory:
 web-inventory: _prepare-axe-dev-keys
     AXE_EDITION_ROOT="{{edition_root}}" cargo build --locked -p axe
     just _web-inventory {{cargo_target_dir}}/debug/axe {{edition_root}}/web/data/registry.json
+    install -m 0644 "{{edition_root}}/store/bootstrap.json" "{{edition_root}}/web/data/store_catalog.json"
     just _web-bootstrap
 
 # The deployed site reads bootstrap.json from the GitHub release; local builds

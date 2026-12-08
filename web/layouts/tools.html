@@ -2,6 +2,10 @@
 {{ $commands := hugo.Data.registry.commands }}
 {{ $bundledCommands := where $commands "source" "bundled" }}
 {{ $storeCommands := where $commands "source" "store" }}
+{{ $storeVersions := newScratch }}
+{{ range hugo.Data.store_catalog }}
+  {{ $storeVersions.Set .name .channels.stable }}
+{{ end }}
 {{ $categoryLabels := dict }}
 {{ range hugo.Data.tool_filters.filters }}
   {{ $categoryLabels = merge $categoryLabels (dict .id .label) }}
@@ -11,6 +15,7 @@
   <div class="section-heading tools-heading">
     <h1>{{ .Title }}</h1>
     <p>{{ len $bundledCommands }} commands are bundled in the executable and work offline. {{ len $storeCommands }} more come from AXE Store: they download on first use and stay in a private, verified cache.</p>
+    {{ with hugo.Data.store_catalog }}<p>Versions shown are the stable Store versions pinned for this AXE release.</p>{{ end }}
   </div>
 
   <div class="tool-filters">
@@ -52,6 +57,9 @@
         <th scope="row" class="tool-table__name">
           <a href="#cmd-{{ .name }}"><code>{{ .name }}</code></a>
           {{ with $aliases }}<small>also {{ range $index, $alias := . }}{{ if $index }}, {{ end }}<code>{{ $alias }}</code>{{ end }}</small>{{ end }}
+          {{ if eq .source "store" }}
+          {{ with $storeVersions.Get .name }}<small class="tool-table__version"><span class="sr-only">Version </span>{{ . }}</small>{{ end }}
+          {{ end }}
         </th>
         <td class="tool-table__synopsis">{{ .synopsis }}</td>
         <td><span class="tool-source tool-source--{{ .source }}">{{ .source }}</span></td>
