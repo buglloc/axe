@@ -22,40 +22,46 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CallerCommand {
     ) -> Result<ExecutionResult, Self::Error> {
         let stack = context.shell.call_stack();
 
-        // See how far back we need to look. Frame N represents the Nth caller
-        // (e.g., 0 = immediate caller, 1 = caller's caller, etc.).
-        let expr = self.expr.unwrap_or(0);
-
-        // Get all frames into a vector we can easily index into.
-        let frames: Vec<_> = stack
-            .iter()
-            .filter(|frame| frame.frame_type.is_function() || frame.frame_type.is_script())
-            .collect();
-
-        // Look for the last-known location in the parent of frame N.
-        let Some(calling_frame) = usize::try_from(expr)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .and_then(|n| frames.get(n))
-        else {
+        let Ok(depth) = usize::try_from(self.expr.unwrap_or(0)) else {
             return Ok(ExecutionResult::general_error());
         };
+        let mut frames = stack.iter().filter(|frame| {
+            !matches!(
+                frame.frame_type,
+                callstack::FrameType::Eval | callstack::FrameType::TrapHandler(_)
+            )
+        });
+        let Some(callee) = frames.nth(depth) else {
+            return Ok(ExecutionResult::general_error());
+        };
+        if !callee.frame_type.is_function() && !callee.frame_type.is_script() {
+            return Ok(ExecutionResult::general_error());
+        }
 
-        let line = calling_frame.current_line().unwrap_or(1);
-        let filename = &calling_frame.source_info.source;
-
-        // When the expr is provided, we display "LINE FUNCTION_NAME FILENAME"
-        // When the expr is omitted, we only display "LINE FILENAME"
+        let parent = frames.next();
+        let line = parent.and_then(|frame| frame.current_line()).unwrap_or(0);
+        let named =
+            parent.filter(|frame| frame.frame_type.is_function() || frame.frame_type.is_script());
         if self.expr.is_some() {
-            let function_name = match &calling_frame.frame_type {
-                callstack::FrameType::Function(func_call) => func_call.name(),
-                callstack::FrameType::Script(..) => "source".into(),
-                _ => "".into(),
+            let Some(frame) = named else {
+                return Ok(ExecutionResult::general_error());
             };
-
-            writeln!(context.stdout(), "{line} {function_name} {filename}")?;
+            let function = match &frame.frame_type {
+                callstack::FrameType::Function(call) => call.function_name.as_str(),
+                callstack::FrameType::Script(call) => match call.call_type {
+                    callstack::ScriptCallType::Run => "main",
+                    callstack::ScriptCallType::Source => "source",
+                },
+                _ => unreachable!(),
+            };
+            writeln!(
+                context.stdout(),
+                "{line} {function} {}",
+                frame.source_info.source
+            )?;
         } else {
-            writeln!(context.stdout(), "{line} {filename}")?;
+            let file = named.map_or("NULL", |frame| frame.source_info.source.as_str());
+            writeln!(context.stdout(), "{line} {file}")?;
         }
 
         Ok(ExecutionResult::success())

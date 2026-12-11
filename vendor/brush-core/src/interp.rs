@@ -1460,6 +1460,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 Err(err) if in_owned_shell => {
                     Ok(parent_shell.end_subshell(Err(err), || Some(stderr)).into())
                 }
+                // A failed assignment in a function discards the caller's current
+                // command list. The next complete command can still run.
+                Err(err) if matches!(err.kind(), error::ErrorKind::ReadonlyVariable) => Err(err),
                 Err(err) => {
                     let _ = parent_shell.display_error(&mut stderr, &err);
 

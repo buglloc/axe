@@ -51,6 +51,39 @@ fn run_shell(root: &Path, script: &str, input: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn readonly_assignment_in_function_discards_only_the_current_command_list() {
+    let scratch = Scratch::new("readonly-flow");
+    let output = Command::new(env!("CARGO_BIN_EXE_axe"))
+        .env_clear()
+        .env("HOME", scratch.0.join("home"))
+        .env("PATH", "/nonexistent")
+        .env("AXE_STORE_MODE", "off")
+        .args([
+            "--no-config",
+            "-c",
+            "readonly x=1; f(){ x=2; }; g(){ f; echo unreachable; }; g; echo unreachable\n\
+             echo next:$?:$x\n\
+             g; echo unreachable",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"next:1:1\n");
+    assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn caller_reports_command_string_boundary_only_for_unnumbered_queries() {
+    let scratch = Scratch::new("caller");
+    let output = run_shell(
+        &scratch.0,
+        "caller; echo top:$?\nf(){ caller; caller 0; echo named:$?; }\nf",
+        b"",
+    );
+    assert_eq!(output, b"top:1\n3 NULL\nnamed:1\n");
+}
+
+#[test]
 fn history_and_fc_use_explicit_entries_in_noninteractive_shells() {
     let root = Scratch::new("history");
     let output = run_shell(
