@@ -3,9 +3,10 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -213,6 +214,77 @@ fn positional_pidwait_diagnostics_name_the_applet() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stderr.starts_with(b"pidwait:"), "{output:?}");
+}
+
+#[test]
+fn pidwait_reads_stdin_pidfile_from_a_stream_without_waiting_for_eof() {
+    let mut target = applet("cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    let reader: OwnedFd = reader.into();
+    let mut waiter = applet("pidwait")
+        .args(["-e", "-F", "-"])
+        .stdin(reader)
+        .spawn()
+        .unwrap();
+    let mut stdout = waiter.stdout.take().unwrap();
+    nonblocking(&stdout);
+    let pid = target.id();
+    let expected = format!("(pid {pid})\n");
+    let written = writeln!(writer, "{pid}");
+    let mut bytes = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    let selected = loop {
+        drain(&mut stdout, &mut bytes);
+        let status = waiter.try_wait().unwrap();
+        if bytes.ends_with(expected.as_bytes()) {
+            break status.is_none();
+        }
+        if status.is_some() || written.is_err() || Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    drop(target.stdin.take());
+    let target_status = target.wait().unwrap();
+    drop(writer);
+    let output = waiter.wait_with_output().unwrap();
+    drain(&mut stdout, &mut bytes);
+    assert!(target_status.success(), "{target_status}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(selected, "pidwait did not select live PID {pid}: {bytes:?}");
+}
+
+#[test]
+fn pidwait_checks_the_lock_on_a_pidfile_redirected_to_stdin() {
+    let scratch = Scratch::new("pidfile");
+    let path = scratch.0.join("pidfile");
+    fs::write(&path, "2147483647\n").unwrap();
+    let query = || {
+        applet("pidwait")
+            .args(["-L", "--pidfile=-"])
+            .stdin(File::open(&path).unwrap())
+            .output()
+            .unwrap()
+    };
+
+    let output = query();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not locked"));
+
+    let _locked = nix::fcntl::Flock::lock(
+        File::open(&path).unwrap(),
+        nix::fcntl::FlockArg::LockExclusiveNonblock,
+    )
+    .unwrap();
+    let output = query();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 #[test]

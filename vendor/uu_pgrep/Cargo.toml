@@ -1,0 +1,24 @@
+# Vendored from uutils/procps 498c88fdfc93db6893a66e5465f42e8246e3f995, src/uu/pgrep.
+[package]
+name = "uu_pgrep"
+version = "0.0.1"
+edition = "2021"
+authors = ["uutils developers"]
+description = "pgrep ~ (uutils) look up, signal, or wait for processes based on name and other attributes"
+repository = "https://github.com/uutils/procps/tree/main/src/uu/pgrep"
+homepage = "https://github.com/uutils/procps"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5.4", features = ["wrap_help", "cargo", "env"] }
+regex = "1.10.4"
+rustix = { version = "1.1.2", features = ["fs", "process", "param", "thread"] }
+uucore = { version = "=0.12.0", features = ["entries", "signals"] }
+walkdir = "2.5.0"
+
+[lib]
+path = "src/pgrep.rs"
+
+[[bin]]
+name = "pgrep"
+path = "src/main.rs"
