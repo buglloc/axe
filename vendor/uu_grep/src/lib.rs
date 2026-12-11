@@ -446,9 +446,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         return Err(ExitCode::new(1));
     }
 
-    // An empty pattern matches every line; with `-v`, GNU grep selects no lines
-    // and exits as "no match" without reading any input files.
-    if invert_match && patterns.iter().any(|pattern| pattern.is_empty()) {
+    // GNU grep can skip input when an empty pattern excludes every line,
+    // unless -L needs to list the inputs that had no selected lines.
+    if invert_match
+        && !word_regexp
+        && !line_regexp
+        && (quiet || files_with_matches || !files_without_match)
+        && patterns.iter().any(|pattern| pattern.is_empty())
+    {
         return Err(ExitCode::new(1));
     }
 

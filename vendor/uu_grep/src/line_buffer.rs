@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use memchr::{memchr, memchr2, memrchr};
+use memchr::{memchr, memchr2, memrchr, memrchr2};
 use std::fs::File;
 use std::io::{self, Read as _};
 
@@ -25,6 +25,7 @@ pub struct LineBuffer {
     /// The line terminator is typically NUL or LF.
     line_terminator: u8,
     binary_terminator: bool,
+    saw_nul: bool,
 }
 
 impl LineBuffer {
@@ -40,6 +41,7 @@ impl LineBuffer {
             eof: false,
             line_terminator,
             binary_terminator,
+            saw_nul: false,
         }
     }
 
@@ -50,12 +52,13 @@ impl LineBuffer {
         self.end = 0;
         self.next_line_start = 0;
         self.eof = false;
+        self.saw_nul = false;
     }
 
     /// Read the next line from the given reader.
     /// Returns `Ok(None)` if the end of the reader is reached.
-    /// Returns the record bytes without their terminator, the absolute byte
-    /// offset, and whether the consumed terminator marks binary input.
+    /// Returns the record without its terminator, its absolute byte offset,
+    /// and whether the bytes read so far mark the input as binary.
     pub fn read_line(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64, bool)>> {
         if self.eof {
             return Ok(None);
@@ -64,7 +67,7 @@ impl LineBuffer {
         loop {
             // Look for a line terminator and if found, yield that line.
             let remaining = &self.buffer[self.scan..self.end];
-            let terminator = if self.binary_terminator {
+            let terminator = if self.saw_nul {
                 memchr2(self.line_terminator, 0, remaining)
             } else {
                 memchr(self.line_terminator, remaining)
@@ -73,12 +76,11 @@ impl LineBuffer {
                 let line_start = self.next_line_start;
                 let beg = self.beg;
                 let end = self.scan + off;
-                let binary = self.binary_terminator && self.buffer[end] == 0;
                 let line = &self.buffer[beg..end];
                 self.beg = end + 1;
                 self.scan = self.beg;
                 self.next_line_start += (self.beg - beg) as u64;
-                return Ok(Some((line, line_start, binary)));
+                return Ok(Some((line, line_start, self.saw_nul)));
             }
 
             // `buffer[pos..end]` has no terminator. Remember that for the next scan.
@@ -98,26 +100,17 @@ impl LineBuffer {
                 self.buffer.resize(self.buffer.len() * 2, 0);
             }
 
-            // Read more data!
-            let n = loop {
-                match file.read(&mut self.buffer[self.end..]) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
-            if n == 0 {
+            self.fill(file)?;
+            if self.eof {
                 // EOF: Yield the last line, if any.
                 return if self.beg == self.end {
                     Ok(None)
                 } else {
                     let line = &self.buffer[self.beg..self.end];
                     let line_start = self.next_line_start;
-                    self.eof = true; // shortcut the next call to read_line()
-                    Ok(Some((line, line_start, false)))
+                    Ok(Some((line, line_start, self.saw_nul)))
                 };
             }
-            self.end += n;
         }
     }
 
@@ -131,19 +124,22 @@ impl LineBuffer {
     ///
     /// This hands back as much buffered data as ends on a line boundary, so a
     /// caller can scan many lines with one pass instead of line by line.
-    pub fn read_chunk(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64)>> {
+    pub fn read_chunk(&mut self, file: &mut File) -> io::Result<Option<(&[u8], u64, bool)>> {
         loop {
-            // Hand back everything up to and including the last terminator.
-            if self.end > self.beg
-                && let Some(off) = memrchr(self.line_terminator, &self.buffer[self.beg..self.end])
-            {
+            let remaining = &self.buffer[self.beg..self.end];
+            let last = if self.saw_nul {
+                memrchr2(self.line_terminator, 0, remaining)
+            } else {
+                memrchr(self.line_terminator, remaining)
+            };
+            if let Some(off) = last {
                 let beg = self.beg;
                 let lim = self.beg + off + 1;
                 let chunk_start = self.next_line_start;
                 self.next_line_start += (lim - beg) as u64;
                 self.beg = lim;
                 self.scan = lim;
-                return Ok(Some((&self.buffer[beg..lim], chunk_start)));
+                return Ok(Some((&self.buffer[beg..lim], chunk_start, self.saw_nul)));
             }
 
             // No whole line buffered. At EOF, flush any unterminated remainder.
@@ -156,7 +152,7 @@ impl LineBuffer {
                 self.next_line_start += (self.end - beg) as u64;
                 self.beg = self.end;
                 self.scan = self.end;
-                return Ok(Some((&self.buffer[beg..self.end], chunk_start)));
+                return Ok(Some((&self.buffer[beg..self.end], chunk_start, self.saw_nul)));
             }
 
             // Slide the partial tail to the front to maximize room for reading.
@@ -171,19 +167,24 @@ impl LineBuffer {
                 self.buffer.resize(self.buffer.len() * 2, 0);
             }
 
-            let n = loop {
-                match file.read(&mut self.buffer[self.end..]) {
-                    Ok(n) => break n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            };
-            if n == 0 {
-                self.eof = true;
-            } else {
-                self.end += n;
-            }
+            self.fill(file)?;
         }
+    }
+
+    fn fill(&mut self, file: &mut File) -> io::Result<()> {
+        let n = loop {
+            match file.read(&mut self.buffer[self.end..]) {
+                Ok(n) => break n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        };
+        if self.binary_terminator && !self.saw_nul {
+            self.saw_nul = memchr(0, &self.buffer[self.end..self.end + n]).is_some();
+        }
+        self.end += n;
+        self.eof = n == 0;
+        Ok(())
     }
 }
 
@@ -229,7 +230,7 @@ mod tests {
         let mut lb = LineBuffer::new(term, false);
         let mut input = temp_input(content);
         let mut out = Vec::new();
-        while let Some((chunk, start)) = lb.read_chunk(&mut input.file).unwrap() {
+        while let Some((chunk, start, _)) = lb.read_chunk(&mut input.file).unwrap() {
             out.push((chunk.to_vec(), start));
         }
         out

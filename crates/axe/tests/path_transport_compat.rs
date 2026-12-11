@@ -401,6 +401,142 @@ fn grep_and_aliases_emit_reopenable_filename_bytes_in_all_filename_modes() {
 }
 
 #[test]
+fn grep_context_separates_groups_across_file_and_stdin_boundaries() {
+    let scratch = Scratch::new("grep-context");
+    fs::write(scratch.path().join("first"), b"before\nmatch\nafter\n").unwrap();
+    fs::write(scratch.path().join("empty"), b"").unwrap();
+    fs::write(scratch.path().join("last"), b"match\n").unwrap();
+    let matched = output(
+        command(scratch.path(), "grep").args([
+            "-C1",
+            "--group-separator=NEXT",
+            "--label=stdin",
+            "match",
+            "first",
+            "empty",
+            "-",
+            "last",
+        ]),
+        b"match\nafter\n",
+    );
+    success(&matched);
+    assert_eq!(
+        matched.stdout,
+        b"first-before\nfirst:match\nfirst-after\nNEXT\nstdin:match\nstdin-after\nNEXT\nlast:match\n"
+    );
+}
+
+#[test]
+fn grep_inverts_empty_patterns_with_word_or_line_constraints() {
+    let scratch = Scratch::new("grep-empty-pattern");
+    for (flag, expected) in [
+        ("-wv", b"alpha\nalpha beta\n".as_slice()),
+        ("-xv", b"alpha\nalpha beta\n!\n"),
+    ] {
+        let matched = output(
+            command(scratch.path(), "grep").args([flag, ""]),
+            b"\nalpha\nalpha beta\n!\n",
+        );
+        success(&matched);
+        assert_eq!(matched.stdout, expected, "{flag}");
+    }
+}
+
+#[test]
+fn grep_lists_nonmatching_files_when_empty_pattern_is_inverted() {
+    let scratch = Scratch::new("grep-list-nonmatching");
+    fs::write(scratch.path().join("first"), b"alpha\n").unwrap();
+    fs::write(scratch.path().join("empty"), b"").unwrap();
+    let matched = output(
+        command(scratch.path(), "grep").args(["-Lv", "", "first", "empty"]),
+        b"",
+    );
+    assert_eq!(matched.status.code(), Some(1), "{matched:?}");
+    assert!(matched.stderr.is_empty(), "{matched:?}");
+    assert_eq!(matched.stdout, b"first\nempty\n");
+}
+
+#[test]
+fn grep_max_count_exits_without_waiting_for_pipe_eof() {
+    use std::os::fd::AsRawFd;
+
+    let scratch = Scratch::new("grep-max-count");
+    let text = b"match\n".as_slice();
+    let count = b"1\n".as_slice();
+    for (args, data, expected) in [
+        (&["-m1", "match"][..], text, text),
+        (&["-m1", "-c", "match"][..], text, count),
+        (&["-m1", "-c", "-A4", "^match"][..], text, count),
+        (&["-m1", "-c", "match"][..], b"match\0tail", count),
+    ] {
+        let mut child = command(scratch.path(), "grep")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(data).unwrap();
+        let mut poll = libc::pollfd {
+            fd: child.stdout.as_ref().unwrap().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll references one initialized pollfd and the child keeps
+        // its stdout handle alive for the duration of this call.
+        let ready = unsafe { libc::poll(&mut poll, 1, 2000) };
+        drop(input);
+        let matched = child.wait_with_output().unwrap();
+        assert!(ready > 0 && poll.revents & libc::POLLIN != 0, "{args:?}");
+        success(&matched);
+        assert_eq!(matched.stdout, expected, "{args:?}");
+    }
+}
+
+#[test]
+fn grep_detects_nul_in_buffer_before_emitting_the_first_match() {
+    use std::io::Seek;
+
+    let scratch = Scratch::new("grep-binary-buffer");
+    fs::write(scratch.path().join("binary"), b"match\n\0tail").unwrap();
+    fs::write(scratch.path().join("text"), b"match\n").unwrap();
+    for pattern in ["match", "^match"] {
+        let matched = output(
+            command(scratch.path(), "grep").args(["-m1", pattern, "binary", "text"]),
+            b"",
+        );
+        assert_eq!(matched.status.code(), Some(0), "{matched:?}");
+        assert_eq!(matched.stdout, b"text:match\n");
+        assert_eq!(matched.stderr, b"grep: binary: binary file matches\n");
+
+        let mut stdin = fs::File::open(scratch.path().join("binary")).unwrap();
+        let matched = command(scratch.path(), "grep")
+            .args(["-m1", pattern])
+            .stdin(stdin.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(matched.status.code(), Some(0), "{matched:?}");
+        assert!(matched.stdout.is_empty(), "{matched:?}");
+        assert_eq!(stdin.stream_position().unwrap(), b"match\n".len() as u64);
+    }
+
+    let counted = output(
+        command(scratch.path(), "grep").args(["-Ic", "match", "binary", "text"]),
+        b"",
+    );
+    success(&counted);
+    assert_eq!(counted.stdout, b"binary:0\ntext:1\n");
+
+    let forced_text = output(
+        command(scratch.path(), "grep").args(["-a", "-m1", "match", "binary"]),
+        b"",
+    );
+    success(&forced_text);
+    assert_eq!(forced_text.stdout, b"match\n");
+}
+
+#[test]
 fn grep_quiet_preserves_missing_file_diagnostics_and_exit_classes() {
     let scratch = Scratch::new("grep-quiet");
     fs::write(scratch.path().join("present"), b"yes\n").unwrap();

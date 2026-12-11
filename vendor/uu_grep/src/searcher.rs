@@ -26,6 +26,7 @@ pub struct Searcher<'a> {
     any_match: bool,
     had_error: bool,
     binary_notice_enabled: bool,
+    printed_context_group: bool,
 
     // Per-session state
     session_context_buf: ContextBuffer,
@@ -52,6 +53,7 @@ impl<'a> Searcher<'a> {
                 && !config.count
                 && !config.files_with_matches
                 && !config.files_without_match,
+            printed_context_group: false,
 
             session_context_buf: ContextBuffer::new(config.before_context),
             session_match_count: 0,
@@ -335,22 +337,19 @@ impl<'a> Searcher<'a> {
 
         let mut count: u64 = 0;
         let mut matched = false;
-        'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+        'outer: while let Some((chunk, chunk_off, binary)) = lb.read_chunk(reader)? {
             let mut p = 0;
             while p < chunk.len() {
                 let Some(rel) = leftmost_match(finders, &chunk[p..]) else {
                     break;
                 };
-                if max.is_some_and(|mx| count >= mx) {
-                    break 'outer;
-                }
-                let (_, line_end) = line_bounds(chunk, p + rel, self.config.binary_mode == BinaryMode::Binary);
+                let (_, line_end) = line_bounds(chunk, p + rel, binary);
                 count += 1;
                 matched = true;
                 // Each line counts once: resume past this line's terminator.
-                p = line_end + 1;
+                p = (line_end + 1).min(chunk.len());
                 self.session_last_match_end = chunk_off + p as u64;
-                if stop_at_first {
+                if stop_at_first || max == Some(count) {
                     break 'outer;
                 }
             }
@@ -394,15 +393,13 @@ impl<'a> Searcher<'a> {
         let notice_enabled = self.binary_notice_enabled;
 
         let mut count: u64 = 0;
-        let mut matched = false;
-        let mut binary = false;
+        let mut binary_match = false;
         // Number of terminators in all previously consumed chunks (for `-n`).
         let mut base_lines: u64 = 0;
 
-        'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+        'outer: while let Some((chunk, chunk_off, saw_nul)) = lb.read_chunk(reader)? {
             let mut p = 0;
-            // NUL scanned up to here; terminators counted up to `nl_cursor`.
-            let mut nul_scanned = 0;
+            // Terminators counted up to `nl_cursor`.
             let mut nl_cursor = 0;
             let mut nl_before = 0u64;
 
@@ -410,20 +407,7 @@ impl<'a> Searcher<'a> {
                 let Some(rel) = leftmost_match(finders, &chunk[p..]) else {
                     break;
                 };
-                if max.is_some_and(|mx| count >= mx) {
-                    break 'outer;
-                }
-                let (line_beg, line_end) = line_bounds(chunk, p + rel, detect_binary);
-
-                // A NUL anywhere up to this line marks the file binary, as does
-                // an invalid matching line in a UTF-8 locale.
-                if detect_binary && !binary {
-                    let scanned_end = (line_end + 1).min(chunk.len());
-                    if memchr(0, &chunk[nul_scanned..scanned_end]).is_some() {
-                        binary = true;
-                    }
-                    nul_scanned = line_end;
-                }
+                let (line_beg, line_end) = line_bounds(chunk, p + rel, saw_nul);
 
                 let line = &chunk[line_beg..line_end];
                 #[cfg(windows)]
@@ -433,14 +417,13 @@ impl<'a> Searcher<'a> {
                     line
                 };
 
-                if detect_binary && !binary && self.config.utf8 && std::str::from_utf8(line).is_err() {
-                    binary = true;
-                }
-
-                if binary {
-                    // First match in a binary file: stop and emit the notice
-                    // once at the end instead of dumping the line.
-                    matched = true;
+                count += 1;
+                p = (line_end + 1).min(chunk.len());
+                self.session_last_match_end = chunk_off + p as u64;
+                if saw_nul
+                    || (detect_binary && self.config.utf8 && std::str::from_utf8(line).is_err())
+                {
+                    binary_match = true;
                     break 'outer;
                 }
 
@@ -461,16 +444,11 @@ impl<'a> Searcher<'a> {
                     },
                     path,
                 )?;
-                count += 1;
-                matched = true;
-                p = line_end + 1;
-                self.session_last_match_end = chunk_off + p as u64;
+                if max == Some(count) {
+                    break 'outer;
+                }
             }
 
-            // Carry NUL detection and the line tally across the chunk boundary.
-            if detect_binary && !binary && memchr(0, &chunk[nul_scanned..]).is_some() {
-                binary = true;
-            }
             if want_lineno {
                 base_lines += nl_before + count_terminators(&chunk[nl_cursor..]);
             }
@@ -478,10 +456,10 @@ impl<'a> Searcher<'a> {
 
         self.session_match_count = count;
 
-        if binary && notice_enabled && matched {
+        if binary_match && notice_enabled {
             self.writer.report_binary_match(path);
         }
-        Ok(matched)
+        Ok(count > 0)
     }
 
     fn session_run(
@@ -520,9 +498,9 @@ impl<'a> Searcher<'a> {
                     line
                 };
 
-            // Any null byte flips us into binary mode.
-            if !self.session_mark_binary_if(|| binary || memchr(0, line).is_some()) {
-                return Ok(false);
+            if !self.session_mark_binary_if(|| binary) {
+                self.session_match_count = 0;
+                return self.session_finalize(path);
             }
 
             if let Some(positions) = self.session_match_line(line) {
@@ -613,9 +591,8 @@ impl<'a> Searcher<'a> {
                     match_positions: positions,
                 },
             )?;
+            self.session_after_remaining = self.config.after_context;
         }
-
-        self.session_after_remaining = self.config.after_context;
         Ok(true)
     }
 
@@ -670,12 +647,11 @@ impl<'a> Searcher<'a> {
             .peek()
             .map_or(view.line_number, |ctx| ctx.line_number);
 
-        // Group separator between non-adjacent groups.
-        // `last_printed_line == 0` means we haven't printed anything yet.
-        //   = first group = skip the separator
+        // A new input always starts a separate group, even if its first
+        // match touches the start of the file.
         if self.config.has_context
-            && last_printed_line > 0
-            && group_start_line > last_printed_line + 1
+            && self.printed_context_group
+            && (last_printed_line == 0 || group_start_line > last_printed_line + 1)
         {
             self.writer.write_group_separator()?;
         }
@@ -687,10 +663,11 @@ impl<'a> Searcher<'a> {
 
         self.writer.write_line(view, path)?;
         self.session_last_printed_line = view.line_number;
+        self.printed_context_group |= self.config.has_context;
         Ok(())
     }
 
-    /// End-of-file bookkeeping: count / `-L` / binary notice.
+    /// End-of-file bookkeeping for `-c` and `-L`.
     fn session_finalize(&mut self, path: &Path) -> io::Result<bool> {
         if !self.config.quiet {
             if self.config.count
@@ -701,9 +678,6 @@ impl<'a> Searcher<'a> {
             }
             if self.config.files_without_match && !self.session_any_match() {
                 self.writer.write_filename(path)?;
-            }
-            if self.session_should_emit_binary_notice() {
-                self.writer.report_binary_match(path);
             }
         }
         Ok(self.session_any_match())
