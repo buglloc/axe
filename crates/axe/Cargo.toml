@@ -130,7 +130,7 @@ procps-uucore = { package = "uucore", version = "=0.12.0" }
 uu_pidof = { path = "../../vendor/uu_pidof" }
 uu_pidwait = { git = "https://github.com/uutils/procps", rev = "498c88fdfc93db6893a66e5465f42e8246e3f995" }
 uu_dmesg = { git = "https://github.com/uutils/util-linux", rev = "6e305109ff428fd2906357a402ef5e42c8ec13fd" }
-uu_last = { git = "https://github.com/uutils/util-linux", rev = "6e305109ff428fd2906357a402ef5e42c8ec13fd" }
+uu_last = { path = "../../vendor/uu_last" }
 uu_mountpoint = { path = "../../vendor/uu_mountpoint" }
 
 [dev-dependencies]

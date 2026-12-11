@@ -17,5 +17,8 @@ AXE ptx English help wording.
 - Group delivery of SIGKILL bypasses handler installation, which the kernel
   rejects for an uncatchable signal. Non-foreground `timeout -s KILL` therefore
   preserves the group termination status.
+- Linux musl reads local glibc-format utmp and wtmp files directly because its
+  libc iteration functions are stubs. The reader streams complete records
+  using the glibc x86-64 (384-byte) or AArch64 (400-byte) layout.
 
 `just vendor-test` skips upstream test targets that require the non-member package's dev-dependency graph. AXE integration regressions exercise the bundled consumer.

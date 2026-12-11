@@ -33,22 +33,26 @@
 
 pub extern crate time;
 
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
 use std::ffi::CString;
 use std::io::Result as IOResult;
 use std::marker::PhantomData;
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr;
-use std::sync::{Mutex, MutexGuard};
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+use std::{
+    ptr,
+    sync::{Mutex, MutexGuard},
+};
 
 #[cfg(all(feature = "systemd_logind", target_os = "linux"))]
 use crate::features::systemd_logind;
 
 pub use self::ut::*;
 
-// See the FAQ at https://wiki.musl-libc.org/faq#Q:-Why-is-the-utmp/wtmp-functionality-only-implemented-as-stubs?
-// Musl implements only stubs for the utmp functions, and the libc crate issues a deprecation warning about this.
-// However, calling these stubs is the correct approach to maintain consistent behavior with GNU coreutils.
+// Musl's utmpx functions are stubs. Keep the libc re-exports for callers that
+// need them, but read the system's login files directly in UtmpxIter.
 #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
 pub use libc::endutxent;
 #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
@@ -222,17 +226,15 @@ impl Utmpx {
     pub fn tty_device(&self) -> String {
         chars2string!(self.inner.ut_line)
     }
-    /// A.K.A. `ut.ut_tv`
+    /// Login timestamp in the local offset, or the Unix epoch if out of range.
     pub fn login_time(&self) -> time::OffsetDateTime {
-        #[allow(clippy::unnecessary_cast)]
-        let ts_nanos: i128 = (1_000_000_000_i64 * self.inner.ut_tv.tv_sec as i64
-            + 1_000_i64 * self.inner.ut_tv.tv_usec as i64)
-            .into();
+        let ts_nanos = 1_000_000_000 * i128::from(self.inner.ut_tv.tv_sec)
+            + 1_000 * i128::from(self.inner.ut_tv.tv_usec);
         let local_offset = time::OffsetDateTime::now_local()
             .map_or_else(|_| time::UtcOffset::UTC, time::OffsetDateTime::offset);
-        time::OffsetDateTime::from_unix_timestamp_nanos(ts_nanos)
-            .unwrap()
-            .to_offset(local_offset)
+        let ts = time::OffsetDateTime::from_unix_timestamp_nanos(ts_nanos)
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        ts.checked_to_offset(local_offset).unwrap_or(ts)
     }
     /// A.K.A. `ut.ut_exit`
     ///
@@ -293,14 +295,13 @@ impl Utmpx {
 
     /// Iterate through all the utmp records.
     ///
-    /// This will use the default location, or the path [`Utmpx::iter_all_records_from`]
-    /// was most recently called with.
+    /// On Linux musl, this uses the default file. Other builds can reuse the
+    /// path most recently selected by [`Utmpx::iter_all_records_from`].
     ///
     /// On systems with systemd-logind feature enabled at compile time,
     /// this will use systemd-logind instead of traditional utmp files.
     ///
-    /// Only one instance of [`UtmpxIter`] may be active at a time. This
-    /// function will block as long as one is still active. Beware!
+    /// On non-musl builds this blocks while another [`UtmpxIter`] is active.
     pub fn iter_all_records() -> UtmpxIter {
         #[cfg(all(feature = "systemd_logind", target_os = "linux"))]
         {
@@ -308,14 +309,26 @@ impl Utmpx {
             UtmpxIter::new_systemd()
         }
 
-        #[cfg(not(all(feature = "systemd_logind", target_os = "linux")))]
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "musl",
+            not(feature = "systemd_logind")
+        ))]
+        {
+            UtmpxIter::new_file(Path::new(DEFAULT_FILE))
+        }
+
+        #[cfg(not(any(
+            all(target_os = "linux", feature = "systemd_logind"),
+            all(target_os = "linux", target_env = "musl")
+        )))]
         {
             let iter = UtmpxIter::new();
             unsafe {
                 // This can technically fail, and it would be nice to detect that,
                 // but it doesn't return anything so we'd have to do nasty things
                 // with errno.
-                #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
+                #[cfg_attr(target_env = "ohos", allow(deprecated))]
                 setutxent();
             }
             iter
@@ -324,9 +337,10 @@ impl Utmpx {
 
     /// Iterate through all the utmp records from a specific file.
     ///
-    /// No failure is reported or detected.
-    ///
-    /// This function affects subsequent calls to [`Utmpx::iter_all_records`].
+    /// On Linux musl, this reads the host architecture's glibc utmp format and
+    /// ignores a partial final record. On other builds, this can change the
+    /// file used by subsequent calls to [`Utmpx::iter_all_records`].
+    /// File open and read errors are not reported.
     ///
     /// On systems with systemd-logind feature enabled at compile time,
     /// if the path matches the default utmp file, this will use systemd-logind
@@ -342,52 +356,51 @@ impl Utmpx {
             }
         }
 
-        let iter = UtmpxIter::new();
-        let path = CString::new(path.as_ref().as_os_str().as_bytes()).unwrap();
-        unsafe {
-            #[cfg(target_os = "freebsd")]
-            setutxdb(libc::UTXDB_ACTIVE, path.as_ptr());
-
-            // In glibc, utmpxname() only fails if there's not enough memory
-            // to copy the string.
-            // Solaris returns 1 on success instead of 0. Supposedly there also
-            // exist systems where it returns void.
-            // GNU who on Debian seems to output nothing if an invalid filename
-            // is specified, no warning or anything.
-            // So this function is pretty crazy and we don't try to detect errors.
-            // Not much we can do besides pray.
-            #[cfg(not(target_os = "freebsd"))]
-            #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
-            utmpxname(path.as_ptr());
-
-            #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
-            setutxent();
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        {
+            UtmpxIter::new_file(path.as_ref())
         }
-        iter
+
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+        {
+            let iter = UtmpxIter::new();
+            let path = CString::new(path.as_ref().as_os_str().as_bytes()).unwrap();
+            unsafe {
+                #[cfg(target_os = "freebsd")]
+                setutxdb(libc::UTXDB_ACTIVE, path.as_ptr());
+
+                #[cfg(not(target_os = "freebsd"))]
+                #[cfg_attr(target_env = "ohos", allow(deprecated))]
+                utmpxname(path.as_ptr());
+
+                #[cfg_attr(target_env = "ohos", allow(deprecated))]
+                setutxent();
+            }
+            iter
+        }
     }
 }
 
-// On some systems these functions are not thread-safe. On others they're
-// thread-local. Therefore we use a mutex to allow only one guard to exist at
-// a time, and make sure UtmpxIter cannot be sent across threads.
-//
-// I believe the only technical memory unsafety that could happen is a data
-// race while copying the data out of the pointer returned by getutxent(), but
-// ordinary race conditions are also very much possible.
+// libc may replace the data behind getutxent's pointer, so serialize the
+// libc-backed iterators while they copy records.
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// Iterator of login records
 pub struct UtmpxIter {
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
     #[allow(dead_code)]
     guard: MutexGuard<'static, ()>,
-    /// Ensure [`UtmpxIter`] is !Send. Technically redundant because [`MutexGuard`]
-    /// is also !Send.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    file: Option<musl::Reader>,
+    /// Ensure [`UtmpxIter`] is !Send, even without a libc mutex guard.
     phantom: PhantomData<std::rc::Rc<()>>,
     #[cfg(all(feature = "systemd_logind", target_os = "linux"))]
     systemd_iter: Option<systemd_logind::SystemdUtmpxIter>,
 }
 
 impl UtmpxIter {
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
     fn new() -> Self {
         // PoisonErrors can safely be ignored
         let guard = LOCK
@@ -401,9 +414,20 @@ impl UtmpxIter {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    fn new_file(path: &Path) -> Self {
+        Self {
+            file: musl::Reader::open(path).ok(),
+            phantom: PhantomData,
+            #[cfg(feature = "systemd_logind")]
+            systemd_iter: None,
+        }
+    }
+
     #[cfg(all(feature = "systemd_logind", target_os = "linux"))]
     fn new_systemd() -> Self {
         // PoisonErrors can safely be ignored
+        #[cfg(not(target_env = "musl"))]
         let guard = LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -416,7 +440,10 @@ impl UtmpxIter {
             }
         };
         Self {
+            #[cfg(not(target_env = "musl"))]
             guard,
+            #[cfg(target_env = "musl")]
+            file: None,
             phantom: PhantomData,
             systemd_iter: Some(systemd_iter),
         }
@@ -535,9 +562,20 @@ impl Iterator for UtmpxIter {
             }
         }
 
-        // Traditional utmp path
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        {
+            match self.file.as_mut()?.next_record() {
+                Some(record) => Some(UtmpxRecord::Traditional(Box::new(record))),
+                None => {
+                    self.file = None;
+                    None
+                }
+            }
+        }
+
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
         unsafe {
-            #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
+            #[cfg_attr(target_env = "ohos", allow(deprecated))]
             let res = getutxent();
             if res.is_null() {
                 None
@@ -554,11 +592,90 @@ impl Iterator for UtmpxIter {
     }
 }
 
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
 impl Drop for UtmpxIter {
     fn drop(&mut self) {
         unsafe {
-            #[cfg_attr(any(target_env = "musl", target_env = "ohos"), allow(deprecated))]
+            #[cfg_attr(target_env = "ohos", allow(deprecated))]
             endutxent();
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+mod musl {
+    use super::{Utmpx, libc};
+    use std::{
+        fs::File,
+        io::{self, BufReader, Read},
+        path::Path,
+    };
+
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )))]
+    compile_error!("utmpx file layout is not defined for this Linux musl target");
+
+    // The writer's ABI determines the file layout, not musl's struct utmpx.
+    // See glibc sysdeps/gnu/bits/utmpx.h and sysdeps/{x86,aarch64}/bits/wordsize.h:
+    // x86 uses the 32-bit compatibility layout; AArch64 uses long and timeval.
+    const COMPAT32: bool = cfg!(target_arch = "x86_64");
+    const RECORD_SIZE: usize = if COMPAT32 { 384 } else { 400 };
+    const ADDR_OFFSET: usize = if COMPAT32 { 348 } else { 360 };
+
+    pub(super) struct Reader(BufReader<File>);
+
+    impl Reader {
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            File::open(path).map(|file| Self(BufReader::new(file)))
+        }
+
+        pub(super) fn next_record(&mut self) -> Option<Utmpx> {
+            let mut bytes = [0; RECORD_SIZE];
+            self.0.read_exact(&mut bytes).ok()?;
+
+            // SAFETY: Linux musl's utmpx contains only integers and padding.
+            // Zero initializes the private fields that musl doesn't expose.
+            let mut inner: libc::utmpx = unsafe { std::mem::zeroed() };
+            inner.ut_type = i16::from_ne_bytes(bytes[0..2].try_into().unwrap());
+            inner.ut_pid = i32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+            inner.ut_line = chars(&bytes[8..40]);
+            inner.ut_id = chars(&bytes[40..44]);
+            inner.ut_user = chars(&bytes[44..76]);
+            inner.ut_host = chars(&bytes[76..332]);
+            inner.ut_exit.e_termination = i16::from_ne_bytes(bytes[332..334].try_into().unwrap());
+            inner.ut_exit.e_exit = i16::from_ne_bytes(bytes[334..336].try_into().unwrap());
+
+            let (session, seconds, micros) = if COMPAT32 {
+                (
+                    i64::from(i32::from_ne_bytes(bytes[336..340].try_into().unwrap())),
+                    i64::from(u32::from_ne_bytes(bytes[340..344].try_into().unwrap())),
+                    i64::from(i32::from_ne_bytes(bytes[344..348].try_into().unwrap())),
+                )
+            } else {
+                (
+                    i64::from_ne_bytes(bytes[336..344].try_into().unwrap()),
+                    i64::from_ne_bytes(bytes[344..352].try_into().unwrap()),
+                    i64::from_ne_bytes(bytes[352..360].try_into().unwrap()),
+                )
+            };
+            // libc still supports musl's old long-sized ut_session field.
+            #[allow(deprecated)]
+            {
+                inner.ut_session = session as _;
+            }
+            inner.ut_tv.tv_sec = seconds;
+            inner.ut_tv.tv_usec = micros;
+            inner.ut_addr_v6 = std::array::from_fn(|i| {
+                let start = ADDR_OFFSET + 4 * i;
+                u32::from_ne_bytes(bytes[start..start + 4].try_into().unwrap())
+            });
+            Some(Utmpx { inner })
+        }
+    }
+
+    fn chars<const N: usize>(bytes: &[u8]) -> [libc::c_char; N] {
+        std::array::from_fn(|i| bytes[i] as libc::c_char)
     }
 }

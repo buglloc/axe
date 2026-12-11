@@ -1,0 +1,18 @@
+# Source: uutils/util-linux 6e305109ff428fd2906357a402ef5e42c8ec13fd.
+[package]
+name = "uu_last"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/uutils/util-linux"
+
+[lib]
+path = "src/last.rs"
+doctest = false
+
+[dependencies]
+uucore = "=0.2.2"
+uucore-records = { package = "uucore", version = "=0.13.0", features = ["utmpx"] }
+clap = { version = "4.4", features = ["wrap_help", "cargo"] }
+dns-lookup = "4.0.0"
+parse_datetime = "0.11.0"
