@@ -571,7 +571,7 @@ fn more_without_a_controlling_terminal_is_byte_preserving_and_has_no_pager_escap
     let scratch = Scratch::new();
     let root = scratch.path();
     let bytes = b"a\n\n\nb\0\xff\n";
-    for flags in [&[][..], &["-s"], &["-n", "2"]] {
+    for flags in [&[][..], &["-s"], &["-n", "2"], &["-2"], &["-sP", "-2"]] {
         let mut command = applet(root, "more");
         command.args(flags);
         // SAFETY: setsid has no borrowed state and runs only in the new child.
@@ -593,12 +593,19 @@ fn more_without_a_controlling_terminal_is_byte_preserving_and_has_no_pager_escap
         .unwrap();
     let expected = [b"::::::::::::::\ninput\n::::::::::::::\n".as_slice(), bytes].concat();
     assert_eq!(success(&output), expected);
+    fs::write(root.join("-2"), bytes).unwrap();
+    let output = applet(root, "more")
+        .args(["-2", "--", "-2"])
+        .output()
+        .unwrap();
+    let expected = [b"::::::::::::::\n-2\n::::::::::::::\n".as_slice(), bytes].concat();
+    assert_eq!(success(&output), expected);
     let mut shell = Command::new(env!("CARGO_BIN_EXE_axe"));
     shell
         .current_dir(root)
         .env("AXE_STORE_MODE", "off")
         .env("LC_ALL", "C")
-        .args(["-c", "printf 'a\\nb\\n' | more"]);
+        .args(["-c", "printf 'a\\nb\\n' | more -2"]);
     assert_eq!(success(&shell.output().unwrap()), b"a\nb\n");
 }
 
@@ -1478,6 +1485,15 @@ fn grep_flushes_terminal_output_before_eof() {
 
 #[test]
 fn more_keeps_the_real_tty_pager_and_accepts_quit() {
+    check_more_pages(&[], 9, 1);
+}
+
+#[test]
+fn more_numeric_page_size_advances_two_lines_at_a_time() {
+    check_more_pages(&["-2"], 2, 2);
+}
+
+fn check_more_pages(args: &[&str], rows_per_page: usize, page_count: usize) {
     let scratch = Scratch::new();
     let root = scratch.path();
     let contents: String = (0..100).map(|i| format!("row{i:03}\n")).collect();
@@ -1485,6 +1501,7 @@ fn more_keeps_the_real_tty_pager_and_accepts_quit() {
     let mut pty = Pty::new();
     let mut command = applet(root, "more");
     command
+        .args(args)
         .arg("pages")
         .env("TERM", "xterm")
         .stdin(pty.slave.try_clone().unwrap())
@@ -1504,7 +1521,7 @@ fn more_keeps_the_real_tty_pager_and_accepts_quit() {
     let mut running = Running(Some(command.spawn().unwrap()));
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut received = Vec::new();
-    let mut quit = false;
+    let mut advanced = 0;
     loop {
         let mut poll = libc::pollfd {
             fd: pty.master.as_raw_fd(),
@@ -1518,9 +1535,16 @@ fn more_keeps_the_real_tty_pager_and_accepts_quit() {
             let mut bytes = [0; 4096];
             let read = pty.master.read(&mut bytes).unwrap();
             received.extend_from_slice(&bytes[..read]);
-            if !quit && received.windows(6).any(|w| w == b"row008") {
-                pty.master.write_all(b"q").unwrap();
-                quit = true;
+            if advanced < page_count
+                && received
+                    .windows(5)
+                    .filter(|window| *window == b"pages")
+                    .count()
+                    > advanced
+            {
+                advanced += 1;
+                let key = if advanced == page_count { b"q" } else { b" " };
+                pty.master.write_all(key).unwrap();
             }
         }
         if running.0.as_mut().unwrap().try_wait().unwrap().is_some() {
@@ -1534,7 +1558,13 @@ fn more_keeps_the_real_tty_pager_and_accepts_quit() {
     }
     let output = running.0.take().unwrap().wait_with_output().unwrap();
     success(&output);
-    assert!(quit);
-    assert!(received.windows(6).any(|w| w == b"row000"));
-    assert!(!received.windows(6).any(|w| w == b"row099"));
+    assert_eq!(advanced, page_count);
+    let received = String::from_utf8_lossy(&received);
+    for (page, frame) in received.split("pages").take(page_count).enumerate() {
+        let rows = frame
+            .match_indices("row")
+            .map(|(index, _)| frame[index + 3..index + 6].parse::<usize>().unwrap());
+        let start = page * rows_per_page;
+        assert!(rows.eq(start..start + rows_per_page), "{received:?}");
+    }
 }

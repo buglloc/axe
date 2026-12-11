@@ -136,7 +136,8 @@ impl Options {
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
-    let matches = uucore::clap_localization::handle_clap_result(uu_app(), args)?;
+    let matches =
+        uucore::clap_localization::handle_clap_result(uu_app(), normalize_line_count(args))?;
     if !stdout().is_terminal() {
         return passthrough(&matches);
     }
@@ -189,6 +190,31 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     Ok(())
 }
 
+fn normalize_line_count(mut args: impl uucore::Args) -> impl uucore::Args {
+    let program = args.next();
+    let mut operands_only = false;
+    let mut pattern_value = false;
+    program.into_iter().chain(args.map(move |arg| {
+        if operands_only || std::mem::take(&mut pattern_value) {
+            return arg;
+        }
+        let Some(option) = arg.to_str().and_then(|arg| arg.strip_prefix('-')) else {
+            return arg;
+        };
+        if option == "-" {
+            operands_only = true;
+        } else if let Some(long) = option.strip_prefix('-') {
+            pattern_value = long.starts_with("pa") && options::PATTERN.starts_with(long);
+        } else if !option.is_empty() && option.bytes().all(|byte| byte.is_ascii_digit()) {
+            return format!("--lines={option}").into();
+        } else if let Some(cluster) = option.strip_suffix('P') {
+            // -P accepts a leading hyphen in its value, even after a short flag cluster.
+            pattern_value = cluster.bytes().all(|byte| b"dfelpcsu".contains(&byte));
+        }
+        arg
+    }))
+}
+
 fn passthrough(matches: &ArgMatches) -> UResult<()> {
     use uucore::display::OsWrite;
 
@@ -238,6 +264,7 @@ pub fn uu_app() -> Command {
         .version(uucore::crate_version!())
         .help_template(uucore::localized_help_template("more"))
         .infer_long_args(true)
+        .after_help("Use -NUMBER as another spelling of -n NUMBER.")
         .arg(
             Arg::new(options::SILENT)
                 .short('d')
@@ -301,6 +328,7 @@ pub fn uu_app() -> Command {
                 .long(options::LINES)
                 .value_name("number")
                 .num_args(1)
+                .overrides_with(options::LINES)
                 .value_parser(value_parser!(u16).range(0..))
                 .help(translate!("more-help-lines")),
         )

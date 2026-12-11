@@ -9,6 +9,8 @@ Source: the `uu_more` 0.13.0 crate from crates.io, upstream revision
   terminal control mode.
 - Avoid terminal clear-line escape output in the non-terminal path, preventing
   control sequences from contaminating redirected output.
+- Accept `-NUMBER` as another spelling of `-n NUMBER`. Keep numeric-looking
+  pattern values and operands after `--` unchanged.
 - Keep the standalone manifest with explicit `tempfile` test support and
   without the upstream workspace lint/benchmark wiring; AXE owns resolution.
   Cargo refuses this dev-dependency-bearing, non-member package in the shipped
@@ -17,4 +19,4 @@ Source: the `uu_more` 0.13.0 crate from crates.io, upstream revision
 Upstreamability: non-terminal behavior is intended for upstream; no upstream
 issue or commit is recorded in AXE.
 
-AXE consumer regressions are in `crates/axe/tests/smoke.rs`.
+AXE consumer regressions are in `crates/axe/tests/admin_terminal_compat.rs`.
