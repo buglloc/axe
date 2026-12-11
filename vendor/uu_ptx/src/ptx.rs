@@ -94,17 +94,22 @@ impl Default for Config {
     }
 }
 
-fn read_filter_file(matches: &clap::ArgMatches, option: &str) -> io::Result<Vec<u8>> {
+fn read_filter_file(matches: &clap::ArgMatches, option: &str) -> UResult<Vec<u8>> {
     let filename = matches
         .get_one::<OsString>(option)
         .expect("parsing options failed!");
     let mut reader: Box<dyn Read> = if filename == "-" {
         Box::new(stdin())
     } else {
-        Box::new(File::open(Path::new(filename))?)
+        Box::new(
+            File::open(Path::new(filename))
+                .map_err_context(|| filename.maybe_quote().to_string())?,
+        )
     };
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
+    reader
+        .read_to_end(&mut bytes)
+        .map_err_context(|| filename.maybe_quote().to_string())?;
     Ok(bytes)
 }
 
@@ -112,7 +117,7 @@ fn read_word_filter_file(
     matches: &clap::ArgMatches,
     option: &str,
     ignore_case: bool,
-) -> io::Result<FxHashSet<Vec<u8>>> {
+) -> UResult<FxHashSet<Vec<u8>>> {
     let bytes = read_filter_file(matches, option)?;
     Ok(bytes
         .split(|&byte| byte == b'\n')
@@ -180,14 +185,12 @@ struct WordFilter {
 impl WordFilter {
     fn new(matches: &clap::ArgMatches, config: &Config) -> UResult<Self> {
         let only_set = if matches.contains_id(options::ONLY_FILE) {
-            read_word_filter_file(matches, options::ONLY_FILE, config.ignore_case)
-                .map_err_context(String::new)?
+            read_word_filter_file(matches, options::ONLY_FILE, config.ignore_case)?
         } else {
             FxHashSet::default()
         };
         let ignore_set = if matches.contains_id(options::IGNORE_FILE) {
-            read_word_filter_file(matches, options::IGNORE_FILE, config.ignore_case)
-                .map_err_context(String::new)?
+            read_word_filter_file(matches, options::IGNORE_FILE, config.ignore_case)?
         } else {
             FxHashSet::default()
         };
@@ -200,8 +203,7 @@ impl WordFilter {
             let mut allowed = [false; 256];
             if matches.contains_id(options::BREAK_FILE) {
                 allowed.fill(true);
-                let breaks =
-                    read_filter_file(matches, options::BREAK_FILE).map_err_context(String::new)?;
+                let breaks = read_filter_file(matches, options::BREAK_FILE)?;
                 for byte in breaks {
                     allowed[usize::from(byte)] = false;
                 }
