@@ -49,6 +49,7 @@ pub struct ExecutionParameters {
     /// Whether `errexit` (exit on error) behavior should be
     /// suppressed in this execution context. Defaults to `false`.
     pub suppress_errexit: bool,
+    pub(crate) background: bool,
     /// One-shot notification used to publish an asynchronously spawned process ID.
     background_pid_sender: Option<LaunchReporter>,
 }
@@ -346,7 +347,10 @@ async fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
     child.options_mut().interactive = false;
     let mut child_params = params.clone();
     child_params.clear_background_pid_reporter();
-    if let Ok(null) = openfiles::null() {
+    child_params.background = true;
+    if !shell.options().enable_job_control
+        && let Ok(null) = openfiles::null()
+    {
         child_params.set_fd(OpenFiles::STDIN_FD, null);
     }
 

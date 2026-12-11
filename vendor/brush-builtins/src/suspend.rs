@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use brush_core::{ExecutionExitCode, ExecutionResult, builtins};
+use brush_core::{ExecutionResult, builtins};
 
 /// Suspend the shell.
 #[derive(winnow_args::Args)]
@@ -22,7 +22,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for SuspendCommand {
     ) -> Result<ExecutionResult, Self::Error> {
         if context.shell.options().login_shell && !self.force {
             writeln!(context.stderr(), "login shell cannot be suspended")?;
-            return Ok(ExecutionExitCode::InvalidUsage.into());
+            return Ok(ExecutionResult::general_error());
         }
 
         #[expect(clippy::cast_possible_wrap)]

@@ -731,10 +731,11 @@ pub(crate) fn execute_external_command(
         })
         .collect::<Vec<_>>();
 
-    // Before we lose ownership of the open files, figure out if stdin will be a terminal.
-    let child_stdin_is_terminal = context
-        .try_fd(openfiles::OpenFiles::STDIN_FD)
-        .is_some_and(|f| f.is_terminal());
+    // A background job can inherit terminal input without acquiring the terminal.
+    let take_foreground = !context.params.background
+        && context
+            .try_fd(openfiles::OpenFiles::STDIN_FD)
+            .is_some_and(|f| f.is_terminal());
 
     // Figure out if we should be setting up a new process group.
     let new_pg = matches!(
@@ -756,12 +757,10 @@ pub(crate) fn execute_external_command(
 
     // Set up process group state.
     request.process_group = if new_pg {
-        if child_stdin_is_terminal && context.shell.options().external_cmd_leads_session {
+        if take_foreground && context.shell.options().external_cmd_leads_session {
             processes::ProcessGroup::NewSession
         } else {
-            processes::ProcessGroup::New {
-                take_foreground: child_stdin_is_terminal,
-            }
+            processes::ProcessGroup::New { take_foreground }
         }
     } else if let Some(pgid) = process_group_id {
         // We need to join an established process group.

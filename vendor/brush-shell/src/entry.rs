@@ -417,6 +417,18 @@ async fn run_in_shell(
         )?;
     }
 
+    // The stdin reader acquires the terminal itself. An interactive command
+    // string or script needs the same setup before startup files run, or a
+    // foreground child can stop on SIGTTOU before it reaches exec.
+    let _terminal_control = if !read_commands_from_stdin
+        && args.is_interactive()
+        && brush_core::sys::terminal::get_foreground_pid().is_some()
+    {
+        Some(brush_core::terminal::TerminalControl::acquire()?)
+    } else {
+        None
+    };
+
     // Load profile and rc files as appropriate.
     initialize_shell(shell_ref, &args).await?;
 
