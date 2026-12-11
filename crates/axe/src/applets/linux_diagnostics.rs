@@ -717,7 +717,12 @@ fn run_fuser(args: Vec<OsString>) -> Result<i32, String> {
             let (matches, kill_failed) = apply_kill(matches, &options);
             any |= !matches.is_empty();
             had_error |= kill_failed;
-            print_fuser_matches(&text(&operand), &matches, &options, false);
+            let display_path = if !options.silent && (options.all || !matches.is_empty()) {
+                path.canonicalize().unwrap_or_else(|_| operand.into())
+            } else {
+                operand.into()
+            };
+            print_fuser_matches(&display_path.to_string_lossy(), &matches, &options, false);
         }
     }
     if had_error {
@@ -1089,13 +1094,18 @@ fn print_fuser_matches(label: &str, matches: &[FuserMatch], options: &FuserOptio
         }
         return;
     }
-    for (index, matched) in matches.iter().enumerate() {
-        if index != 0 {
-            print!(" ");
-        }
-        print!("{}", matched.process.pid);
+    if !options.users {
+        eprint!("{label}:");
     }
-    println!();
+    for matched in matches {
+        print!(" {:5}", matched.process.pid);
+        if !options.users && !matches!(matched.access.as_str(), "f" | "F") {
+            eprint!("{}", matched.access);
+        }
+    }
+    if !options.users {
+        eprintln!();
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -2305,110 +2315,131 @@ fn run_lsblk(args: Vec<OsString>) -> Result<i32, String> {
             operands.push(value);
             continue;
         }
-        match value.as_str() {
-            "-a" | "--all" => options.all = true,
-            "-A" | "--noempty" => options.noempty = true,
-            "-b" | "--bytes" => options.bytes = true,
-            "-d" | "--nodeps" => options.nodeps = true,
-            "-D" | "--discard" => options.discard = true,
-            "-f" | "--fs" => options.filesystem = true,
-            "-i" | "--ascii" => options.ascii = true,
-            "-J" | "--json" => options.json = true,
-            "-l" | "--list" => options.list = true,
-            "-m" | "--perms" => options.perms = true,
-            "-M" | "--merge" => options.merge = true,
-            "-n" | "--noheadings" => options.no_headings = true,
-            "-N" | "--nvme" => options.nvme = true,
-            "-O" | "--output-all" => options.output_all = true,
-            "-p" | "--paths" => options.paths = true,
-            "-P" | "--pairs" => options.pairs = true,
-            "-r" | "--raw" => options.raw = true,
-            "-s" | "--inverse" => options.inverse = true,
-            "-S" | "--scsi" => options.scsi = true,
-            "-t" | "--topology" => options.topology = true,
-            "-T" | "--tree" => options.tree = true,
-            "-v" | "--virtio" => options.virtio = true,
-            "-y" | "--shell" => options.shell = true,
-            "-z" | "--zoned" => options.zoned = true,
-            "-H" | "--list-columns" => options.list_columns = true,
-            "-e" | "--exclude" => {
-                options.exclude_majors =
-                    parse_major_list(&iter.next().ok_or("-e/--exclude requires a list")?)?;
-            }
-            "-I" | "--include" => {
-                options.include_majors =
-                    parse_major_list(&iter.next().ok_or("-I/--include requires a list")?)?;
-            }
-            "-E" | "--dedup" => {
-                options.dedup = Some(
+        let short = !value.starts_with("--");
+        let mut rest = if short { &value[1..] } else { value.as_str() };
+        while !rest.is_empty() {
+            let mut short_name = [b'-', 0];
+            let name = if short {
+                if !rest.as_bytes()[0].is_ascii() {
+                    return Err(format!("invalid short option in '{value}'"));
+                }
+                short_name[1] = rest.as_bytes()[0];
+                rest = &rest[1..];
+                std::str::from_utf8(&short_name).unwrap()
+            } else {
+                std::mem::take(&mut rest)
+            };
+            let mut argument = || {
+                if rest.is_empty() {
                     iter.next()
-                        .ok_or("-E/--dedup requires a column")?
-                        .to_ascii_uppercase(),
-                );
-            }
-            "-w" | "--width" => {
-                options.width = Some(
-                    iter.next()
-                        .ok_or("-w/--width requires a number")?
-                        .parse()
-                        .map_err(|_| "invalid output width")?,
-                );
-            }
-            "-x" | "--sort" => {
-                options.sort = Some(
-                    iter.next()
-                        .ok_or("-x/--sort requires a column")?
-                        .to_ascii_uppercase(),
-                );
-            }
-            "-h" | "--help" => {
-                println!(
-                    "Usage: lsblk [options] [DEVICE...]\n\
+                } else {
+                    Some(std::mem::take(&mut rest).to_owned())
+                }
+            };
+            match name {
+                "-a" | "--all" => options.all = true,
+                "-A" | "--noempty" => options.noempty = true,
+                "-b" | "--bytes" => options.bytes = true,
+                "-d" | "--nodeps" => options.nodeps = true,
+                "-D" | "--discard" => options.discard = true,
+                "-f" | "--fs" => options.filesystem = true,
+                "-i" | "--ascii" => options.ascii = true,
+                "-J" | "--json" => options.json = true,
+                "-l" | "--list" => options.list = true,
+                "-m" | "--perms" => options.perms = true,
+                "-M" | "--merge" => options.merge = true,
+                "-n" | "--noheadings" => options.no_headings = true,
+                "-N" | "--nvme" => options.nvme = true,
+                "-O" | "--output-all" => options.output_all = true,
+                "-p" | "--paths" => options.paths = true,
+                "-P" | "--pairs" => options.pairs = true,
+                "-r" | "--raw" => options.raw = true,
+                "-s" | "--inverse" => options.inverse = true,
+                "-S" | "--scsi" => options.scsi = true,
+                "-t" | "--topology" => options.topology = true,
+                "-T" | "--tree" => options.tree = true,
+                "-v" | "--virtio" => options.virtio = true,
+                "-y" | "--shell" => options.shell = true,
+                "-z" | "--zoned" => options.zoned = true,
+                "-H" | "--list-columns" => options.list_columns = true,
+                "-e" | "--exclude" => {
+                    options.exclude_majors =
+                        parse_major_list(&argument().ok_or("-e/--exclude requires a list")?)?;
+                }
+                "-I" | "--include" => {
+                    options.include_majors =
+                        parse_major_list(&argument().ok_or("-I/--include requires a list")?)?;
+                }
+                "-E" | "--dedup" => {
+                    options.dedup = Some(
+                        argument()
+                            .ok_or("-E/--dedup requires a column")?
+                            .to_ascii_uppercase(),
+                    );
+                }
+                "-w" | "--width" => {
+                    options.width = Some(
+                        argument()
+                            .ok_or("-w/--width requires a number")?
+                            .parse()
+                            .map_err(|_| "invalid output width")?,
+                    );
+                }
+                "-x" | "--sort" => {
+                    options.sort = Some(
+                        argument()
+                            .ok_or("-x/--sort requires a column")?
+                            .to_ascii_uppercase(),
+                    );
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "Usage: lsblk [options] [DEVICE...]\n\
                      Read-only sysfs block-device discovery. Supported presets include\n\
                      -A -D -e -E -I -M -m -N -P -T -v -w -x -y -z and -H.\n\
                      Experimental filters, counters, alternate sysroots, and hyperlinks are unsupported."
-                );
-                return Ok(0);
+                    );
+                    return Ok(0);
+                }
+                "-V" | "--version" => {
+                    println!("lsblk (AXE)");
+                    return Ok(0);
+                }
+                "-Q" | "--filter" | "--highlight" | "--ct-filter" | "--ct" | "--sysroot"
+                | "--properties-by" | "--hyperlink" => {
+                    return Err(format!(
+                        "option '{value}' is unsupported by this read-only backend"
+                    ));
+                }
+                "-o" | "--output" => {
+                    options.columns = Some(parse_block_columns(
+                        &argument().ok_or("-o/--output requires a list")?,
+                    )?);
+                }
+                value if value.starts_with("--output=") => {
+                    options.columns = Some(parse_block_columns(&value[9..])?);
+                }
+                value if value.starts_with("--tree=") => options.tree = true,
+                value if value.starts_with("--width=") => {
+                    options.width = Some(value[8..].parse().map_err(|_| "invalid output width")?);
+                }
+                value if value.starts_with("--exclude=") => {
+                    options.exclude_majors = parse_major_list(&value[10..])?;
+                }
+                value if value.starts_with("--include=") => {
+                    options.include_majors = parse_major_list(&value[10..])?;
+                }
+                value if value.starts_with("--dedup=") => {
+                    options.dedup = Some(value[8..].to_ascii_uppercase());
+                }
+                value if value.starts_with("--sort=") => {
+                    options.sort = Some(value[7..].to_ascii_uppercase())
+                }
+                value if value.starts_with('-') => {
+                    return Err(format!("unsupported option '{value}'"));
+                }
+                _ => unreachable!(),
             }
-            "-V" | "--version" => {
-                println!("lsblk (AXE)");
-                return Ok(0);
-            }
-            "-Q" | "--filter" | "--highlight" | "--ct-filter" | "--ct" | "--sysroot"
-            | "--properties-by" | "--hyperlink" => {
-                return Err(format!(
-                    "option '{value}' is unsupported by this read-only backend"
-                ));
-            }
-            "-o" | "--output" => {
-                options.columns = Some(parse_block_columns(
-                    &iter.next().ok_or("-o/--output requires a list")?,
-                )?);
-            }
-            value if value.starts_with("--output=") => {
-                options.columns = Some(parse_block_columns(&value[9..])?);
-            }
-            value if value.starts_with("-o") && value.len() > 2 => {
-                options.columns = Some(parse_block_columns(&value[2..])?);
-            }
-            value if value.starts_with("--tree=") => options.tree = true,
-            value if value.starts_with("--width=") => {
-                options.width = Some(value[8..].parse().map_err(|_| "invalid output width")?);
-            }
-            value if value.starts_with("--exclude=") => {
-                options.exclude_majors = parse_major_list(&value[10..])?;
-            }
-            value if value.starts_with("--include=") => {
-                options.include_majors = parse_major_list(&value[10..])?;
-            }
-            value if value.starts_with("--dedup=") => {
-                options.dedup = Some(value[8..].to_ascii_uppercase());
-            }
-            value if value.starts_with("--sort=") => {
-                options.sort = Some(value[7..].to_ascii_uppercase())
-            }
-            value if value.starts_with('-') => return Err(format!("unsupported option '{value}'")),
-            _ => unreachable!(),
         }
     }
     if options.json && (options.raw || options.pairs) {

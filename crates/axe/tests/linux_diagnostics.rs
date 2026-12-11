@@ -162,6 +162,8 @@ fn fuser_inode_matching_finds_hard_links_and_preserves_mount_matching() {
             &[flag, path.to_str().expect("UTF-8 path")],
         );
         assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("{}:", path.display())));
+        assert!(!output.stdout.ends_with(b"\n"));
         let pids = String::from_utf8(output.stdout).expect("fuser PIDs are ASCII");
         assert!(
             pids.split_whitespace().any(|entry| entry == pid.as_str()),
