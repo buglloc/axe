@@ -43,6 +43,21 @@ fn run(scratch: &Scratch, applet: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn lsusb_rejects_malformed_hex_filters_before_enumerating_devices() {
+    let scratch = Scratch::new("lsusb-filter");
+    for selector in ["not-an-id", "1d6b:xyz", "10000:2", "1d6b:2:3"] {
+        let output = run(&scratch, "lsusb", &["-d", selector]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("lsusb: invalid USB ID selector '{selector}'")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn namei_reports_symlink_and_nosym_link_modes() {
     let scratch = Scratch::new("namei");
     let target = scratch.path().join("target");

@@ -2606,6 +2606,43 @@ pub fn lsusb(args: Vec<OsString>) -> i32 {
     report("lsusb", run_lsusb(args))
 }
 
+struct UsbSelector {
+    vendor: Option<u16>,
+    product: Option<u16>,
+}
+
+impl UsbSelector {
+    fn parse(value: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!("invalid USB ID selector '{value}'; expected [VENDOR]:[PRODUCT] in hexadecimal")
+        };
+        let (vendor, product) = value.split_once(':').ok_or_else(invalid)?;
+        let parse_id = |part: &str| {
+            if part.is_empty() {
+                Ok(None)
+            } else if part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                u16::from_str_radix(part, 16)
+                    .map(Some)
+                    .map_err(|_| invalid())
+            } else {
+                Err(invalid())
+            }
+        };
+        Ok(Self {
+            vendor: parse_id(vendor)?,
+            product: parse_id(product)?,
+        })
+    }
+
+    fn matches(&self, vendor: &str, product: &str) -> bool {
+        self.vendor
+            .is_none_or(|id| u16::from_str_radix(vendor, 16) == Ok(id))
+            && self
+                .product
+                .is_none_or(|id| u16::from_str_radix(product, 16) == Ok(id))
+    }
+}
+
 fn run_lsusb(args: Vec<OsString>) -> Result<(), String> {
     let values = utf8_args(args)?;
     let mut verbose = false;
@@ -2616,9 +2653,12 @@ fn run_lsusb(args: Vec<OsString>) -> Result<(), String> {
         match value.as_str() {
             "-v" | "--verbose" => verbose = true,
             "-t" | "--tree" => tree = true,
-            "-d" => filter = Some(iter.next().ok_or("-d requires vendor:product")?),
+            "-d" => {
+                let value = iter.next().ok_or("-d requires vendor:product")?;
+                filter = Some(UsbSelector::parse(&value)?);
+            }
             "-h" | "--help" => {
-                println!("Usage: lsusb [-v] [-t] [-d VENDOR:PRODUCT]");
+                println!("Usage: lsusb [-v] [-t] [-d [VENDOR]:[PRODUCT]]");
                 return Ok(());
             }
             value if value.starts_with('-') => return Err(format!("unsupported option '{value}'")),
@@ -2634,10 +2674,13 @@ fn run_lsusb(args: Vec<OsString>) -> Result<(), String> {
         let path = entry.path();
         let vendor = sys_text(&path.join("idVendor"));
         let product = sys_text(&path.join("idProduct"));
-        let id = format!("{vendor}:{product}");
-        if filter.as_ref().is_some_and(|filter| filter != &id) {
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(&vendor, &product))
+        {
             continue;
         }
+        let id = format!("{vendor}:{product}");
         let bus = sys_text(&path.join("busnum"))
             .parse::<u16>()
             .unwrap_or_default();
@@ -3089,5 +3132,18 @@ mod tests {
         assert_eq!(human_size(1_000_000_000, false), "1.00GB");
         assert_eq!(human_size(1_048_576, false), "1.04MB");
         assert_eq!(human_size(1_048_576, true), "1.00MiB");
+    }
+
+    #[test]
+    fn usb_selector_compares_hexadecimal_ids_with_optional_fields() {
+        let full = UsbSelector::parse("1D6B:2").unwrap();
+        assert!(full.matches("1d6b", "0002"));
+        assert!(!full.matches("1d6b", "0003"));
+        let vendor = UsbSelector::parse("1D6B:").unwrap();
+        assert!(vendor.matches("1d6b", "0001"));
+        assert!(!vendor.matches("045e", "0001"));
+        let product = UsbSelector::parse(":2").unwrap();
+        assert!(product.matches("045e", "0002"));
+        assert!(!product.matches("045e", "0001"));
     }
 }
