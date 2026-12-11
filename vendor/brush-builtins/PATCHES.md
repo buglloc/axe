@@ -12,6 +12,26 @@ source at that revision.
   "unimplemented: wait with process IDs". The patched job manager also makes
   task-backed jobs and shell-local tasks waitable through `%N`; waiting takes
   the job's exit status without propagating its shell control flow.
+- `read`: Bash-compatible readiness probes, zero counts, control bytes on
+  redirected input, backslash continuations and IFS field splitting; accepts
+  array-element destinations and rejects invalid variable names.
+- `cd`: searches `CDPATH`, prints the resulting absolute directory when it
+  uses a search entry, and lets `-L` override `set -P`. `-Pe` performs
+  physical resolution before changing directories.
+- `export -f`: lists functions rather than variables and treats only
+  function names as operands.
+- `unset`: handles `[@]` and `[*]` subscripts according to the array type,
+  expands associative subscripts, and skips subscripts for missing variables.
+- `disown` removes selected jobs without stopping them, or keeps them
+  listed with `-h` to protect them from `huponexit`.
+- `logout` exits a top-level login shell and rejects non-login shells and
+  subshells without exiting them.
+- `shift` returns 1 for a count exceeding the positional argument count;
+  `shopt -s shift_verbose` also reports that count on stderr.
+- `dirs`, `pushd`, and `popd` support directory stack positions counted from
+  either end. A failed `popd` directory change leaves the stack intact.
+- `declare`, `typeset`, `local`, `readonly`, `export`, `read`, and
+  `mapfile` evaluate assignments to integer variables as arithmetic.
 - Uses uutils `uucore` 0.13 for shell builtins so AXE and the coreutils
   provider use one coreutils release.
 - Standalone manifest without upstream workspace lockfiles, CI, examples,
@@ -23,3 +43,5 @@ is recorded.
 AXE consumer regressions are in `crates/axe/tests/smoke.rs`
 (`shell_tracks_bundled_background_process_lifecycle`,
 `shell_exposes_internal_background_jobs_as_waitable_job_specs`).
+Stateful builtin regressions are in `crates/axe/tests/shell_stateful_builtins.rs`.
+Job detachment regressions are in `crates/axe/tests/shell_disown.rs`.

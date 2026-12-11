@@ -33,6 +33,13 @@ source at that revision.
   falls back to `USER`/`LOGNAME` and then the numeric UID, and group IDs come
   from `getgroups(2)` plus the effective GID instead of a name-based group
   lookup, so the `\u` prompt escape and `$GROUPS` keep working.
+- Logical `cd` resolves `..` before validating the destination, with a
+  physical-path retry outside POSIX mode. Readonly `PWD` or `OLDPWD` does
+  not prevent changing the shell's working directory.
+- Script and parameter-default assignments evaluate integer values in the
+  active shell, including arithmetic in array elements.
+- Unix environment import skips names and values that shell strings cannot
+  represent without changing their bytes.
 - Standalone manifest without upstream workspace lockfiles, benches, or
   workspace-only metadata; the AXE workspace owns the shared `Cargo.lock`.
 
