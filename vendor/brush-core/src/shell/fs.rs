@@ -1,7 +1,7 @@
 //! Filesystem interaction in the shell.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use normalize_path::NormalizePath as _;
@@ -14,7 +14,30 @@ use crate::{
     variables,
 };
 
-static EMPTY_PATH_CACHE: LazyLock<pathcache::PathCache> = LazyLock::new(pathcache::PathCache::default);
+static EMPTY_PATH_CACHE: LazyLock<pathcache::PathCache> =
+    LazyLock::new(pathcache::PathCache::default);
+
+fn require_directory(path: &Path) -> Result<(), error::Error> {
+    if std::fs::metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(error::ErrorKind::NotADirectory(path.to_owned()).into())
+    }
+}
+
+fn resolve_logical_dir(path: &Path) -> Result<PathBuf, error::Error> {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            require_directory(&resolved)?;
+            resolved.pop();
+        } else {
+            resolved.push(part.as_os_str());
+        }
+    }
+    require_directory(&resolved)?;
+    Ok(resolved)
+}
 
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Sets the shell's current working directory to the given path.
@@ -25,40 +48,50 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     pub fn set_working_dir(&mut self, target_dir: impl AsRef<Path>) -> Result<(), error::Error> {
         let abs_path = self.absolute_path(target_dir.as_ref());
 
-        match std::fs::metadata(&abs_path) {
-            Ok(m) => {
-                if !m.is_dir() {
-                    return Err(error::ErrorKind::NotADirectory(abs_path).into());
+        let cleaned_path = if abs_path
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            match resolve_logical_dir(&abs_path) {
+                Ok(path) => path,
+                // In non-POSIX mode, Bash retries the original path physically if logical
+                // resolution fails.
+                Err(_) if !self.options().posix_mode => {
+                    let physical = abs_path.canonicalize()?;
+                    require_directory(&physical)?;
+                    physical
                 }
+                Err(err) => return Err(err),
             }
-            Err(e) => {
-                return Err(e.into());
-            }
-        }
+        } else {
+            require_directory(&abs_path)?;
+            abs_path.normalize()
+        };
 
-        // Normalize the path (but don't canonicalize it).
-        let cleaned_path = abs_path.normalize();
+        let oldpwd = self.env_str("PWD").map_or_else(
+            || self.working_dir().to_string_lossy().into_owned(),
+            Cow::into_owned,
+        );
+        let pwd = cleaned_path.to_string_lossy().into_owned();
+        *self.working_dir_mut() = cleaned_path;
 
-        let pwd = cleaned_path.to_string_lossy().to_string();
-
-        self.env.update_or_add(
+        // A readonly PWD or OLDPWD makes cd fail, but cannot undo the directory change
+        // or prevent the other variable from being updated.
+        let oldpwd_result = self.env.update_or_add(
+            "OLDPWD",
+            variables::ShellValueLiteral::Scalar(oldpwd),
+            |_| Ok(()),
+            EnvironmentLookup::Anywhere,
+            EnvironmentScope::Global,
+        );
+        let pwd_result = self.env.update_or_add(
             "PWD",
             variables::ShellValueLiteral::Scalar(pwd),
             |_| Ok(()),
             EnvironmentLookup::Anywhere,
             EnvironmentScope::Global,
-        )?;
-        let oldpwd = std::mem::replace(self.working_dir_mut(), cleaned_path);
-
-        self.env.update_or_add(
-            "OLDPWD",
-            variables::ShellValueLiteral::Scalar(oldpwd.to_string_lossy().to_string()),
-            |_| Ok(()),
-            EnvironmentLookup::Anywhere,
-            EnvironmentScope::Global,
-        )?;
-
-        Ok(())
+        );
+        oldpwd_result.and(pwd_result)
     }
 
     /// Tilde-shortens the given string, replacing the user's home directory with a tilde.
@@ -97,7 +130,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         value
             .into_iter()
             .flat_map(crate::sys::fs::split_paths)
-            .map(|dir| if dir.is_relative() { self.working_dir().join(dir) } else { dir })
+            .map(|dir| {
+                if dir.is_relative() {
+                    self.working_dir().join(dir)
+                } else {
+                    dir
+                }
+            })
     }
 
     fn path_is_temporary(&self) -> bool {
@@ -107,7 +146,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     }
 
     pub(crate) fn current_path_cache(&self) -> &pathcache::PathCache {
-        if self.program_location_cache.is_current(self.env.path_revision(), self.working_dir()) {
+        if self
+            .program_location_cache
+            .is_current(self.env.path_revision(), self.working_dir())
+        {
             &self.program_location_cache
         } else {
             &EMPTY_PATH_CACHE
@@ -116,10 +158,14 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
     pub(crate) fn current_path_cache_mut(&mut self) -> &mut pathcache::PathCache {
         let generation = self.env.path_revision();
-        if !self.program_location_cache.is_current(generation, self.working_dir()) {
-            let relative = self.path_is_temporary() || self.path_value().is_some_and(|path| {
-                crate::sys::fs::split_paths(path.as_ref()).any(|dir| dir.is_relative())
-            });
+        if !self
+            .program_location_cache
+            .is_current(generation, self.working_dir())
+        {
+            let relative = self.path_is_temporary()
+                || self.path_value().is_some_and(|path| {
+                    crate::sys::fs::split_paths(path.as_ref()).any(|dir| dir.is_relative())
+                });
             let cwd = relative.then(|| self.working_dir().to_owned());
             self.program_location_cache.update_context(generation, cwd);
         }
@@ -195,7 +241,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         let path = self.find_first_executable_in_path(&candidate_name)?;
-        self.current_path_cache_mut().set(candidate_name, path.clone());
+        self.current_path_cache_mut()
+            .set(candidate_name, path.clone());
         Some(path)
     }
 
@@ -234,7 +281,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         let found_path = self.resolve_command_in_path(candidate_name.as_ref())?;
-        self.current_path_cache_mut().set(candidate_name, found_path.clone());
+        self.current_path_cache_mut()
+            .set(candidate_name, found_path.clone());
 
         Some(found_path)
     }
@@ -254,8 +302,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                 self.working_dir(),
             ))
         } else {
-            self.resolve_command_in_path_using_cache(name)
-                .map(|path| if path.is_relative() { self.working_dir().join(path) } else { path })
+            self.resolve_command_in_path_using_cache(name).map(|path| {
+                if path.is_relative() {
+                    self.working_dir().join(path)
+                } else {
+                    path
+                }
+            })
         }
     }
 
