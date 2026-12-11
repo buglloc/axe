@@ -1145,6 +1145,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
     let mut recursive_directories = Vec::new();
     let mut directories = Vec::new();
     let mut networks = Vec::new();
+    let mut descriptors = DescriptorFilter::default();
     let mut iter = args.iter().skip(1).map(OsString::as_os_str).peekable();
     while let Some(arg) = iter.next() {
         let bytes = arg.as_bytes();
@@ -1173,10 +1174,6 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
                 &names,
                 &mut user_filter,
             )?,
-            "-t" => terse = true,
-            "-n" => numeric_hosts = true,
-            "-P" => numeric_ports = true,
-            "-a" => and_selection = true,
             "-F" => {
                 let list = if iter
                     .peek()
@@ -1200,7 +1197,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: lsof [-nP] [-a] [-p PID] [-c COMMAND] [-u USER] [-i[46][TCP|UDP][:PORT]] [-t] [-F[pcafntuLiDrsoP0]] [+d DIR] [+D DIR] [PATH ...]\n-F also accepts a separate field list; use -F -- before pathname operands.\nInventory: cwd, root, executable, memory-mapped files and descriptors visible in /proc."
+                    "Usage: lsof [-nP] [-a] [-p PID] [-c COMMAND] [-u USER] [-d FDSET] [-i[46][TCP|UDP][:PORT]] [-t] [-F[pcafntuLiDrsoP0]] [+d DIR] [+D DIR] [PATH ...]\n-d accepts comma-separated numbers, numeric ranges and descriptor names (fd selects all numeric descriptors). Prefix each member with ^ to exclude it from the descriptor selection.\n-F also accepts a separate field list; use -F -- before pathname operands.\nInventory: cwd, root, executable, memory-mapped files and descriptors visible in /proc."
                 );
                 return Ok(true);
             }
@@ -1222,24 +1219,35 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             value if value.starts_with("+c") && value.len() > 2 => {
                 command_width = value[2..].parse().map_err(|_| "invalid +c width")?;
             }
-            value
-                if value.starts_with('-')
-                    && value.len() > 2
-                    && value[1..]
-                        .chars()
-                        .all(|flag| matches!(flag, 'n' | 'P' | 'a' | 't')) =>
-            {
-                for flag in value[1..].chars() {
+            value => {
+                let unsupported = || format!("unsupported option '{value}'");
+                let short = value
+                    .strip_prefix('-')
+                    .filter(|short| !short.is_empty())
+                    .ok_or_else(unsupported)?;
+                let (flags, descriptor) = short
+                    .split_once('d')
+                    .map_or((short, None), |(flags, descriptor)| {
+                        (flags, Some(descriptor))
+                    });
+                for flag in flags.bytes() {
                     match flag {
-                        'n' => numeric_hosts = true,
-                        'P' => numeric_ports = true,
-                        'a' => and_selection = true,
-                        't' => terse = true,
-                        _ => unreachable!("validated lsof short option cluster"),
+                        b'n' => numeric_hosts = true,
+                        b'P' => numeric_ports = true,
+                        b'a' => and_selection = true,
+                        b't' => terse = true,
+                        _ => return Err(unsupported()),
                     }
                 }
+                if let Some(descriptor) = descriptor {
+                    let list = if descriptor.is_empty() {
+                        text(iter.next().ok_or("-d requires a descriptor list")?)?
+                    } else {
+                        descriptor
+                    };
+                    descriptors.add(list)?;
+                }
             }
-            value => return Err(format!("unsupported option '{value}'")),
         }
     }
 
@@ -1248,7 +1256,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
         !pids.is_empty() || !command_filters.is_empty() || !user_filter.is_empty();
     let has_path_filters =
         !paths.is_empty() || !recursive_directories.is_empty() || !directories.is_empty();
-    let has_file_filters = has_path_filters || !networks.is_empty();
+    let has_file_filters = has_path_filters || !networks.is_empty() || descriptors.is_active();
     let mut identities = BTreeSet::new();
     let mut operand_error = false;
     for path in paths {
@@ -1316,6 +1324,7 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             has_file_filters,
             has_path_filters,
             identities: &identities,
+            descriptors: &descriptors,
             networks: &networks,
             sockets: &sockets,
             names: &names,
@@ -1325,7 +1334,9 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
             table: &mut table,
             table_process: None,
         };
-        if networks.is_empty() || (!and_selection && (process_selected || has_path_filters)) {
+        if networks.is_empty()
+            || (!and_selection && (process_selected || has_path_filters || descriptors.is_active()))
+        {
             for (fd, path) in [
                 ("cwd", base.join("cwd")),
                 ("rtd", base.join("root")),
@@ -1354,6 +1365,74 @@ fn run_lsof(args: Vec<OsString>) -> Result<bool, String> {
         table.print(&names);
     }
     Ok(!operand_error && !emitted_pids.is_empty())
+}
+
+#[derive(Default)]
+struct DescriptorFilter<'a> {
+    exclude: Option<bool>,
+    ranges: Vec<(u32, u32)>,
+    names: BTreeSet<&'a str>,
+}
+
+impl<'a> DescriptorFilter<'a> {
+    fn add(&mut self, list: &'a str) -> Result<(), String> {
+        fn number(value: &str) -> Option<u32> {
+            if value.bytes().all(|byte| byte.is_ascii_digit()) {
+                value.parse().ok()
+            } else {
+                None
+            }
+        }
+
+        if list.is_empty() {
+            return Err("-d requires a descriptor list".into());
+        }
+        for item in list.split_terminator(',') {
+            let (exclude, value) = match item.strip_prefix('^') {
+                Some(value) => (true, value),
+                None => (false, item),
+            };
+            if self.exclude.is_some_and(|previous| previous != exclude) {
+                return Err("cannot mix inclusion and exclusion in -d".into());
+            }
+            if value.is_empty() || value.bytes().any(|byte| byte.is_ascii_whitespace()) {
+                return Err(format!("invalid -d descriptor '{item}'"));
+            }
+            self.exclude = Some(exclude);
+            if let Some((start, end)) = value.split_once('-') {
+                match (number(start), number(end)) {
+                    (Some(start), Some(end)) if start < end => self.ranges.push((start, end)),
+                    _ => return Err(format!("invalid -d descriptor range '{item}'")),
+                }
+            } else if value.bytes().all(|byte| byte.is_ascii_digit()) {
+                let fd = number(value).ok_or_else(|| format!("invalid -d descriptor '{item}'"))?;
+                self.ranges.push((fd, fd));
+            } else {
+                self.names.insert(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_active(&self) -> bool {
+        self.exclude.is_some()
+    }
+
+    fn matches(&self, fd: &str) -> bool {
+        self.exclude.is_some_and(|exclude| {
+            let listed = match fd.parse::<u32>() {
+                Ok(fd) => {
+                    self.names.contains("fd")
+                        || self
+                            .ranges
+                            .iter()
+                            .any(|&(low, high)| low <= fd && fd <= high)
+                }
+                Err(_) => self.names.contains(fd),
+            };
+            listed != exclude
+        })
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1705,6 +1784,7 @@ struct OpenEmitter<'a> {
     has_file_filters: bool,
     has_path_filters: bool,
     identities: &'a BTreeSet<(u64, u64)>,
+    descriptors: &'a DescriptorFilter<'a>,
     networks: &'a [NetworkFilter],
     sockets: &'a HashMap<u64, SocketInfo>,
     names: &'a NameDatabase,
@@ -1875,6 +1955,10 @@ impl OpenEmitter<'_> {
         note: &str,
         stat: impl FnOnce() -> Option<FileStat>,
     ) {
+        let descriptor_match = self.descriptors.matches(&fd);
+        if self.and_selection && self.descriptors.is_active() && !descriptor_match {
+            return;
+        }
         let socket_inode = procfs::socket_inode(target.as_os_str().as_bytes());
         let socket = socket_inode.and_then(|inode| self.sockets.get(&inode));
         let network_match = socket.is_some_and(|socket| {
@@ -1897,7 +1981,7 @@ impl OpenEmitter<'_> {
         let file_selected = if self.and_selection {
             !self.has_path_filters || path_match
         } else {
-            path_match || network_match
+            path_match || network_match || descriptor_match
         };
         let selected = if self.and_selection {
             self.process_selected && file_selected

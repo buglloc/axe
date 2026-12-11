@@ -152,6 +152,51 @@ fn lsof_pid_selection_file_identity_intersections_and_no_match() {
 }
 
 #[test]
+fn lsof_descriptor_sets_intersect_with_pid_and_path_selections() {
+    let scratch = Scratch::new();
+    let held = scratch.file("held", b"held open\n");
+    let file = File::open(&held).unwrap();
+    let fd = file.as_raw_fd().to_string();
+    let pid = std::process::id().to_string();
+
+    let output = axe("lsof", &["-a", "-p", &pid, "-d", &fd, "-Ffn"], &[]);
+    let expected = format!("p{pid}\nf{fd}\nn{}\n", held.display());
+    assert_eq!(success(&output), expected);
+
+    let range = format!("-d0-{fd}");
+    for selector in [range.as_str(), "-dfd"] {
+        let output = axe("lsof", &["-a", "-p", &pid, selector, "-Ffn"], &[&held]);
+        assert_eq!(success(&output), expected);
+    }
+
+    let output = axe("lsof", &["-ad", "cwd", "-p", &pid, "-d", &fd, "-Ff"], &[]);
+    assert_eq!(success(&output), format!("p{pid}\nfcwd\nf{fd}\n"));
+    let fd_field = format!("f{fd}");
+
+    let output = axe("lsof", &["-p", &pid, "-dcwd", "-Ff"], &[]);
+    assert!(
+        process_fields(success(&output), &pid)
+            .lines()
+            .any(|field| field == fd_field)
+    );
+
+    let exclude = format!("-d^{fd},^cwd");
+    for selector in ["-dcwd", exclude.as_str(), "-d^fd"] {
+        let output = axe("lsof", &["-a", "-p", &pid, selector, "-Ffn"], &[&held]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
+    for selector in ["-dcwd,^fd", "-d4-3"] {
+        let output = axe("lsof", &["-a", "-p", &pid, selector, "-Ffn"], &[]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
 fn lsof_network_selection_combines_with_pid_and_path_selectors() {
     let scratch = Scratch::new();
     let held = scratch.file("held", b"held open\n");

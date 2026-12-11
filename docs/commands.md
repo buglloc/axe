@@ -447,7 +447,8 @@ it lists each mapped file once, reports deleted mapped files as `DEL`, and
 annotates names when the path no longer refers to the mapped file. Unlike
 upstream `lsof`, it preserves whitespace within mapped paths. With `-a`, an
 entry must match all requested selection classes; otherwise the classes
-are combined. `lsof` accepts the `-F` fields `p`, `c`, `f`, `n`, `t`, `u`,
+are combined. For example, `lsof -a -p "$pid" -d 3 -Fpfn` selects descriptor
+3 of one process. `lsof` accepts the `-F` fields `p`, `c`, `f`, `n`, `t`, `u`,
 `L`, `i`, `D`, `s`, `P`, `a`, `o`, `r` and the NUL terminator selector `0`.
 It rejects other fields. `+d` and `+D` match directory entries by device and
 inode, so hardlinks match and unlinked files do not. `+D` stays on the same
