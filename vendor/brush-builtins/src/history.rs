@@ -79,11 +79,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HistoryCommand {
         let stdout = context.stdout();
         let stderr = context.stderr();
 
-        if let Some(history) = context.shell.history_mut() {
-            self.execute_with_history(history, &config, stdout, stderr)
-        } else {
-            Err(brush_core::ErrorKind::HistoryNotEnabled.into())
-        }
+        self.execute_with_history(context.shell.ensure_history(), &config, stdout, stderr)
     }
 }
 

@@ -1,4 +1,4 @@
-use brush_core::{ExecutionResult, builtins, error, history};
+use brush_core::{ExecutionResult, builtins, error, history, options::RuntimeOptions};
 use std::io::Write;
 
 /// Process command history list.
@@ -60,12 +60,14 @@ impl FcCommand {
         &self,
         context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
     ) -> Result<ExecutionResult, brush_core::Error> {
-        let history = context
-            .shell
-            .history()
-            .ok_or_else(|| brush_core::Error::from(brush_core::ErrorKind::HistoryNotEnabled))?;
-
-        let (first_idx, last_idx, reverse) = self.resolve_range(history)?;
+        let Some(history) = context.shell.history() else {
+            return Ok(ExecutionResult::success());
+        };
+        let count = effective_history_count(history, context.shell.options());
+        if count == 0 {
+            return Ok(ExecutionResult::success());
+        }
+        let (first_idx, last_idx, reverse) = self.resolve_range(history, count)?;
 
         // Determine the order of iteration
         let indices: Vec<usize> = if reverse {
@@ -96,7 +98,11 @@ impl FcCommand {
         let history = context
             .shell
             .history()
-            .ok_or_else(|| brush_core::Error::from(brush_core::ErrorKind::HistoryNotEnabled))?;
+            .ok_or(error::ErrorKind::HistoryItemNotFound)?;
+        let count = effective_history_count(history, context.shell.options());
+        if count == 0 {
+            return Err(error::ErrorKind::HistoryItemNotFound.into());
+        }
 
         // Parse the first argument for pattern=replacement
         let (pattern, replacement) = self
@@ -114,17 +120,14 @@ impl FcCommand {
             self.first.as_deref()
         };
 
-        // Find the command
-        let cmd_line = if let Some(spec) = cmd_spec {
-            Self::find_command_by_specifier(history, spec)?
-        } else {
-            // No spec means use the previous command (excluding the fc command itself)
-            let effective_count = effective_history_count(history);
-            history
-                .get(effective_count.saturating_sub(1))
-                .map(|item| item.command_line.clone())
-                .ok_or_else(|| brush_core::Error::from(error::ErrorKind::HistoryItemNotFound))?
+        let idx = match cmd_spec {
+            Some(spec) => Self::resolve_position(history, count, spec)?,
+            None => count - 1,
         };
+        let cmd_line = history
+            .get(idx)
+            .map(|item| item.command_line.clone())
+            .ok_or(error::ErrorKind::HistoryItemNotFound)?;
 
         // Apply substitution if present
         let final_cmd = if let (Some(pat), Some(rep)) = (pattern, replacement) {
@@ -136,13 +139,11 @@ impl FcCommand {
         // Echo the command to stderr.
         writeln!(context.stderr(), "{final_cmd}")?;
 
-        // Remove the fc command from history before executing the substituted command
-        // This matches bash behavior where the fc command is replaced by the executed command
-        let history_mut = context
-            .shell
-            .history_mut()
-            .ok_or_else(|| brush_core::Error::from(brush_core::ErrorKind::HistoryNotEnabled))?;
-        history_mut.remove_nth_item(history_mut.count().saturating_sub(1));
+        let replace_current = tracks_current_command(context.shell.options());
+        if replace_current {
+            let history = context.shell.ensure_history();
+            history.remove_nth_item(count);
+        }
 
         let source_info = brush_core::SourceInfo::from("(history)");
 
@@ -152,8 +153,9 @@ impl FcCommand {
             .run_string(final_cmd.clone(), &source_info, &context.params)
             .await?;
 
-        // Add the executed command to history.
-        context.shell.add_to_history(&final_cmd)?;
+        if replace_current {
+            context.shell.add_to_history(&final_cmd)?;
+        }
 
         Ok(result)
     }
@@ -161,19 +163,19 @@ impl FcCommand {
     fn resolve_range(
         &self,
         history: &history::History,
+        count: usize,
     ) -> Result<(usize, usize, bool), brush_core::Error> {
-        let effective_count = effective_history_count(history);
-        let max_idx = effective_count.saturating_sub(1);
+        let max_idx = count - 1;
 
         // Resolve first index
         let first_idx = self
             .first
             .as_ref()
-            .map(|s| Self::resolve_position(history, s))
+            .map(|s| Self::resolve_position(history, count, s))
             .transpose()?
             .unwrap_or_else(|| {
                 if self.list {
-                    effective_count.saturating_sub(16) // Default for listing: -16
+                    count.saturating_sub(16) // Default for listing: -16
                 } else {
                     max_idx // Default for editing: previous command
                 }
@@ -184,7 +186,7 @@ impl FcCommand {
         let last_idx = self
             .last
             .as_ref()
-            .map(|s| Self::resolve_position(history, s))
+            .map(|s| Self::resolve_position(history, count, s))
             .transpose()?
             .unwrap_or(default_last);
 
@@ -209,9 +211,11 @@ impl FcCommand {
     /// # Arguments
     ///
     /// * `history` - The history to resolve against.
+    /// * `count` - The number of entries eligible for selection.
     /// * `spec` - The position specifier (number or string prefix).
     fn resolve_position(
         history: &history::History,
+        count: usize,
         spec: &str,
     ) -> Result<usize, brush_core::Error> {
         // Try to parse it as a number. If it's not parseable, then we need to assume
@@ -222,22 +226,20 @@ impl FcCommand {
             Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => i64::MAX,
             Err(e) if *e.kind() == std::num::IntErrorKind::NegOverflow => i64::MIN,
             // Not a number, treat as string prefix
-            Err(_) => return Self::find_command_by_prefix(history, spec),
+            Err(_) => return Self::find_command_by_prefix(history, count, spec),
         };
-
-        let effective_count = effective_history_count(history);
 
         #[expect(clippy::cast_sign_loss)]
         #[expect(clippy::cast_possible_truncation)]
         let result = match num.cmp(&0) {
             std::cmp::Ordering::Equal => {
                 // 0 means -1 for listing (relative to effective count)
-                effective_count.saturating_sub(1)
+                count - 1
             }
             std::cmp::Ordering::Greater => {
                 // Positive: 1-based index
                 let idx = (num - 1) as usize;
-                if idx < effective_count {
+                if idx < count {
                     idx
                 } else {
                     // Out of range - use 0 (first item)
@@ -247,29 +249,11 @@ impl FcCommand {
             std::cmp::Ordering::Less => {
                 // Negative: offset from end (relative to effective count)
                 let offset = usize::try_from(num.unsigned_abs()).unwrap_or(usize::MAX);
-                effective_count.saturating_sub(offset)
+                count.saturating_sub(offset)
             }
         };
 
         Ok(result)
-    }
-
-    /// Finds the command matching the given specifier (number or string prefix). Returns
-    /// the command line. Returns an error if no such command can be found in the history.
-    ///
-    /// # Arguments
-    ///
-    /// * `history` - The history to search.
-    /// * `spec` - The position spec
-    fn find_command_by_specifier(
-        history: &history::History,
-        spec: &str,
-    ) -> Result<String, brush_core::Error> {
-        let idx = Self::resolve_position(history, spec)?;
-        history
-            .get(idx)
-            .map(|item| item.command_line.clone())
-            .ok_or_else(|| brush_core::Error::from(error::ErrorKind::HistoryItemNotFound))
     }
 
     /// Finds the most recent command starting with the given prefix. Returns
@@ -279,15 +263,14 @@ impl FcCommand {
     /// # Arguments
     ///
     /// * `history` - The history to search.
+    /// * `count` - The number of entries eligible for selection.
     /// * `prefix` - The command prefix to search for.
     fn find_command_by_prefix(
         history: &history::History,
+        count: usize,
         prefix: &str,
     ) -> Result<usize, brush_core::Error> {
-        // Search backwards for a command starting with the prefix (excluding fc command itself)
-        let effective_count = effective_history_count(history);
-
-        for idx in (0..effective_count).rev() {
+        for idx in (0..count).rev() {
             if let Some(item) = history.get(idx) {
                 if item.command_line.starts_with(prefix) {
                     return Ok(idx);
@@ -301,7 +284,12 @@ impl FcCommand {
     }
 }
 
-/// Returns the effective history count (excluding the fc command itself).
-fn effective_history_count(history: &history::History) -> usize {
-    history.count().saturating_sub(1)
+fn effective_history_count(history: &history::History, options: &RuntimeOptions) -> usize {
+    history
+        .count()
+        .saturating_sub(usize::from(tracks_current_command(options)))
+}
+
+fn tracks_current_command(options: &RuntimeOptions) -> bool {
+    options.interactive && options.enable_command_history
 }

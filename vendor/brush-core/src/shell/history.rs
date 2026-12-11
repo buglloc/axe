@@ -73,6 +73,11 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         Ok(())
     }
 
+    /// Returns the in-memory history, creating it for explicit builtin access.
+    pub fn ensure_history(&mut self) -> &mut crate::history::History {
+        self.history.get_or_insert_with(Default::default)
+    }
+
     /// Adds a command to history. Like bash, an interactive shell leaves it out or makes room
     /// for it as the colon-separated values of `HISTCONTROL` say:
     ///
@@ -81,16 +86,16 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// - `ignoreboth`: both of those.
     /// - `erasedups`: first remove any earlier entries the same as it.
     pub fn add_to_history(&mut self, command: &str) -> Result<(), error::Error> {
+        if !self.options.enable_command_history {
+            return Ok(());
+        }
+
         let controls = if self.options.interactive {
             self.env_str("HISTCONTROL")
                 .map(|value| HistoryControl::parse_list(&value))
                 .unwrap_or_default()
         } else {
             BTreeSet::new()
-        };
-
-        let Some(history) = &mut self.history else {
-            return Ok(());
         };
 
         if controls.contains(&HistoryControl::IgnoreSpace) && command.starts_with(' ') {
@@ -104,12 +109,14 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         if controls.contains(&HistoryControl::IgnoreDups)
-            && history
-                .last()
+            && self
+                .history()
+                .and_then(crate::history::History::last)
                 .is_some_and(|last| last.command_line == command)
         {
             return Ok(());
         }
+        let history = self.ensure_history();
         if controls.contains(&HistoryControl::EraseDups) {
             history.retain(|item| item.command_line != command);
         }
