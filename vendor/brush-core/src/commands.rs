@@ -339,7 +339,7 @@ pub(crate) async fn on_preexecute(
 
     // Fire the DEBUG trap if one is registered.
     if cmd.shell.traps().handles(traps::TrapSignal::Debug) {
-        cmd.params.report_background_pid(None);
+        cmd.params.release_background_launcher();
         let _ = cmd
             .shell
             .invoke_trap_handler(traps::TrapSignal::Debug, &cmd.params)
@@ -523,7 +523,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             }
             _ => {
                 if !spawns_process {
-                    self.params.report_background_pid(None);
+                    self.params.release_background_launcher();
                 }
                 self.start_builtin(builtin).await
             }
@@ -668,7 +668,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         self,
         func_registration: functions::Registration,
     ) -> Result<ExecutionSpawnResult, error::Error> {
-        self.params.report_background_pid(None);
+        self.params.release_background_launcher();
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
@@ -888,7 +888,7 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     params: &ExecutionParameters,
     s: String,
 ) -> Result<String, error::Error> {
-    params.report_background_pid(None);
+    params.release_background_launcher();
     // Instantiate a subshell to run the command in.
     let mut subshell = shell.clone();
 

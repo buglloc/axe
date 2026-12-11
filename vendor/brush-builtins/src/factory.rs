@@ -335,16 +335,15 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
             builtins::Registration::of::<caller::CallerCommand>(),
         );
 
-        // TODO(disown): implement disown builtin
         m.insert(
             "disown".into(),
-            builtins::Registration::of::<unimp::UnimplementedCommand>(),
+            builtins::Registration::of::<disown::DisownCommand>(),
         );
 
-        // TODO(logout): implement logout builtin
+        #[cfg(feature = "builtin.exit")]
         m.insert(
             "logout".into(),
-            builtins::Registration::of::<unimp::UnimplementedCommand>(),
+            builtins::Registration::of::<exit::LogoutCommand>(),
         );
     }
 

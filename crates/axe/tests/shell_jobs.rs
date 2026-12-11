@@ -51,6 +51,41 @@ fn run_shell(label: &str, script: &str) -> Output {
 }
 
 #[test]
+fn resumed_background_job_returns_its_exit_status_not_the_stop_status() {
+    let output = run_shell(
+        "resumed-background-job",
+        r#"
+        set -m
+        /bin/sh -c 'kill -STOP $$; exit 17' &
+        wait %1
+        test "$?" -gt 128 || exit 99
+        fg %1 >/dev/null
+        printf 'resumed=%s\n' "$?"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"resumed=17\n");
+}
+
+#[test]
+fn resuming_a_background_pipeline_preserves_pipefail() {
+    let output = run_shell(
+        "resumed-background-pipefail",
+        r#"
+        set -m -o pipefail
+        /bin/sh -c 'exit 41' | /bin/sh -c 'kill -STOP $$; exit 0' &
+        wait %1
+        test "$?" -gt 128 || exit 99
+        bg %1 || exit 98
+        wait %1
+        printf 'pipeline=%s\n' "$?"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"pipeline=41\n");
+}
+
+#[test]
 fn blocking_read_allows_process_substitution_to_finish_external_commands() {
     let output = run_shell(
         "read-process-substitution",

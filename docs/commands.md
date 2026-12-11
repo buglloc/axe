@@ -35,6 +35,10 @@ schema, TLS, integrity, and configuration failures also exit with status
 For an asynchronous command, `$!` holds the child PID. If the shell runs an
 asynchronous list in its own process, `$!` instead holds a `%N` job
 specification that `wait` accepts. That job ends with the shell.
+`disown` removes a job from the shell's table without stopping it. For a
+native process that must stay listed, `disown -h` instead exempts it from
+the SIGHUP sent when an interactive login shell exits with `huponexit` set.
+Neither option makes a shell-local task outlive the shell process.
 
 A pipeline stage or background list running in a subshell returns only its exit status to the parent. `exit`, `return`, `break`, and expansion or builtin errors end that subshell alone; `errexit` and `pipefail` still determine how the parent handles a failing status. With `lastpipe` enabled, control flow in a final stage running in the parent applies to the parent.
 

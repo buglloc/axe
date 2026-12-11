@@ -301,7 +301,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                 let mask = self.configured_umask();
                 if params.awaits_background_pid() {
                     return crate::sys::fs::open_background_redirect(path, mode, mask, || {
-                        params.report_background_pid(None);
+                        params.release_background_launcher();
                     });
                 }
                 if let Some(mask) = mask {

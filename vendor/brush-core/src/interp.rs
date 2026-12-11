@@ -31,6 +31,14 @@ struct PipelineExecutionContext<'a, SE: extensions::ShellExtensions> {
     process_group_id: Option<i32>,
 }
 
+#[derive(Clone, Copy)]
+struct BackgroundProcess {
+    pid: i32,
+    pgid: Option<i32>,
+}
+
+type LaunchReporter = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Option<BackgroundProcess>>>>>;
+
 /// Parameters for execution.
 #[derive(Clone, Default)]
 pub struct ExecutionParameters {
@@ -42,17 +50,22 @@ pub struct ExecutionParameters {
     /// suppressed in this execution context. Defaults to `false`.
     pub suppress_errexit: bool,
     /// One-shot notification used to publish an asynchronously spawned process ID.
-    background_pid_sender: Option<Arc<Mutex<Option<tokio::sync::oneshot::Sender<Option<i32>>>>>>,
+    background_pid_sender: Option<LaunchReporter>,
 }
 
 impl ExecutionParameters {
-    pub(crate) fn report_background_pid(&self, pid: Option<i32>) {
+    fn report_background_process(&self, process: Option<BackgroundProcess>) -> bool {
         if let Some(sender) = &self.background_pid_sender
             && let Ok(mut sender) = sender.lock()
             && let Some(sender) = sender.take()
         {
-            let _ = sender.send(pid);
+            return sender.send(process).is_ok();
         }
+        false
+    }
+
+    pub(crate) fn release_background_launcher(&self) {
+        self.report_background_process(None);
     }
 
     pub(crate) fn clear_background_pid_reporter(&mut self) {
@@ -346,15 +359,23 @@ async fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
     });
 
     let task = spawn_background_job(child, ao_list.clone(), child_params).await;
+    let process = match receiver {
+        Some(receiver) => receiver.await.ok().flatten(),
+        None => None,
+    };
+    let job_task = match process {
+        Some(process) => jobs::JobTask::External(
+            crate::processes::ChildProcess::from_execution(async move { task.await? })
+                .native_child(Some(process.pid), process.pgid),
+        ),
+        None => jobs::JobTask::Internal(task),
+    };
     shell.jobs_mut().add_as_current_background(jobs::Job::new(
-        [jobs::JobTask::Internal(task)],
+        [job_task],
         ao_list.to_string(),
         jobs::JobState::Running,
     ));
-    if let Some(receiver) = receiver {
-        let pid = receiver.await.unwrap_or(None);
-        shell.jobs_mut().set_background_pid(pid);
-    }
+    shell.jobs_mut().set_background_pid(process.map(|p| p.pid));
 }
 
 fn spawn_background_job<SE: extensions::ShellExtensions>(
@@ -365,7 +386,7 @@ fn spawn_background_job<SE: extensions::ShellExtensions>(
     let spawner = shell.task_spawner().clone();
     spawner.spawn_blocking(async move {
         let result = ao_list.execute(&mut shell, &params).await;
-        params.report_background_pid(None);
+        params.release_background_launcher();
         Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
     })
 }
@@ -450,15 +471,28 @@ impl Execute for ast::Pipeline {
         // Spawn all the processes required for the pipeline, connecting outputs/inputs with pipes
         // as needed.
         let spawn_results = spawn_pipeline_processes(self, shell, &params).await?;
-        params.report_background_pid(match spawn_results.back() {
-            Some(ExecutionSpawnResult::StartedProcess(child)) => child.pid(),
+        let process = match spawn_results.back() {
+            Some(ExecutionSpawnResult::StartedProcess(child)) => {
+                child.pid().map(|pid| BackgroundProcess {
+                    pid,
+                    pgid: child.pgid(),
+                })
+            }
             _ => None,
-        });
+        };
+        // The parent job observes stops; the worker keeps its pipeline alive
+        // across bg/fg and still computes the final pipefail/negated status.
+        let parent_owns_stops = params.report_background_process(process) && process.is_some();
 
         // Wait for the processes. This also has a side effect of updating pipeline status.
-        let mut result =
-            wait_for_pipeline_processes_and_update_status(self, spawn_results, shell, &params)
-                .await?;
+        let mut result = wait_for_pipeline_processes_and_update_status(
+            self,
+            spawn_results,
+            shell,
+            &params,
+            parent_owns_stops,
+        )
+        .await?;
 
         // Invert the exit code if requested.
         if self.bang {
@@ -641,6 +675,7 @@ async fn wait_for_pipeline_processes_and_update_status(
     mut process_spawn_results: VecDeque<ExecutionSpawnResult>,
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
+    parent_owns_stops: bool,
 ) -> Result<ExecutionResult, error::Error> {
     let mut result = ExecutionResult::success();
     let mut stopped_children = vec![];
@@ -650,11 +685,14 @@ async fn wait_for_pipeline_processes_and_update_status(
     shell.last_pipeline_statuses_mut().clear();
 
     while let Some(child) = process_spawn_results.pop_front() {
-        let wait_result = if !stopped_children.is_empty() {
-            child.poll().await?
-        } else {
-            child.wait().await?
-        };
+        let wait_result =
+            if parent_owns_stops && let ExecutionSpawnResult::StartedProcess(mut process) = child {
+                ExecutionWaitResult::Completed(process.wait_for_exit().await?)
+            } else if !stopped_children.is_empty() {
+                child.poll().await?
+            } else {
+                child.wait().await?
+            };
 
         match wait_result {
             ExecutionWaitResult::Completed(current_result) => {
@@ -731,7 +769,8 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                 if let Some(redirects) = redirects {
                     for redirect in &redirects.0 {
                         let setup =
-                            setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await;
+                            setup_redirect(&mut pipeline_context.shell, &mut params, redirect)
+                                .await;
                         pipeline_context.shell.publish_process_substitutions();
                         setup?;
                     }
@@ -746,7 +785,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                         Ok(ExecutionSpawnResult::StartedTask(task.await))
                     }
                     commands::ShellForCommand::ParentShell(shell) => {
-                        params.report_background_pid(None);
+                        params.release_background_launcher();
                         Ok(compound.execute(shell, &params).await?.into())
                     }
                 }
@@ -1501,7 +1540,7 @@ async fn execute_command(
     }
 
     if shell.options().print_commands_and_arguments {
-        params.report_background_pid(None);
+        params.release_background_launcher();
         shell
             .trace_command(
                 &params,
@@ -1863,7 +1902,9 @@ pub(crate) async fn setup_redirect(
                             RedirectMode::Read
                         }
                         ast::IoFileRedirectKind::Write
-                            if shell.options().disallow_overwriting_regular_files_via_output_redirection =>
+                            if shell
+                                .options()
+                                .disallow_overwriting_regular_files_via_output_redirection =>
                         {
                             if expanded_file_path.is_file() {
                                 RedirectMode::WriteNew
@@ -1876,7 +1917,9 @@ pub(crate) async fn setup_redirect(
                         }
                         ast::IoFileRedirectKind::Append => RedirectMode::Append,
                         ast::IoFileRedirectKind::ReadAndWrite => RedirectMode::ReadWrite,
-                        ast::IoFileRedirectKind::DuplicateOutput => RedirectMode::WriteWithoutTruncate,
+                        ast::IoFileRedirectKind::DuplicateOutput => {
+                            RedirectMode::WriteWithoutTruncate
+                        }
                     };
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
@@ -2042,7 +2085,11 @@ fn setup_redirect_output_and_error_to(
     let abs_file_path: PathBuf = shell.absolute_path(Path::new(file_path));
 
     use crate::sys::fs::RedirectMode;
-    let mode = if append { RedirectMode::Append } else { RedirectMode::Write };
+    let mode = if append {
+        RedirectMode::Append
+    } else {
+        RedirectMode::Write
+    };
 
     let stdout_file = shell
         .open_redirect(mode, &abs_file_path, params)
@@ -2089,7 +2136,13 @@ fn spawn_process_substitution<SE: extensions::ShellExtensions>(
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
-) -> Result<(OpenFile, impl Future<Output = tasks::TaskHandle<()>> + use<SE>), error::Error> {
+) -> Result<
+    (
+        OpenFile,
+        impl Future<Output = tasks::TaskHandle<()>> + use<SE>,
+    ),
+    error::Error,
+> {
     let mut subshell = shell.clone();
 
     // Set up execution parameters for the child execution.
@@ -2115,7 +2168,10 @@ fn spawn_process_substitution<SE: extensions::ShellExtensions>(
     let subshell_cmd = subshell_cmd.to_owned();
     let spawner = shell.task_spawner().clone();
     let task = spawner.spawn_blocking(async move {
-        let result = subshell_cmd.list.execute(&mut subshell, &child_params).await;
+        let result = subshell_cmd
+            .list
+            .execute(&mut subshell, &child_params)
+            .await;
         let _ = subshell.end_subshell(result, || child_params.try_stderr(&subshell));
     });
 

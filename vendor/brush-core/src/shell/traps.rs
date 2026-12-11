@@ -5,11 +5,22 @@ use crate::{ExecutionParameters, ExecutionResult, ProcessGroupPolicy, error, tra
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Runs any exit steps for the shell.
     ///
-    /// This currently includes invoking the `EXIT` trap handler, if any. If the handler
-    /// exits the shell, its exit status becomes the shell's last exit status.
+    /// Runs the `EXIT` trap, then handles job hangup for an interactive login shell.
+    /// If the trap exits the shell, its status becomes the shell's last exit status.
     pub async fn on_exit(&mut self) -> Result<(), error::Error> {
-        self.run_exit_trap().await?;
-        Ok(())
+        self.finish_shell().await.map(|_| ())
+    }
+
+    pub(crate) async fn finish_shell(&mut self) -> Result<Option<u8>, error::Error> {
+        let result = self.run_exit_trap().await;
+        #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+        if self.options.interactive
+            && self.options.login_shell
+            && self.options.send_sighup_to_all_jobs_on_exit
+        {
+            self.jobs_mut().hangup();
+        }
+        result
     }
 
     /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns

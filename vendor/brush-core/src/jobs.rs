@@ -102,11 +102,12 @@ impl JobManager {
         reason = "push() guarantees the vector length is >= 1"
     )]
     pub fn add_as_current(&mut self, mut job: Job) -> &Job {
-        for j in &mut self.jobs {
-            if matches!(j.annotation, JobAnnotation::Current) {
-                j.annotation = JobAnnotation::Previous;
-                break;
-            }
+        for existing in &mut self.jobs {
+            existing.annotation = if existing.is_current() {
+                JobAnnotation::Previous
+            } else {
+                JobAnnotation::None
+            };
         }
 
         self.next_job_id += 1;
@@ -184,18 +185,99 @@ impl JobManager {
     ///
     /// * `job_spec` - The job specification to resolve.
     pub fn resolve_job_spec(&mut self, job_spec: &str) -> Option<&mut Job> {
-        let remainder = job_spec.strip_prefix('%')?;
+        let index = self.resolve_job_spec_index(job_spec.strip_prefix('%')?)?;
+        self.jobs.get_mut(index)
+    }
 
-        match remainder {
-            "%" | "+" => self.current_job_mut(),
-            "-" => self.prev_job_mut(),
-            s if s.chars().all(char::is_numeric) => {
+    fn resolve_job_spec_index(&self, spec: &str) -> Option<usize> {
+        match spec {
+            "" | "%" | "+" => self.jobs.iter().position(Job::is_current),
+            "-" => self.jobs.iter().position(Job::is_prev),
+            s if s.bytes().all(|byte| byte.is_ascii_digit()) => {
                 let id = s.parse::<usize>().ok()?;
-                self.jobs.iter_mut().find(|j| j.id == id)
+                self.jobs.iter().position(|job| job.id == id)
             }
-            _ => {
-                tracing::warn!(target: trace_categories::UNIMPLEMENTED, "unimplemented: job spec naming command: '{job_spec}'");
-                None
+            s => {
+                let mut matches = self.jobs.iter().enumerate().filter(|(_, job)| {
+                    if let Some(needle) = s.strip_prefix('?') {
+                        job.command_line.contains(needle)
+                    } else {
+                        job.command_line.starts_with(s)
+                    }
+                });
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then_some(index)
+            }
+        }
+    }
+
+    /// Removes the specified job from shell management without stopping it. With
+    /// `mark_only`, keeps it managed but excludes it from hangup on shell exit.
+    /// A missing operand selects the current job. Returns whether a job matched.
+    pub fn disown_job(&mut self, operand: Option<&str>, mark_only: bool) -> bool {
+        let index = match operand {
+            None => self.resolve_job_spec_index("+"),
+            Some("") => None,
+            Some(spec) => {
+                if let Ok(pid) = spec.parse::<sys::process::ProcessId>() {
+                    self.jobs.iter().position(|job| job.has_process_id(pid))
+                } else {
+                    self.resolve_job_spec_index(spec.strip_prefix('%').unwrap_or(spec))
+                }
+            }
+        };
+        let Some(index) = index else {
+            return false;
+        };
+        if mark_only {
+            self.jobs[index].no_hangup = true;
+        } else {
+            self.jobs.remove(index);
+            self.refresh_annotations();
+        }
+        true
+    }
+
+    /// Removes or marks all jobs, restricting the selection to running jobs if requested.
+    pub fn disown_jobs(&mut self, running_only: bool, mark_only: bool) {
+        let matches = |job: &Job| !running_only || matches!(job.state, JobState::Running);
+        if mark_only {
+            for job in self.jobs.iter_mut().filter(|job| matches(job)) {
+                job.no_hangup = true;
+            }
+        } else {
+            self.jobs.retain(|job| !matches(job));
+            self.refresh_annotations();
+        }
+    }
+
+    fn refresh_annotations(&mut self) {
+        let jobs = self.jobs.iter().enumerate().rev();
+        let mut preferred = jobs
+            .clone()
+            .filter(|(_, job)| matches!(job.state, JobState::Stopped))
+            .chain(jobs.filter(|(_, job)| matches!(job.state, JobState::Running | JobState::Unknown)))
+            .map(|(index, _)| index);
+        let current = preferred.next();
+        let previous = preferred.next();
+        for (index, job) in self.jobs.iter_mut().enumerate() {
+            job.annotation = match Some(index) {
+                index if index == current => JobAnnotation::Current,
+                index if index == previous => JobAnnotation::Previous,
+                _ => JobAnnotation::None,
+            };
+        }
+    }
+
+    #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+    pub(crate) fn hangup(&mut self) {
+        let signal = traps::TrapSignal::Signal(sys::signal::Signal::SIGHUP);
+        for job in &mut self.jobs {
+            if !job.no_hangup
+                && job.poll_done().is_ok()
+                && !matches!(job.state, JobState::Done)
+            {
+                let _ = job.kill(signal);
             }
         }
     }
@@ -260,6 +342,9 @@ impl JobManager {
                 i += 1;
             }
         }
+        if !results.is_empty() {
+            self.refresh_annotations();
+        }
 
         Ok(results)
     }
@@ -276,6 +361,9 @@ impl JobManager {
             }
         }
 
+        if !completed_jobs.is_empty() {
+            self.refresh_annotations();
+        }
         completed_jobs
     }
 }
@@ -336,6 +424,8 @@ pub struct Job {
     /// The annotation of the job (e.g., current, previous).
     annotation: JobAnnotation,
 
+    no_hangup: bool,
+
     /// The shell-internal ID of the job.
     pub id: usize,
 
@@ -373,6 +463,7 @@ impl Job {
             tasks: tasks.into_iter().collect(),
             representative_pid: None,
             annotation: JobAnnotation::None,
+            no_hangup: false,
             command_line,
             state,
         }
@@ -538,6 +629,13 @@ impl Job {
         }
 
         Ok(())
+    }
+
+    fn has_process_id(&self, pid: sys::process::ProcessId) -> bool {
+        self.representative_pid == Some(pid)
+            || self.tasks.iter().any(|task| {
+                matches!(task, JobTask::External(child) if child.pid() == Some(pid))
+            })
     }
 
     /// Tries to retrieve a "representative" pid for the job.

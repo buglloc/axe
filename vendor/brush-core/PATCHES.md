@@ -20,6 +20,12 @@ source at that revision.
   operating-system process exposes `%N`. Upstream reads the current job's
   representative PID, which is always empty for the internal task that
   runs an asynchronous list.
+- A PID-backed background pipeline reports its process group to the parent
+  job. The parent observes stops; the pipeline worker retains the processes
+  until exit, including across `bg` and `fg`.
+- Job detachment updates current and previous job selection. Interactive
+  login shells honor `huponexit` without sending SIGHUP to jobs marked by
+  `disown -h`.
 - `JobManager::resolve_process_id` backs `wait PID` in `brush-builtins`.
 - `Error::as_io_error` also exposes the I/O error of
   `FailedToExecuteCommand`, so bundled launch failures report errno.

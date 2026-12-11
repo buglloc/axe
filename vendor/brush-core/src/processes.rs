@@ -7,9 +7,8 @@ use futures::FutureExt;
 use crate::{ExecutionResult, error, openfiles::OpenFiles, sys};
 
 /// A waitable future that will yield the results of a child process's execution.
-pub(crate) type WaitableChildProcess = std::pin::Pin<
-    Box<dyn futures::Future<Output = Result<ExecutionResult, std::io::Error>> + Send>,
->;
+pub(crate) type WaitableChildProcess =
+    std::pin::Pin<Box<dyn futures::Future<Output = Result<ExecutionResult, error::Error>> + Send>>;
 
 /// Tracks a child process being awaited.
 pub struct ChildProcess {
@@ -32,6 +31,12 @@ impl ChildProcess {
     /// * `future` - The future that will yield the process's result.
     pub fn from_future(
         future: impl futures::Future<Output = Result<ExecutionResult, std::io::Error>> + Send + 'static,
+    ) -> Self {
+        Self::from_execution(async move { Ok(future.await?) })
+    }
+
+    pub(crate) fn from_execution(
+        future: impl Future<Output = Result<ExecutionResult, error::Error>> + Send + 'static,
     ) -> Self {
         Self {
             exec_future: std::sync::Mutex::new(Box::pin(future)),
@@ -67,6 +72,13 @@ impl ChildProcess {
     /// Returns the process's group ID.
     pub const fn pgid(&self) -> Option<sys::process::ProcessId> {
         self.pgid
+    }
+
+    pub(crate) async fn wait_for_exit(&mut self) -> Result<ExecutionResult, error::Error> {
+        self.exec_future
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .await
     }
 
     /// Waits for the process to exit.
@@ -125,9 +137,7 @@ impl ChildProcess {
             .exec_future
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
-        checkable_future
-            .now_or_never()
-            .map(|result| result.map_err(Into::into))
+        checkable_future.now_or_never()
     }
 }
 

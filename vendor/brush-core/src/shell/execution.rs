@@ -224,7 +224,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
         // Give the shell a chance to run on-exit tasks. An `exit` there sets the shell's
         // status; a failure there doesn't change the command's outcome.
-        if let Ok(Some(status)) = self.run_exit_trap().await {
+        if let Ok(Some(status)) = self.finish_shell().await {
             result.exit_code = status.into();
         }
 
@@ -258,7 +258,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
         // Give the shell a chance to run on-exit tasks. An `exit` there sets the shell's
         // status; a failure there doesn't change the script's outcome.
-        if let Ok(Some(status)) = self.run_exit_trap().await {
+        if let Ok(Some(status)) = self.finish_shell().await {
             result.exit_code = status.into();
         }
 
