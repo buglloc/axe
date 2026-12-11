@@ -738,7 +738,7 @@ impl CreateContext<'_> {
                 self.active_directories.push(identity);
             }
             if self.options.format == Format::Gnu {
-                archive.append_dir(archive_path, source)?;
+                archive.append_dir(archive_path.join(""), source)?;
             } else {
                 append_portable(
                     archive,
@@ -834,16 +834,17 @@ fn append_portable<W: Write>(
     let mut header = tar::Header::new_ustar();
     header.set_metadata(metadata);
     let mut extensions: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
-    let path: PathBuf = archive_relative_name(path).components().collect();
+    let mut path: PathBuf = archive_relative_name(path).components().collect();
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(invalid("archive member paths must not contain '..'"));
     }
-    let path = if path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        &path
-    };
-    let path_result = header.set_path(path);
+    if path.as_os_str().is_empty() {
+        path.push(".");
+    }
+    if metadata.is_dir() {
+        path.push("");
+    }
+    let path_result = header.set_path(&path);
     if format == Format::Pax
         && (path_result.is_err() || !path.as_os_str().as_encoded_bytes().is_ascii())
     {
@@ -1281,8 +1282,6 @@ fn stored_name(stored: &[u8], id: u64) -> Cow<'_, str> {
 /// GNU-style permission string with the entry-type character, for example
 /// `drwxr-xr-x` or `-rw-r--r--`.
 fn mode_string(header: &tar::Header) -> io::Result<String> {
-    // GNU tar stores the file type bits in the mode field and lists only the
-    // permission bits.
     let mode = header.mode()? & 0o7777;
     let type_char = match header.entry_type() {
         tar::EntryType::Directory => 'd',

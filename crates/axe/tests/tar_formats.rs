@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes};
 use std::io::Read;
 use std::os::unix::ffi::OsStringExt as _;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,13 +56,17 @@ fn success(output: Output) {
     );
 }
 
+fn gnu_tar(reference_path: &OsStr) -> PathBuf {
+    std::env::split_paths(reference_path)
+        .map(|directory| directory.join("tar"))
+        .find(|candidate| candidate.is_file())
+        .expect("GNU tar in AXE_REFERENCE_PATH")
+}
+
 fn gnu_extract(root: &Path, archive: &str, destination: &str) -> PathBuf {
     let reference_path = std::env::var_os("AXE_REFERENCE_PATH")
         .expect("enter nix develop .#default to provide AXE_REFERENCE_PATH");
-    let executable = std::env::split_paths(&reference_path)
-        .map(|directory| directory.join("tar"))
-        .find(|candidate| candidate.is_file())
-        .expect("GNU tar in AXE_REFERENCE_PATH");
+    let executable = gnu_tar(&reference_path);
     let destination = root.join(destination);
     fs::create_dir(&destination).unwrap();
     success(
@@ -141,6 +145,84 @@ fn selected_format_controls_real_headers_and_default_stays_gnu() {
         }
         let output = gnu_extract(scratch.path(), "archive.tar", &format!("out-{format:?}"));
         assert_eq!(fs::read(output.join("file")).unwrap(), b"payload");
+    }
+}
+
+#[test]
+fn created_headers_store_permission_bits_and_directory_suffixes() {
+    let scratch = Scratch::new();
+    let root = scratch.path();
+    fs::create_dir(root.join("d")).unwrap();
+    fs::set_permissions(root.join("d"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::write(root.join("file"), b"payload").unwrap();
+    fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o4751)).unwrap();
+    fs::hard_link(root.join("file"), root.join("hard")).unwrap();
+    symlink("d", root.join("link")).unwrap();
+    let link_mode = fs::symlink_metadata(root.join("link")).unwrap().mode() & 0o7777;
+    let reference_path = std::env::var_os("AXE_REFERENCE_PATH")
+        .expect("enter nix develop .#default to provide AXE_REFERENCE_PATH");
+    let reference = gnu_tar(&reference_path);
+
+    for (format, dir_len) in [("gnu", 100), ("ustar", 99), ("pax", 100)] {
+        let long_dir = "d".repeat(dir_len);
+        fs::create_dir_all(root.join(&long_dir)).unwrap();
+        fs::set_permissions(root.join(&long_dir), fs::Permissions::from_mode(0o711)).unwrap();
+        let option = format!("--format={format}");
+        let args = [
+            "cf",
+            "bundle.tar",
+            &option,
+            "d",
+            "file",
+            "hard",
+            "link",
+            &long_dir,
+        ]
+        .map(OsStr::new);
+        success(axe(root, &args));
+
+        let bytes = fs::read(root.join("bundle.tar")).unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let entries = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.path_bytes().into_owned(),
+                    entry.header().mode().unwrap(),
+                    entry.header().entry_type(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                (b"d/".to_vec(), 0o750, tar::EntryType::Directory),
+                (b"file".to_vec(), 0o4751, tar::EntryType::Regular),
+                (b"hard".to_vec(), 0o4751, tar::EntryType::Link),
+                (b"link".to_vec(), link_mode, tar::EntryType::Symlink),
+                (
+                    format!("{long_dir}/").into_bytes(),
+                    0o711,
+                    tar::EntryType::Directory
+                ),
+            ],
+            "{format}"
+        );
+        let expected = format!("d/\nfile\nhard\nlink\n{long_dir}/\n");
+        let args = ["tf", "bundle.tar"];
+        let listed = axe(root, &args.map(OsStr::new));
+        assert_eq!(listed.stdout, expected.as_bytes(), "{listed:?}");
+        success(listed);
+        let listed = Command::new(&reference)
+            .args(args)
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(listed.stdout, expected.as_bytes(), "{listed:?}");
+        success(listed);
     }
 }
 
