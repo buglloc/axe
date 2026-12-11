@@ -8299,8 +8299,6 @@ dependencies = [
 [[package]]
 name = "uu_numfmt"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9aec1d53d779002fc5f8dca042091ef3831748f66555d46047bac4c2de00ed76"
 dependencies = [
  "clap",
  "fluent",

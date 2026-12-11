@@ -75,6 +75,35 @@ fn assert_success(output: Output, expected: &[u8]) {
 }
 
 #[test]
+fn numfmt_uses_implicit_padding_without_counting_input_suffix() {
+    let scratch = Scratch::new();
+    let args = ["--field=2", "--from=iec-i", "--suffix=B", "--to=si"];
+    let input = b"a 1.5KiB\nb 2MiB\nc    1.5KiB\nd    2MiB\ne\t1.5KiB\nf\t\t1.5KiB\n";
+    assert_success(
+        run(scratch.path(), "numfmt", &args, input),
+        b"a 1.6kB\nb 2.1MB\nc    1.6kB\nd  2.1MB\ne 1.6kB\nf  1.6kB\n",
+    );
+    assert_success(
+        run(
+            scratch.path(),
+            "numfmt",
+            &[args.as_slice(), &["--padding=9"]].concat(),
+            input,
+        ),
+        b"a     1.6kB\nb     2.1MB\nc     1.6kB\nd     2.1MB\ne     1.6kB\nf     1.6kB\n",
+    );
+    assert_success(
+        run(
+            scratch.path(),
+            "numfmt",
+            &["--field=2", "--from=iec-i", "--to=si"],
+            b"a 1.5Ki\nb\t1.5Ki\nc    2Mi\n",
+        ),
+        b"a  1.6k\nb  1.6k\nc   2.1M\n",
+    );
+}
+
+#[test]
 fn csplit_numeric_and_regexp_records_preserve_bytes() {
     let input = b"alpha\0beta\n\xff\x80\tend\r\nlast";
     for pattern in ["2", "/end/", "/last/-1"] {
