@@ -433,8 +433,9 @@ use procps-style headings and widths.
 `vmstat` uses memory values from `/proc/meminfo`, including reclaimable slab in
 cache, and scales swap rates to the selected unit. Its first context-switch rate
 is averaged over uptime, so it can differ from procps 4.0.7.
-`top` reports processes. It supports neither the `-H` thread view nor `-o`
-ordering. The first CPU display is cumulative; later samples use the change
+`top` reports processes. `top -b -n 1 -w 80` takes one 80-column snapshot;
+`-H` thread view and `-o` ordering are not supported. The first CPU display
+is cumulative; later samples use the change
 in CPU counters over each interval. `RES` and `%MEM` use resident memory
 from `/proc/PID/status`; `SHR` is `RssFile + RssShmem`.
 `hugetop` has an AXE interface: `-b` selects batch mode and `-n COUNT`

@@ -918,10 +918,19 @@ impl PtySession {
     }
 
     fn watch_env(args: &[&OsStr], extra: Option<(&str, &Path)>) -> Self {
+        let mut command = applet("watch");
+        command.args(args);
+        if let Some((name, path)) = extra {
+            command.env(name, path);
+        }
+        Self::spawn(command, 160)
+    }
+
+    fn spawn(mut command: Command, columns: u16) -> Self {
         let pair = openpty(
             Some(&Winsize {
                 ws_row: 24,
-                ws_col: 160,
+                ws_col: columns,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             }),
@@ -932,16 +941,11 @@ impl PtySession {
         let slave = File::from(pair.slave);
         let original = tcgetattr(&slave).unwrap();
         nonblocking(&master);
-        let mut command = applet("watch");
+        command.env("TERM", "xterm-256color");
         command
-            .args(args)
-            .env("TERM", "xterm-256color")
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave.try_clone().unwrap()));
-        if let Some((name, path)) = extra {
-            command.env(name, path);
-        }
         // SAFETY: after fork, the closure uses only async-signal-safe libc
         // session/ioctl calls and constructs errno values before exec.
         unsafe {
@@ -1426,6 +1430,105 @@ fn top_batch_columns_preserve_fitting_kib_values_and_mark_truncated_users_and_di
             .find(|line| line.starts_with("MiB Mem :"))
             .unwrap();
         assert_eq!(memory[10..18].trim(), "16384.0");
+    }
+}
+
+#[test]
+fn top_batch_width_clips_columns_and_sanitizes_command_text() {
+    let scratch = Scratch::new("top-width");
+    let target = scratch.0.join("界界界A\x1bQW");
+    symlink(AXE, &target).unwrap();
+    let mut child = OwnedChild::new(
+        Command::new(target)
+            .args(["--applet", "sleep", "--", "15"])
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.child().id().to_string();
+
+    for (options, expected) in [
+        (&["-w80"][..], "界界界A+"),
+        (&["-w", "80"], "界界界A+"),
+        (&["--width=81"], "界界界A?+"),
+        (&["--width", "85"], "界界界A?QW"),
+        (&["-w=80", "--width=85"], "界界界A?QW"),
+    ] {
+        let output = applet("top")
+            .args(["-b", "-n1", "-p", &pid])
+            .args(options)
+            .env("COLUMNS", "20")
+            .env("LINES", "3")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{options:?}: {output:?}");
+        let snapshot = text(&output);
+        assert!(snapshot.contains("MiB Swap:"), "{snapshot}");
+        let row = snapshot
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(pid.as_str()))
+            .unwrap();
+        assert_eq!(row.split_whitespace().last(), Some(expected), "{snapshot}");
+        assert!(!snapshot.contains('\x1b'), "{snapshot:?}");
+    }
+
+    let output = run("top", &["-b", "-n1", "-p", &pid, "-w40"]);
+    assert!(output.status.success(), "{output:?}");
+    let snapshot = text(&output);
+    assert!(snapshot.lines().all(|line| line.len() <= 40), "{snapshot}");
+    let header = snapshot.lines().find(|line| line.contains("PID")).unwrap();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        ["PID", "USER", "PR", "NI", "VIRT", "RES"]
+    );
+    let row = snapshot
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(pid.as_str()))
+        .unwrap();
+    assert_eq!(row.split_whitespace().count(), 6, "{snapshot}");
+}
+
+#[test]
+fn top_batch_width_without_number_uses_environment_and_rejects_bad_values() {
+    let pid = std::process::id().to_string();
+    let output = applet("top")
+        .args(["-b", "-n1", "-p", &pid, "--width"])
+        .env("COLUMNS", "40")
+        .env("LINES", "4")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let snapshot = text(&output);
+    let lines: Vec<_> = snapshot.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 3, "{snapshot}");
+    assert!(lines[0].starts_with("top - ") && lines[0].len() == 40);
+    assert!(lines[1].contains("PID") && !lines[1].contains("SHR"));
+    assert_eq!(lines[2].split_whitespace().next(), Some(pid.as_str()));
+
+    for value in ["2", "513", "80oops", ""] {
+        let output = run(
+            "top",
+            &["-b", "-n1", "-p", &pid, &format!("--width={value}")],
+        );
+        assert_eq!(output.status.code(), Some(1), "{value:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
+#[test]
+fn top_interactive_width_cannot_exceed_terminal_columns() {
+    let pid = std::process::id().to_string();
+    for (terminal, request, expected) in [(96, "35", 35), (45, "96", 45)] {
+        let mut command = applet("top");
+        command.args(["-n1", "-d0.1", "-p", &pid, "--width", request]);
+        let mut session = PtySession::spawn(command, terminal);
+        assert!(session.child.wait_bounded().success());
+        drain(&mut session.master, &mut session.bytes);
+        let snapshot = String::from_utf8_lossy(&session.bytes);
+        let border = snapshot
+            .split(|c| c != '─')
+            .map(|line| line.chars().count())
+            .max();
+        assert_eq!(border, Some(expected), "{snapshot:?}");
     }
 }
 

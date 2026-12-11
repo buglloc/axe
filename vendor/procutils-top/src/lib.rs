@@ -9,7 +9,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
 };
-use std::{borrow::Cow, collections::HashMap, io::Write as _, process::ExitCode, time::Duration};
+use std::{
+    borrow::Cow, collections::HashMap, fmt, fmt::Write as _, io, process::ExitCode, time::Duration,
+};
+
+const MAX_COLUMNS: u16 = 512;
 
 pub const MAN: ManContent = ManContent {
     description: Some(include_str!("../man/description.man")),
@@ -41,6 +45,11 @@ pub struct Args {
     #[arg(short, long)]
     batch: bool,
 
+    /// Limit display width to COLUMNS (3–512). With no number, use COLUMNS and LINES
+    /// from the environment, defaulting to 512 columns in batch mode.
+    #[arg(short, long, num_args = 0..=1, value_name = "COLUMNS", value_parser = parse_columns, overrides_with = "width")]
+    width: Option<Option<u16>>,
+
     /// Monitor only these PIDs (comma-separated).
     #[arg(short, long, value_delimiter = ',')]
     pid: Option<Vec<i32>>,
@@ -52,6 +61,67 @@ pub struct Args {
     /// Start with per-CPU display.
     #[arg(short = '1')]
     per_cpu: bool,
+}
+
+fn parse_columns(value: &str) -> Result<u16, &'static str> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let (radix, digits) =
+        if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+            (16, hex)
+        } else if value.starts_with('0') {
+            (8, value)
+        } else {
+            (10, value)
+        };
+    if digits.starts_with('+') {
+        return Err("expected a width from 3 to 512");
+    }
+    u16::from_str_radix(digits, radix)
+        .ok()
+        .filter(|width| (3..=MAX_COLUMNS).contains(width))
+        .ok_or("expected a width from 3 to 512")
+}
+
+struct DisplayLimit {
+    columns: u16,
+    lines: Option<usize>,
+}
+
+impl DisplayLimit {
+    fn new(args: &Args) -> Self {
+        let env_size = |name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|&value| value > 0)
+        };
+        let env_columns = || env_size("COLUMNS").map(|w| w.min(MAX_COLUMNS.into()) as u16);
+        match args.width {
+            Some(Some(columns)) => Self {
+                columns,
+                lines: None,
+            },
+            Some(None) => Self {
+                columns: env_columns().unwrap_or(MAX_COLUMNS),
+                lines: env_size("LINES"),
+            },
+            None => Self {
+                columns: if args.batch {
+                    crossterm::terminal::window_size()
+                        .ok()
+                        .map(|size| size.columns)
+                        .filter(|&width| width > 0)
+                        .or_else(env_columns)
+                        .unwrap_or(80)
+                        .min(MAX_COLUMNS)
+                } else {
+                    MAX_COLUMNS
+                },
+                lines: None,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,6 +146,16 @@ struct ProcessInfo {
     time_ticks: u64,
     command: String,
     cmdline: String,
+}
+
+impl ProcessInfo {
+    fn display_command(&self, full: bool) -> Cow<'_, str> {
+        sanitize_text(if full && !self.cmdline.is_empty() {
+            &self.cmdline
+        } else {
+            &self.command
+        })
+    }
 }
 
 use procutils_common::{fmt::format_kb, uid::UidCache, utmp};
@@ -115,17 +195,58 @@ fn format_task_kb(kb: u64, width: usize) -> String {
     "?".into()
 }
 
-fn format_user(user: &str, width: usize) -> Cow<'_, str> {
-    if width == 0 {
-        return Cow::Borrowed("");
-    }
-    let mut chars = user.char_indices();
-    let marker = chars.nth(width - 1).map(|(offset, _)| offset);
-    if chars.next().is_none() {
-        Cow::Borrowed(user)
+fn sanitize_text(text: &str) -> Cow<'_, str> {
+    if text.contains(char::is_control) {
+        Cow::Owned(text.replace(char::is_control, "?"))
     } else {
-        Cow::Owned(format!("{}+", &user[..marker.unwrap()]))
+        Cow::Borrowed(text)
     }
+}
+
+fn text_prefix(text: &str, columns: usize) -> &str {
+    if columns == 0 {
+        return "";
+    }
+    if text.is_ascii() {
+        return &text[..text.len().min(columns)];
+    }
+
+    let span = Span::raw(text);
+    // Process fields are sanitized before measuring, so no graphemes are skipped.
+    let mut remaining = columns;
+    let mut end = 0;
+    for cell in span.styled_graphemes(Style::default()) {
+        let Some(left) = remaining.checked_sub(Span::raw(cell.symbol).width()) else {
+            break;
+        };
+        remaining = left;
+        end += cell.symbol.len();
+    }
+    &text[..end]
+}
+
+fn marked_prefix(text: &str, width: usize) -> (&str, &str) {
+    let prefix = text_prefix(text, width);
+    if prefix.len() == text.len() || width == 0 {
+        (prefix, "")
+    } else {
+        (text_prefix(prefix, width - 1), "+")
+    }
+}
+
+fn format_user(user: &str, width: usize) -> impl fmt::Display + '_ {
+    struct User<'a>(&'a str, usize);
+
+    impl fmt::Display for User<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let user = sanitize_text(self.0);
+            let (prefix, marker) = marked_prefix(&user, self.1);
+            let padding = self.1.saturating_sub(Span::raw(prefix).width() + marker.len());
+            write!(f, "{prefix}{marker}{:padding$}", "")
+        }
+    }
+
+    User(user, width)
 }
 
 fn format_uptime(secs: f64) -> String {
@@ -556,8 +677,12 @@ impl App {
         cpu_lines + 5
     }
 
-    fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
+    fn draw(&mut self, frame: &mut Frame, limit: &DisplayLimit) {
+        let mut area = frame.area();
+        area.width = area.width.min(limit.columns);
+        if let Some(lines) = limit.lines {
+            area.height = usize::from(area.height).min(lines) as u16;
+        }
         let summary_h = self.summary_height();
 
         let chunks =
@@ -692,14 +817,7 @@ impl App {
             .processes
             .iter()
             .map(|p| {
-                let cmd = if p.cmdline.is_empty() {
-                    // Kernel thread — only comm is available
-                    &p.command
-                } else if self.show_full_cmd {
-                    &p.cmdline
-                } else {
-                    &p.command
-                };
+                let cmd = p.display_command(self.show_full_cmd);
 
                 let state_color = match p.state {
                     'R' => Color::Green,
@@ -710,7 +828,7 @@ impl App {
 
                 Row::new(vec![
                     Cell::from(format!("{:>5}", p.pid)),
-                    Cell::from(format!("{:<8}", format_user(&p.user, 8))),
+                    Cell::from(format_user(&p.user, 8).to_string()),
                     Cell::from(format!(
                         "{:>3}",
                         if p.priority < -99 {
@@ -727,7 +845,7 @@ impl App {
                     Cell::from(format!("{:>5.1}", p.cpu_pct)),
                     Cell::from(format!("{:>5.1}", p.mem_pct)),
                     Cell::from(format!("{:>9}", format_time_plus(p.time_ticks, self.tps))),
-                    Cell::from(cmd.to_string()),
+                    Cell::from(cmd),
                 ])
             })
             .collect();
@@ -958,98 +1076,165 @@ fn parse_tzif_v2(data: &[u8], header_start: usize) -> Option<i64> {
     Some(utoff as i64)
 }
 
-fn print_batch_summary(app: &App) {
-    let now = chrono_free_time();
-    let users = count_users();
+const BATCH_HEADERS: [&str; 12] = [
+    "    PID", "USER    ", " PR", " NI", "   VIRT", "   RES", "   SHR", "S", " %CPU", " %MEM",
+    "    TIME+", "COMMAND",
+];
 
-    println!(
-        "top - {} {}, {:>2} user{},  load average: {:.2}, {:.2}, {:.2}",
-        now,
-        format_uptime(app.uptime_secs),
-        users,
-        if users == 1 { "" } else { "s" },
-        app.load_avg[0],
-        app.load_avg[1],
-        app.load_avg[2],
-    );
-
-    println!(
-        "Tasks: {} total, {} running, {} sleep, {} d-sleep, {} stopped, {} zombie",
-        app.task_total,
-        app.task_running,
-        app.task_sleeping,
-        app.task_disk_sleep,
-        app.task_stopped,
-        app.task_zombie,
-    );
-
-    for (i, d) in app.cpu_deltas.iter().enumerate() {
-        let label = if i == 0 && !app.show_per_cpu {
-            "%Cpu(s):".to_string()
-        } else if i == 0 && app.show_per_cpu {
-            continue;
-        } else {
-            format!("%Cpu{:>2}:", i - 1)
-        };
-        println!(
-            "{label} {:4.1} us, {:4.1} sy, {:4.1} ni, {:4.1} id, {:4.1} wa, {:4.1} hi, {:4.1} si, {:4.1} st ",
-            d.user, d.system, d.nice, d.idle, d.iowait, d.irq, d.softirq, d.steal,
-        );
-    }
-
-    let mib = |kb: u64| kb as f64 / 1024.0;
-    println!(
-        "MiB Mem : {:8.1} total, {:8.1} free, {:8.1} used, {:8.1} buff/cache     ",
-        mib(app.mem_total_kb),
-        mib(app.mem_free_kb),
-        mib(app.mem_used_kb),
-        mib(app.mem_bufcache_kb),
-    );
-    println!(
-        "MiB Swap: {:8.1} total, {:8.1} free, {:8.1} used. {:8.1} avail Mem ",
-        mib(app.swap_total_kb),
-        mib(app.swap_free_kb),
-        mib(app.swap_used_kb),
-        mib(app.mem_avail_kb),
-    );
-    println!();
-
-    println!("    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND",);
-
-    for p in &app.processes {
-        let pr = if p.priority < -99 {
-            "rt".to_string()
-        } else {
-            p.priority.to_string()
-        };
-        println!(
-            "{:>7} {:<8} {:>3} {:>3} {:>7} {:>6} {:>6} {} {:>5.1} {:>5.1} {:>9} {}",
-            p.pid,
-            format_user(&p.user, 8),
-            pr,
-            p.nice,
-            format_task_kb(p.virt_kb, 7),
-            format_task_kb(p.res_kb, 6),
-            format_task_kb(p.shr_kb, 6),
-            p.state,
-            p.cpu_pct,
-            p.mem_pct,
-            format_time_plus(p.time_ticks, app.tps),
-            if p.cmdline.is_empty() {
-                &p.command
-            } else if app.show_full_cmd {
-                &p.cmdline
-            } else {
-                &p.command
-            },
-        );
-    }
-
-    println!();
+struct BatchOutput<W> {
+    writer: W,
+    limit: DisplayLimit,
+    line: String,
 }
 
-fn run_batch(args: &Args) -> ExitCode {
+impl<W: io::Write> BatchOutput<W> {
+    fn summary_line(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
+        self.line.clear();
+        self.line.write_fmt(args).expect("writing to a String");
+        writeln!(
+            self.writer,
+            "{}",
+            text_prefix(&self.line, self.limit.columns.into())
+        )
+    }
+
+    fn summary(&mut self, app: &App, height: usize) -> io::Result<usize> {
+        let now = chrono_free_time();
+        let users = count_users();
+        self.summary_line(format_args!(
+            "top - {now} {}, {users:>2} user{},  load average: {:.2}, {:.2}, {:.2}",
+            format_uptime(app.uptime_secs),
+            if users == 1 { "" } else { "s" },
+            app.load_avg[0],
+            app.load_avg[1],
+            app.load_avg[2],
+        ))?;
+
+        let mut lines = 1;
+        if height >= 5 {
+            self.summary_line(format_args!(
+                "Tasks: {} total, {} running, {} sleep, {} d-sleep, {} stopped, {} zombie",
+                app.task_total,
+                app.task_running,
+                app.task_sleeping,
+                app.task_disk_sleep,
+                app.task_stopped,
+                app.task_zombie,
+            ))?;
+            lines += 1;
+
+            let cpus = app.cpu_deltas.iter().enumerate();
+            for (i, d) in cpus.skip(usize::from(app.show_per_cpu)).take(height - 4) {
+                let per_cpu_label;
+                let label = if app.show_per_cpu {
+                    per_cpu_label = format!("%Cpu{:>2}:", i - 1);
+                    &per_cpu_label
+                } else {
+                    "%Cpu(s):"
+                };
+                self.summary_line(format_args!(
+                    "{label} {:4.1} us, {:4.1} sy, {:4.1} ni, {:4.1} id, {:4.1} wa, {:4.1} hi, {:4.1} si, {:4.1} st ",
+                    d.user, d.system, d.nice, d.idle, d.iowait, d.irq, d.softirq, d.steal,
+                ))?;
+                lines += 1;
+            }
+        }
+
+        if height - lines >= 4 {
+            let mib = |kb: u64| kb as f64 / 1024.0;
+            self.summary_line(format_args!(
+                "MiB Mem : {:8.1} total, {:8.1} free, {:8.1} used, {:8.1} buff/cache     ",
+                mib(app.mem_total_kb),
+                mib(app.mem_free_kb),
+                mib(app.mem_used_kb),
+                mib(app.mem_bufcache_kb),
+            ))?;
+            self.summary_line(format_args!(
+                "MiB Swap: {:8.1} total, {:8.1} free, {:8.1} used. {:8.1} avail Mem ",
+                mib(app.swap_total_kb),
+                mib(app.swap_free_kb),
+                mib(app.swap_used_kb),
+                mib(app.mem_avail_kb),
+            ))?;
+            lines += 2;
+        }
+        Ok(lines)
+    }
+
+    fn snapshot(&mut self, app: &App) -> io::Result<()> {
+        let height = self.limit.lines.unwrap_or(usize::MAX).max(3);
+        let summary_lines = self.summary(app, height)?;
+        let columns = usize::from(self.limit.columns);
+        let mut remaining = columns;
+        // Each task column, including the last, needs room for its separator.
+        let count = BATCH_HEADERS
+            .iter()
+            .take_while(|label| {
+                if label.len() >= remaining {
+                    return false;
+                }
+                remaining -= label.len() + 1;
+                true
+            })
+            .count();
+
+        self.line.clear();
+        for (i, label) in BATCH_HEADERS[..count].iter().enumerate() {
+            if i != 0 {
+                self.line.push(' ');
+            }
+            self.line.push_str(label);
+        }
+        writeln!(self.writer, "\n{}", self.line.trim_end())?;
+
+        for p in app.processes.iter().take(height - summary_lines - 2) {
+            self.line.clear();
+            for i in 0..count {
+                if i != 0 {
+                    self.line.push(' ');
+                }
+                let field = match i {
+                    0 => write!(self.line, "{:>7}", p.pid),
+                    1 => write!(self.line, "{}", format_user(&p.user, 8)),
+                    2 if p.priority < -99 => write!(self.line, " rt"),
+                    2 => write!(self.line, "{:>3}", p.priority),
+                    3 => write!(self.line, "{:>3}", p.nice),
+                    4 => write!(self.line, "{:>7}", format_task_kb(p.virt_kb, 7)),
+                    5 => write!(self.line, "{:>6}", format_task_kb(p.res_kb, 6)),
+                    6 => write!(self.line, "{:>6}", format_task_kb(p.shr_kb, 6)),
+                    7 => write!(self.line, "{}", p.state),
+                    8 => write!(self.line, "{:>5.1}", p.cpu_pct),
+                    9 => write!(self.line, "{:>5.1}", p.mem_pct),
+                    10 => write!(self.line, "{:>9}", format_time_plus(p.time_ticks, app.tps)),
+                    11 => {
+                        let width =
+                            (columns - 1).saturating_sub(Span::raw(self.line.as_str()).width());
+                        let cmd = p.display_command(app.show_full_cmd);
+                        let (prefix, marker) = marked_prefix(&cmd, width);
+                        write!(self.line, "{prefix}{marker}")
+                    }
+                    _ => unreachable!(),
+                };
+                field.expect("writing to a String");
+            }
+            writeln!(
+                self.writer,
+                "{}",
+                text_prefix(self.line.trim_end_matches(' '), columns - 1)
+            )?;
+        }
+        writeln!(self.writer)?;
+        self.writer.flush()
+    }
+}
+
+fn run_batch(args: &Args) -> io::Result<()> {
     let mut app = App::new(args);
+    let mut output = BatchOutput {
+        writer: io::stdout().lock(),
+        limit: DisplayLimit::new(args),
+        line: String::new(),
+    };
     let mut iteration = 0u64;
 
     loop {
@@ -1064,18 +1249,23 @@ fn run_batch(args: &Args) -> ExitCode {
         }
 
         app.refresh();
-        print_batch_summary(&app);
-        let _ = std::io::stdout().flush();
+        output.snapshot(&app)?;
 
         iteration += 1;
     }
 
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 pub fn run(args: Args) -> ExitCode {
     if args.batch {
-        return run_batch(&args);
+        return match run_batch(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("top: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture).ok();
@@ -1104,6 +1294,7 @@ pub fn run(args: Args) -> ExitCode {
 
 fn run_app(terminal: &mut DefaultTerminal, args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new(args);
+    let limit = DisplayLimit::new(args);
     let mut iteration = 0u64;
     let mut needs_refresh = true;
 
@@ -1120,7 +1311,7 @@ fn run_app(terminal: &mut DefaultTerminal, args: &Args) -> Result<(), Box<dyn st
             needs_refresh = false;
         }
 
-        terminal.draw(|frame| app.draw(frame))?;
+        terminal.draw(|frame| app.draw(frame, &limit))?;
 
         if event::poll(app.delay)? {
             // Drain all pending events before redrawing, so queued

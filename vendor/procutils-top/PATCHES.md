@@ -10,6 +10,8 @@ Source: the `procutils-top` 0.2.0 crate from crates.io, upstream revision
   including the `d-sleep` category.
 - Format memory quantities with procps's width-dependent units and truncate
   user names with a `+` marker at the display boundary.
+- Apply procps-style `-w`/`--width` limits to batch and terminal output,
+  measuring process text in display columns and neutralizing control characters.
 - Keep a standalone manifest without the upstream workspace test harness and
   package metadata; AXE owns dependency resolution.
 
