@@ -44,7 +44,7 @@ impl Format {
         match self {
             Self::Gzip => "[-cdfkltqvr] [-1..-9] [--best|--fast] [-S SUF] [FILE ...]",
             Self::Bzip2 => "[-cdfktqv] [-1..-9] [FILE ...]",
-            Self::Xz => "[-cdfkltqvr] [-T THREADS] [-S SUF] [-1..-9] [FILE ...]",
+            Self::Xz => "[-cdfkltqvr] [-T THREADS] [-S SUF] [-0..-9] [FILE ...]",
             Self::Zstd => {
                 "[-cdfkltqv] [-o FILE] [-T THREADS] [-1..-19] [--ultra -20..-22] [--fast[=N]] [--rm] [FILE ...]"
             }
@@ -375,7 +375,7 @@ impl Options {
             (Format::Zstd, 'q') => self.set_quiet(),
             (Format::Zstd, 'v') => self.set_verbose(),
             (Format::Xz | Format::Zstd, 'l') => self.list = true,
-            (Format::Gzip | Format::Bzip2 | Format::Xz, '1'..='9') => {
+            (Format::Xz, '0'..='9') | (Format::Gzip | Format::Bzip2, '1'..='9') => {
                 self.level = flag.to_digit(10).expect("digit") as i32;
             }
             _ => return Err(invalid(format!("unsupported option -{flag}"))),

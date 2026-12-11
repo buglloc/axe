@@ -332,6 +332,34 @@ fn recursive_codec_operations_keep_successful_results_after_traversal_errors() {
 }
 
 #[test]
+fn xz_zero_preset_controls_lzma2_dictionary_size() {
+    let scratch = Scratch::new("xz-preset");
+    for (args, dictionary_property) in [
+        (&["-c0"][..], 12),
+        (&["-c01"][..], 16),
+        (&["-c10"][..], 12),
+        (&["-c0", "-T2"][..], 12),
+    ] {
+        let output = run(scratch.path(), "xz", args, PAYLOAD);
+        success(&output);
+        assert_eq!(decode("xz", &output.stdout), PAYLOAD);
+
+        // After the 12-byte stream header, the block flags determine which
+        // optional variable-length sizes come before the filter descriptor.
+        let flags = output.stdout[13];
+        let mut filter = &output.stdout[14..];
+        for size_flag in [0x40, 0x80] {
+            if flags & size_flag != 0 {
+                let end = filter.iter().position(|byte| byte & 0x80 == 0).unwrap();
+                filter = &filter[end + 1..];
+            }
+        }
+        assert_eq!(flags & 3, 0, "{args:?}");
+        assert_eq!(&filter[..3], &[0x21, 1, dictionary_property], "{args:?}");
+    }
+}
+
+#[test]
 fn xz_custom_suffix_is_applied_to_file_lifecycle() {
     let scratch = Scratch::new("xz-suffix");
     fs::write(scratch.path().join("payload"), PAYLOAD).unwrap();
