@@ -55,6 +55,13 @@ still resolve without it. See [Runtime survivability](runtime-survivability.md)
 for child execution and what happens if the executable is removed, and
 [AXE Store](store.md) for Store storage and delivery.
 
+When `axe SCRIPT` cannot open the script, it exits with status 127 if the
+file is missing and 126 for other open failures, such as a directory or a permission error.
+Shell arguments must be UTF-8; an invalid argument exits with status 2
+before the script runs. On Unix, inherited environment entries with a
+non-UTF-8 name or value are omitted from the shell environment. Direct
+applet invocations receive the original argument bytes.
+
 ## Interactive prompt
 
 The default `PS1` is `\n[axe] \u@\H:\w\n\$ `: a blank line separating the

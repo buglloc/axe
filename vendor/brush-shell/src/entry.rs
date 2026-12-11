@@ -157,8 +157,7 @@ pub fn run(default_prompt: Option<&str>) {
     run_with_default_args(default_prompt, &[]);
 }
 
-/// Main entry point with startup defaults that are prepended when the user did
-/// not supply the same argument.
+/// Main entry point with host-supplied options prepended to the user's arguments.
 pub fn run_with_default_args(default_prompt: Option<&str>, default_args: &[&str]) {
     //
     // Install the bundled-command registry so it's available both for
@@ -186,8 +185,10 @@ pub fn run_with_default_args(default_prompt: Option<&str>, default_args: &[&str]
     // Answer a request from a generated completion script (`brush __complete_word__ ...`)
     // before parsing: it isn't part of the shell's command line.
     //
-    let completion_args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some(answer) = CommandLineArgs::completion_request(&completion_args) {
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next();
+    let user_args: Vec<_> = raw_args.collect();
+    if let Some(answer) = CommandLineArgs::completion_request(&user_args) {
         let _ = write!(std::io::stdout(), "{answer}");
         std::process::exit(0);
     }
@@ -195,20 +196,17 @@ pub fn run_with_default_args(default_prompt: Option<&str>, default_args: &[&str]
     //
     // Parse args.
     //
-    let args: Vec<_> = std::env::args().collect();
-    let args = if default_args.is_empty() {
-        args
-    } else {
-        let mut effective_args = Vec::with_capacity(args.len() + default_args.len());
-        effective_args.extend(args.first().cloned());
-        for default_arg in default_args {
-            if !args.iter().skip(1).any(|arg| arg == default_arg) {
-                effective_args.push((*default_arg).to_owned());
-            }
-        }
-        effective_args.extend(args.into_iter().skip(1));
-        effective_args
-    };
+    let args: Vec<_> = argv0
+        .into_iter()
+        .chain(default_args.iter().map(std::ffi::OsString::from))
+        .chain(user_args)
+        .map(|arg| {
+            arg.into_string().unwrap_or_else(|_| {
+                eprintln!("brush: shell arguments must be valid UTF-8");
+                std::process::exit(2);
+            })
+        })
+        .collect();
 
     let parsed_args = match CommandLineArgs::parse_shell_args(args.iter().cloned()) {
         Ok(parsed_args) => parsed_args,
@@ -434,16 +432,27 @@ async fn run_in_shell(
             .run_interactively()
             .await?;
 
-    // Otherwise a script path was given; run it. As with -c, its status is returned below.
+    // A named script that cannot be opened is an invocation failure, not a
+    // failed `source` builtin inside a running shell.
     } else {
-        let _ = shell_ref
-            .lock()
-            .await
+        let mut shell = shell_ref.lock().await;
+        if let Err(err) = shell
             .run_script(
                 Path::new(&args.script_args[0]),
                 args.script_args.iter().skip(1),
             )
-            .await?;
+            .await
+        {
+            let brush_core::ErrorKind::FailedSourcingFile(path, cause) = err.kind() else {
+                return Err(err.into());
+            };
+            let _ = writeln!(shell.stderr(), "{}: {cause}", path.display());
+            return Ok(if cause.kind() == std::io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
     }
 
     // Make sure to return the last result observed in the shell.

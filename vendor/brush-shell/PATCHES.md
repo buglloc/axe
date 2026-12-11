@@ -16,8 +16,11 @@ source at that revision.
   observation for `doctor`, and `set_child_sigpipe_ignored`.
 - `entry::run(default_prompt)`: sets the embedding shell's interactive `PS1`
   unless one is inherited (an inherited empty `PS1` is kept).
-- `entry::run_with_default_args` lets an embedding executable prepend missing
-  startup policy flags before user arguments.
+- `entry::run_with_default_args` prepends host startup options independently
+  of script operands. Shell mode rejects non-UTF-8 arguments with status 2;
+  applet dispatch receives the original OS strings.
+- A named script that cannot be opened reports the I/O error and exits 127
+  for a missing file, 126 for other open failures.
 - Tokio runtime per input backend: Minimal and Vt use a current-thread runtime
   so the non-interactive shell starts when thread creation is denied;
   Basic and Reedline keep a two-worker multi-thread runtime because

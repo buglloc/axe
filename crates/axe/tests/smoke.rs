@@ -124,8 +124,8 @@ fn shell_skips_user_rc_files() {
     let output = run_with_input(
         offline_axe(&scratch)
             .env("TERM", "dumb")
-            .args(["--no-config", "-i"]),
-        b"printf 'rc=<%s>\\n' \"${AXE_RC_GUARD-unset}\"; exit\n",
+            .args(["--no-config", "-is", "--", "--norc"]),
+        b"printf 'rc=<%s> arg=<%s>\\n' \"${AXE_RC_GUARD-unset}\" \"$1\"; exit\n",
     );
 
     assert!(
@@ -134,10 +134,66 @@ fn shell_skips_user_rc_files() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("rc=<unset>"),
+        String::from_utf8_lossy(&output.stdout).contains("rc=<unset> arg=<--norc>"),
         "stdout: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn shell_script_open_errors_have_distinct_statuses() {
+    let scratch = Scratch::new("script-open");
+    for (script, status) in [("./missing", 127), ("./", 126)] {
+        let output = offline_axe(&scratch)
+            .env("AXE_STORE_MODE", "off")
+            .current_dir(scratch.path())
+            .args(["--no-config", script])
+            .output()
+            .expect("invoke script");
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(script));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_handles_non_utf8_at_startup_without_rewriting_bytes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let scratch = Scratch::new("shell-bytes");
+    let bytes = OsStr::from_bytes(b"bad\xff");
+    let output = offline_axe(&scratch)
+        .env("AXE_STORE_MODE", "off")
+        .args(["-c", "echo should-not-run", "name"])
+        .arg(bytes)
+        .output()
+        .expect("pass non-UTF-8 argument");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("UTF-8"));
+
+    let output = offline_axe(&scratch)
+        .env("AXE_STORE_MODE", "off")
+        .args(["--applet", "printf", "%s"])
+        .arg(bytes)
+        .output()
+        .expect("pass non-UTF-8 argument directly to an applet");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, bytes.as_bytes());
+
+    let output = offline_axe(&scratch)
+        .env("AXE_STORE_MODE", "off")
+        .env(bytes, "ignored")
+        .env("BAD_VALUE", bytes)
+        .env("GOOD_VALUE", "intact")
+        .args([
+            "-c",
+            "printf '%s:%s' \"${BAD_VALUE-unset}\" \"$GOOD_VALUE\"",
+        ])
+        .output()
+        .expect("inherit environment");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"unset:intact");
 }
 
 #[test]
