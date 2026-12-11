@@ -491,6 +491,38 @@ fn named_and_positional_arguments_are_available_in_args() {
 }
 
 #[test]
+fn tsv_formats_flat_rows_and_escapes_special_bytes() {
+    let scratch = Scratch::new("tsv");
+    expect_output(
+        run(
+            &scratch,
+            &["-r", ".[] | @tsv"],
+            r#"[[],[1,2],[null,true,false,1.00,"é\t\r\n\\\u0000\"","end",null]]"#.as_bytes(),
+        ),
+        0,
+        "\n1\t2\n\ttrue\tfalse\t1.00\té\\t\\r\\n\\\\\\0\"\tend\t\n".as_bytes(),
+    );
+    expect_output(
+        run(&scratch, &["-nr", r#"[1,2] | @tsv "row: \(.)""#], b""),
+        0,
+        b"row: 1\t2\n",
+    );
+    expect_output(
+        run(&scratch, &["-nr", "[null,[1]] | try @tsv catch ."], b""),
+        0,
+        b"array ([1]) is not valid in a csv row\n",
+    );
+    let output = run(&scratch, &["-n", "{} | @tsv"], b"");
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("object ({}) cannot be tsv-formatted, only array"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn filter_files_and_ascii_output_follow_the_normal_jq_contract() {
     let scratch = Scratch::new("file-ascii");
     let filter_path = OsString::from_vec(b"filter-\xff.jq".to_vec());

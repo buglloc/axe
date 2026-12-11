@@ -484,6 +484,7 @@ fn jq_funs() -> impl Iterator<Item = jaq_core::native::Fun<JqKind>> {
                     json_text(&cv.1)
                 })
             })),
+            native(("@tsv", v(0), |cv| bome(tsv_row(&cv.1)))),
             native(("stderr_empty", v(0), |cv| match write_stderr(&cv.1) {
                 Ok(()) => Box::new(std::iter::empty()),
                 Err(error) => bome(Err(json::Error::str(error))),
@@ -1030,6 +1031,61 @@ fn json_text(value: &Val) -> Result<Val, json::Error> {
     Ok(Val::utf8_str(bytes))
 }
 
+fn tsv_row(value: &Val) -> Result<Val, json::Error> {
+    let Val::Arr(fields) = value else {
+        let kind = match value {
+            Val::Null => "null",
+            Val::Bool(_) => "boolean",
+            Val::Num(_) => "number",
+            Val::BStr(_) | Val::TStr(_) => "string",
+            Val::Obj(_) => "object",
+            Val::Arr(_) => unreachable!(),
+        };
+        return Err(json::Error::str(format_args!(
+            "{kind} ({value}) cannot be tsv-formatted, only array"
+        )));
+    };
+
+    let mut row = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 {
+            row.push(b'\t');
+        }
+        match field {
+            Val::Null => {}
+            Val::Bool(flag) => row.extend_from_slice(if *flag { b"true" } else { b"false" }),
+            Val::Num(Num::Float(number)) if number.is_nan() => {}
+            Val::Num(number) => write_number(&mut row, number).map_err(json::Error::str)?,
+            Val::TStr(text) => {
+                for &byte in text.iter() {
+                    row.extend_from_slice(match byte {
+                        b'\\' => b"\\\\",
+                        b'\t' => b"\\t",
+                        b'\r' => b"\\r",
+                        b'\n' => b"\\n",
+                        b'\0' => b"\\0",
+                        _ => {
+                            row.push(byte);
+                            continue;
+                        }
+                    });
+                }
+            }
+            Val::Arr(_) | Val::Obj(_) | Val::BStr(_) => {
+                let kind = match field {
+                    Val::Arr(_) => "array",
+                    Val::Obj(_) => "object",
+                    _ => "string",
+                };
+                return Err(json::Error::str(format_args!(
+                    "{kind} ({field}) is not valid in a csv row"
+                )));
+            }
+        }
+    }
+    Ok(Val::utf8_str(row))
+}
+
 fn validate_json(value: &Val) -> Result<(), RunError> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
@@ -1060,23 +1116,23 @@ enum WriteFrame<'a> {
     Object(&'a json::Map, Option<Vec<usize>>, usize, usize),
 }
 
-fn write_number(output: &mut dyn Write, number: &Num) -> Result<(), RunError> {
-    if let Num::Float(number) = number {
-        if *number == 0.0 && number.is_sign_negative() {
-            output.write_all(b"-0").map_err(RunError::Io)?;
-        } else {
-            write!(output, "{number}").map_err(RunError::Io)?;
+fn write_number(output: &mut dyn Write, number: &Num) -> io::Result<()> {
+    match number {
+        Num::Float(number) if number.is_nan() => output.write_all(b"null"),
+        Num::Float(number) if number.is_infinite() => {
+            output.write_all(if number.is_sign_negative() {
+                b"-1.7976931348623157e+308"
+            } else {
+                b"1.7976931348623157e+308"
+            })
         }
-        return Ok(());
+        Num::Float(number) if *number == 0.0 && number.is_sign_negative() => {
+            output.write_all(b"-0")
+        }
+        Num::Dec(number) => output.write_all(format_decimal(number).as_bytes()),
+        Num::Float(number) => write!(output, "{number}"),
+        number => write!(output, "{number}"),
     }
-    if let Num::Dec(number) = number {
-        output
-            .write_all(format_decimal(number).as_bytes())
-            .map_err(RunError::Io)?;
-    } else {
-        write!(output, "{number}").map_err(RunError::Io)?;
-    }
-    Ok(())
 }
 
 fn format_decimal(number: &str) -> String {
@@ -1169,19 +1225,7 @@ fn write_json(
                 Val::Bool(value) => output
                     .write_all(if *value { b"true" } else { b"false" })
                     .map_err(RunError::Io)?,
-                Val::Num(Num::Float(number)) if number.is_nan() => {
-                    output.write_all(b"null").map_err(RunError::Io)?;
-                }
-                Val::Num(Num::Float(number)) if number.is_infinite() => {
-                    output
-                        .write_all(if number.is_sign_negative() {
-                            b"-1.7976931348623157e+308"
-                        } else {
-                            b"1.7976931348623157e+308"
-                        })
-                        .map_err(RunError::Io)?;
-                }
-                Val::Num(number) => write_number(output, number)?,
+                Val::Num(number) => write_number(output, number).map_err(RunError::Io)?,
                 Val::TStr(text) => {
                     write_string(output, text, options.ascii).map_err(RunError::Io)?
                 }
