@@ -1,12 +1,12 @@
-use itertools::Itertools;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use brush_core::{ErrorKind, builtins, env, error, variables};
+use brush_core::{ErrorKind, ExecutionContext, builtins, env, error, expansion, variables};
 
+use brush_core::sys::poll::InputReadiness;
 use std::io::{Read, Write};
 use utf8_chars::BufReadCharsExt;
-use brush_core::sys::poll::InputReadiness;
 
 /// Exit code returned when `read` times out.
 /// This is 128 + SIGALRM (14) = 142, matching bash behavior.
@@ -86,7 +86,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
 
     async fn execute(
         self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if self.use_readline {
             return error::unimp("read -e");
@@ -122,188 +122,212 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
             .try_fd(fd_num)
             .ok_or_else(|| ErrorKind::BadFileDescriptor(fd_num))?;
 
-        // Retrieve effective value of IFS for splitting.
-        // We convert to owned String to release the borrow before the mutable borrow
-        // needed for variable assignment.
-        let ifs = context.shell.ifs().into_owned();
+        if timeout == Some(Duration::ZERO) {
+            return Ok(
+                if brush_core::sys::poll::poll_for_input(&input_stream, Duration::ZERO)
+                    .unwrap_or(false)
+                {
+                    brush_core::ExecutionResult::success()
+                } else {
+                    brush_core::ExecutionResult::general_error()
+                },
+            );
+        }
 
-        // Perform the read operation (potentially with timeout).
-        let read_result = self
+        let (line, result) = match self
             .read_line(input_stream, context.stderr(), timeout)
-            .await?;
-
-        // Determine whether to skip IFS splitting (for -N option).
-        let skip_ifs_splitting = self.return_after_n_chars_no_delimiter.is_some();
-
-        // Extract the input line and determine exit code based on result.
-        let (input_line, result) = match &read_result {
-            ReadResult::Line(line) => (Some(line.clone()), brush_core::ExecutionResult::success()),
-            ReadResult::Eof(Some(line)) => (
-                Some(line.clone()),
+            .await?
+        {
+            ReadResult::Line(line) => (line, brush_core::ExecutionResult::success()),
+            ReadResult::Eof(line) => (line, brush_core::ExecutionResult::general_error()),
+            ReadResult::Interrupted => (
+                ReadLine::default(),
                 brush_core::ExecutionResult::general_error(),
             ),
-            ReadResult::Eof(None) | ReadResult::Interrupted | ReadResult::InputNotReady => {
-                (None, brush_core::ExecutionResult::general_error())
+            ReadResult::TimedOut(line) => {
+                (line, brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE))
             }
-            ReadResult::TimedOut(partial) => (
-                partial.clone(),
-                brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE),
-            ),
-            ReadResult::InputReady => (None, brush_core::ExecutionResult::success()),
         };
 
-        // Assign input to variables based on options.
-        assign_input_to_variables(
-            context.shell,
-            input_line.as_deref(),
+        let ifs = if self.return_after_n_chars_no_delimiter.is_some() {
+            // `-N` does not split or trim the input.
+            std::borrow::Cow::Borrowed("")
+        } else {
+            context.shell.ifs()
+        }
+        .into_owned();
+        if !assign_input_to_variables(
+            &mut context,
+            line,
             &ifs,
-            skip_ifs_splitting,
             self.array_variable.as_deref(),
             &self.variable_names,
-        )?;
+        )
+        .await?
+        {
+            return Ok(brush_core::ExecutionResult::general_error());
+        }
 
         Ok(result)
     }
 }
 
-/// Assigns read input to shell variables based on the specified options.
-///
-/// This handles three modes:
-/// - Array mode (`-a`): Split input by IFS and assign to array elements
-/// - Named variables: Split input by IFS and assign to each variable, with remainder to last
-/// - Default (`REPLY`): Assign entire input line to the `REPLY` variable
-fn assign_input_to_variables(
-    shell: &mut brush_core::Shell<impl brush_core::ShellExtensions>,
-    input_line: Option<&str>,
+async fn assign_input_to_variables(
+    context: &mut ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    line: ReadLine,
     ifs: &str,
-    skip_ifs_splitting: bool,
     array_variable: Option<&str>,
     variable_names: &[String],
-) -> Result<(), brush_core::Error> {
-    if let Some(array_variable) = array_variable {
-        let literal_fields = build_array_fields(input_line, ifs, skip_ifs_splitting);
-        shell.env_mut().update_or_add(
-            array_variable,
-            variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(literal_fields)),
+) -> Result<bool, brush_core::Error> {
+    if let Some(name) = array_variable {
+        if !env::valid_variable_name(name) {
+            return invalid_identifier(context, name);
+        }
+        let values = line
+            .fields(ifs)
+            .map(|field| (None, line.text[field].to_owned()))
+            .collect();
+        let lookup = env::EnvironmentLookup::Anywhere;
+        let mut value = variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(values));
+        if context.shell.assignment_is_integer(name, lookup) {
+            value.evaluate_as_integer(context.shell)?;
+        }
+        context.shell.env_mut().update_or_add(
+            name,
+            value,
             |_| Ok(()),
-            env::EnvironmentLookup::Anywhere,
+            lookup,
             env::EnvironmentScope::Global,
         )?;
-    } else if !variable_names.is_empty() {
-        assign_to_named_variables(shell, input_line, ifs, skip_ifs_splitting, variable_names)?;
-    } else {
-        shell.env_mut().update_or_add(
-            "REPLY",
-            variables::ShellValueLiteral::Scalar(input_line.unwrap_or_default().to_owned()),
-            |_| Ok(()),
-            env::EnvironmentLookup::Anywhere,
-            env::EnvironmentScope::Global,
-        )?;
+        return Ok(true);
     }
-    Ok(())
+
+    if let Some((last, names)) = variable_names.split_last() {
+        if names.is_empty() && ifs.is_empty() {
+            return assign_scalar(context, last, line.text).await;
+        }
+        let mut fields = line.fields(ifs);
+        for name in names {
+            let value = fields
+                .next()
+                .map_or_else(String::new, |field| line.text[field].to_owned());
+            if !assign_scalar(context, name, value).await? {
+                return Ok(false);
+            }
+        }
+        let value = fields.next().map_or_else(String::new, |field| {
+            if fields.next().is_some() {
+                // A remainder spanning multiple fields retains the original separators.
+                line.text[field.start..line.trimmed_end(ifs)].to_owned()
+            } else {
+                line.text[field].to_owned()
+            }
+        });
+        assign_scalar(context, last, value).await
+    } else {
+        assign_scalar(context, "REPLY", line.text).await
+    }
 }
 
-/// Assigns split fields to named variables.
-///
-/// Fields are assigned one per variable, with any remaining fields joined by space
-/// and assigned to the last variable. If there are more variables than fields,
-/// the extra variables are set to empty strings.
-fn assign_to_named_variables(
-    shell: &mut brush_core::Shell<impl brush_core::ShellExtensions>,
-    input_line: Option<&str>,
-    ifs: &str,
-    skip_ifs_splitting: bool,
-    variable_names: &[String],
-) -> Result<(), brush_core::Error> {
-    let mut fields =
-        build_variable_fields(input_line, ifs, skip_ifs_splitting, variable_names.len());
-
-    for (i, name) in variable_names.iter().enumerate() {
-        let is_last = i == variable_names.len() - 1;
-
-        let value = if fields.is_empty() {
-            String::new()
-        } else if is_last {
-            // Last variable gets all remaining fields joined by space.
-            std::mem::take(&mut fields).into_iter().join(" ")
-        } else {
-            fields.pop_front().unwrap_or_default()
-        };
-
-        shell.env_mut().update_or_add(
+async fn assign_scalar(
+    context: &mut ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    name: &str,
+    mut value: String,
+) -> Result<bool, brush_core::Error> {
+    if env::valid_variable_name(name) {
+        let lookup = env::EnvironmentLookup::Anywhere;
+        if context.shell.assignment_is_integer(name, lookup) {
+            brush_core::arithmetic::evaluate_assignment(context.shell, &mut value)?;
+        }
+        context.shell.env_mut().update_or_add(
             name,
             variables::ShellValueLiteral::Scalar(value),
             |_| Ok(()),
-            env::EnvironmentLookup::Anywhere,
+            lookup,
             env::EnvironmentScope::Global,
         )?;
-
-        if is_last {
-            break;
-        }
+    } else if matches!(
+        brush_parser::word::parse_parameter(name, &context.shell.parser_options()),
+        Ok(brush_parser::word::Parameter::NamedWithIndex { name, index })
+            if env::valid_variable_name(&name) && !index.is_empty()
+    ) {
+        expansion::assign_to_named_parameter(context.shell, &context.params, name, value).await?;
+    } else {
+        return invalid_identifier(context, name);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Builds array field values from input, optionally splitting by IFS.
-fn build_array_fields(
-    input_line: Option<&str>,
-    ifs: &str,
-    skip_ifs_splitting: bool,
-) -> Vec<(Option<String>, String)> {
-    match input_line {
-        Some(line) if skip_ifs_splitting => {
-            // With -N, don't split - put entire input as single element.
-            vec![(None, line.to_string())]
-        }
-        Some(line) => {
-            let fields: VecDeque<_> = split_line_by_ifs(ifs, line, None /* max_fields */);
-            fields.into_iter().map(|f| (None, f)).collect()
-        }
-        None => vec![],
+fn invalid_identifier(
+    context: &ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    name: &str,
+) -> Result<bool, brush_core::Error> {
+    writeln!(
+        context.stderr(),
+        "{}: `{name}': not a valid identifier",
+        context.command_name
+    )?;
+    Ok(false)
+}
+
+#[derive(Default)]
+struct ReadLine {
+    text: String,
+    // Byte offsets of backslash-quoted characters, which never split a field.
+    quoted: Vec<usize>,
+}
+
+impl ReadLine {
+    fn fields<'a>(&'a self, ifs: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        let mut quoted = self.quoted.iter().copied().peekable();
+        let mut chars = self
+            .text
+            .char_indices()
+            .map(move |(offset, ch)| {
+                let separator = quoted.next_if_eq(&offset).is_none() && ifs.contains(ch);
+                (offset, separator, separator && is_ifs_whitespace(ch))
+            })
+            .peekable();
+
+        std::iter::from_fn(move || {
+            while chars.next_if(|&(_, _, whitespace)| whitespace).is_some() {}
+            let start = chars.peek()?.0;
+            while chars.next_if(|&(_, separator, _)| !separator).is_some() {}
+            let end = chars
+                .peek()
+                .map_or(self.text.len(), |&(offset, _, _)| offset);
+
+            // IFS whitespace next to a non-whitespace separator is part of that separator.
+            while chars.next_if(|&(_, _, whitespace)| whitespace).is_some() {}
+            chars.next_if(|&(_, separator, _)| separator);
+
+            Some(start..end)
+        })
+    }
+
+    fn trimmed_end(&self, ifs: &str) -> usize {
+        let mut quoted = self.quoted.iter().copied().rev().peekable();
+        self.text
+            .char_indices()
+            .rev()
+            .find(|&(offset, ch)| {
+                quoted.next_if_eq(&offset).is_some() || !is_ifs_whitespace(ch) || !ifs.contains(ch)
+            })
+            .map_or(0, |(offset, ch)| offset + ch.len_utf8())
     }
 }
 
-/// Builds field values from input for assignment to named variables.
-fn build_variable_fields(
-    input_line: Option<&str>,
-    ifs: &str,
-    skip_ifs_splitting: bool,
-    num_variables: usize,
-) -> VecDeque<String> {
-    match input_line {
-        Some(line) if skip_ifs_splitting => {
-            // With -N, don't split - put entire input in first variable.
-            VecDeque::from([line.to_string()])
-        }
-        Some(line) => split_line_by_ifs(ifs, line, Some(num_variables)),
-        None => VecDeque::new(),
-    }
+const fn is_ifs_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n')
 }
 
-/// Result of a `read` operation.
-///
-/// This enum clearly represents all possible outcomes of `read_line()`,
-/// making the contract with callers explicit.
 enum ReadResult {
-    /// Successfully read a complete line (delimiter or char limit reached).
-    Line(String),
-    /// Reached end of input. Contains any partial content read before EOF.
-    Eof(Option<String>),
-    /// Input was interrupted (e.g., Ctrl+C). No content is returned.
+    Line(ReadLine),
+    Eof(ReadLine),
     Interrupted,
-    /// The operation timed out. Contains any partial content read before timeout.
-    TimedOut(Option<String>),
-    /// For `-t 0`: input is immediately available (exit 0).
-    InputReady,
-    /// For `-t 0`: no input immediately available (exit 1).
-    InputNotReady,
+    TimedOut(ReadLine),
 }
 
-/// Helper struct that encapsulates the state for reading input character by character.
-///
-/// This separates the concerns of character-level I/O with timeout handling from the
-/// higher-level logic of line building and escape processing.
 struct InputReader {
     /// The input source.
     input: std::io::BufReader<PolledInput>,
@@ -360,14 +384,7 @@ impl InputReader {
         }
     }
 
-    /// Checks if input is immediately available (for `-t 0`). Returns `false` if an error
-    /// occurs while checking for available input.
-    fn check_input_available(&self) -> bool {
-        brush_core::sys::poll::poll_for_input(&self.input.get_ref().input, Duration::ZERO)
-            .unwrap_or(false)
-    }
-
-    /// Reads the next input event, handling timeout and control characters.
+    /// Reads the next input event, interpreting terminal controls only on a terminal.
     fn read_event(&mut self) -> Result<InputEvent, brush_core::Error> {
         let ch = loop {
             if let Some(ch) = self.pending.pop_front() {
@@ -401,10 +418,9 @@ impl InputReader {
             }
         };
 
-        // Map control characters to events.
-        Ok(match ch {
-            CTRL_C => InputEvent::CtrlC,
-            CTRL_D => InputEvent::CtrlD,
+        Ok(match (ch, self._term_mode.is_some()) {
+            (CTRL_C, true) => InputEvent::CtrlC,
+            (CTRL_D, true) => InputEvent::CtrlD,
             _ => InputEvent::Char(ch),
         })
     }
@@ -467,9 +483,12 @@ async fn read_line_with_reader(
     reader: &mut InputReader,
     config: &LineReaderConfig,
 ) -> Result<ReadResult, brush_core::Error> {
-    let mut line = String::new();
-    // Tracked alongside `line`, which is a `String`: the limit counts characters, and
-    // recounting a growing string on every one of them is quadratic.
+    let mut line = ReadLine::default();
+    if config.char_limit == Some(0) {
+        return Ok(ReadResult::Line(line));
+    }
+
+    // The limit counts characters, not the number of bytes in the string.
     let mut output_chars = 0usize;
     let mut pending_backslash = false;
 
@@ -486,23 +505,15 @@ async fn read_line_with_reader(
         match event {
             InputEvent::Eof => {
                 // Bash discards pending backslash on EOF.
-                return Ok(ReadResult::Eof(if line.is_empty() {
-                    None
-                } else {
-                    Some(line)
-                }));
+                return Ok(ReadResult::Eof(line));
             }
 
             InputEvent::Timeout => {
                 // Include pending backslash on timeout (different from EOF).
                 if pending_backslash {
-                    line.push(BACKSLASH);
+                    line.text.push(BACKSLASH);
                 }
-                return Ok(ReadResult::TimedOut(if line.is_empty() {
-                    None
-                } else {
-                    Some(line)
-                }));
+                return Ok(ReadResult::TimedOut(line));
             }
 
             InputEvent::CtrlC => {
@@ -514,8 +525,8 @@ async fn read_line_with_reader(
             InputEvent::CtrlD => {
                 // At line start = EOF, mid-input = flush current input.
                 // Bash discards pending backslash here too.
-                return Ok(if line.is_empty() && !pending_backslash {
-                    ReadResult::Eof(None)
+                return Ok(if line.text.is_empty() && !pending_backslash {
+                    ReadResult::Eof(line)
                 } else {
                     ReadResult::Line(line)
                 });
@@ -527,22 +538,16 @@ async fn read_line_with_reader(
                     if pending_backslash {
                         pending_backslash = false;
 
-                        // Backslash-delimiter is line continuation.
-                        if let Some(delim) = config.delimiter
-                            && ch == delim
-                        {
-                            continue; // Line continuation.
+                        if ch == DEFAULT_DELIMITER {
+                            continue;
                         }
-
-                        // For other chars, add char literally (backslash consumed).
-                        line.push(ch);
-                        output_chars += 1;
-
-                        // Check character limit (based on output length).
-                        if let Some(limit) = config.char_limit
-                            && output_chars >= limit
-                        {
-                            return Ok(ReadResult::Line(line));
+                        if ch != NUL_DELIMITER {
+                            line.quoted.push(line.text.len());
+                            line.text.push(ch);
+                            output_chars += 1;
+                            if config.char_limit == Some(output_chars) {
+                                return Ok(ReadResult::Line(line));
+                            }
                         }
                         continue;
                     }
@@ -560,19 +565,12 @@ async fn read_line_with_reader(
                     return Ok(ReadResult::Line(line));
                 }
 
-                // Ignore non-whitespace control characters.
-                if ch.is_ascii_control() && !ch.is_ascii_whitespace() {
-                    continue;
-                }
-
-                line.push(ch);
-                output_chars += 1;
-
-                // Check character limit (based on output length).
-                if let Some(limit) = config.char_limit
-                    && output_chars >= limit
-                {
-                    return Ok(ReadResult::Line(line));
+                if ch != NUL_DELIMITER {
+                    line.text.push(ch);
+                    output_chars += 1;
+                    if config.char_limit == Some(output_chars) {
+                        return Ok(ReadResult::Line(line));
+                    }
                 }
             }
         }
@@ -622,15 +620,6 @@ impl ReadCommand {
         // Create the input reader.
         let mut reader = InputReader::new(input_file, timeout, term_mode);
 
-        // Handle -t 0 special case: just check if input is available without reading.
-        if timeout == Some(Duration::ZERO) {
-            return Ok(if reader.check_input_available() {
-                ReadResult::InputReady
-            } else {
-                ReadResult::InputNotReady
-            });
-        }
-
         // Configure and perform the read.
         let config = LineReaderConfig {
             delimiter,
@@ -675,91 +664,8 @@ fn parse_timeout(spec: &str) -> Option<Duration> {
     Some(Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX))
 }
 
-/// Splits a line by IFS (Internal Field Separator) according to shell rules.
-///
-/// Shell IFS splitting has special rules:
-/// - Whitespace IFS chars (space, tab, newline) are "IFS whitespace"
-/// - Leading/trailing IFS whitespace is trimmed from the input
-/// - Consecutive IFS whitespace chars act as a single delimiter
-/// - Non-whitespace IFS chars each act as individual delimiters
-/// - Trailing non-whitespace delimiter does NOT create an empty final field
-///
-/// # Arguments
-/// * `ifs` - The IFS string (typically " \t\n")
-/// * `line` - The input line to split
-/// * `max_fields` - Optional limit on number of fields (for `read var1 var2`)
-fn split_line_by_ifs(ifs: &str, line: &str, max_fields: Option<usize>) -> VecDeque<String> {
-    let ifs_chars: Vec<char> = ifs.chars().collect();
-
-    // Helper to check if a char is IFS whitespace (space, tab, or newline AND in IFS).
-    let is_ifs_whitespace =
-        |c: char| -> bool { (c == ' ' || c == '\t' || c == '\n') && ifs_chars.contains(&c) };
-
-    // Trim leading/trailing IFS whitespace from the input.
-    let trimmed_line = line.trim_matches(&is_ifs_whitespace);
-    if trimmed_line.is_empty() {
-        return VecDeque::new();
-    }
-
-    let max_fields = max_fields.unwrap_or(usize::MAX);
-
-    // State machine for splitting:
-    // - `consuming_whitespace_run`: Currently skipping consecutive IFS whitespace
-    // - `prev_was_non_ws_delim`: Previous char was a non-whitespace delimiter
-    // - `collecting_remainder`: We've hit max_fields, collect everything into last field
-    let mut fields = VecDeque::new();
-    let mut current_field = String::new();
-    let mut consuming_whitespace_run = false;
-    let mut prev_was_non_ws_delim = false;
-    let mut collecting_remainder = false;
-
-    for c in trimmed_line.chars() {
-        // Skip consecutive IFS whitespace (they act as single delimiter).
-        if consuming_whitespace_run && is_ifs_whitespace(c) {
-            continue;
-        }
-        consuming_whitespace_run = false;
-
-        let is_delimiter = ifs_chars.contains(&c);
-        let at_field_limit = fields.len() + 1 >= max_fields;
-
-        if !at_field_limit && is_delimiter {
-            // Normal case: delimiter ends current field, start new one.
-            fields.push_back(std::mem::take(&mut current_field));
-            consuming_whitespace_run = is_ifs_whitespace(c);
-            prev_was_non_ws_delim = !consuming_whitespace_run;
-        } else if at_field_limit && !collecting_remainder && is_delimiter {
-            // At field limit but haven't started last field content yet.
-            // Skip leading IFS whitespace for the final field.
-            if is_ifs_whitespace(c) {
-                consuming_whitespace_run = true;
-            } else {
-                // Non-whitespace delimiters at boundary: include in remainder.
-                // e.g., "x::y" with IFS=":" and 2 vars gives ["x", ":y"]
-                collecting_remainder = true;
-                current_field.push(c);
-            }
-        } else {
-            // Regular character: add to current field.
-            collecting_remainder = at_field_limit;
-            current_field.push(c);
-            prev_was_non_ws_delim = false;
-        }
-    }
-
-    // Finalize: push last field unless it's empty AND we ended with non-ws delimiter.
-    // e.g., "a,b,c," with IFS="," gives ["a", "b", "c"], not ["a", "b", "c", ""].
-    if !current_field.is_empty() || !prev_was_non_ws_delim {
-        fields.push_back(current_field);
-    }
-
-    fields
-}
-
 #[cfg(test)]
 mod tests {
-    use itertools::assert_equal;
-
     use super::*;
 
     // ==================== UTF-8 decoding tests ====================
@@ -788,7 +694,7 @@ mod tests {
         let result = read_line_with_reader(&mut reader, &config).await.unwrap();
         drop(tx);
 
-        assert!(matches!(result, ReadResult::TimedOut(Some(line)) if line == "\u{c3}"));
+        assert!(matches!(result, ReadResult::TimedOut(line) if line.text == "\u{c3}"));
     }
 
     // ==================== Input that isn't ready yet ====================
@@ -813,151 +719,6 @@ mod tests {
         };
 
         let result = read_line_with_reader(&mut reader, &config).await.unwrap();
-        assert!(matches!(result, ReadResult::Line(line) if line == "abc\u{e9}d"));
-    }
-
-    // ==================== split_line_by_ifs tests ====================
-
-    #[test]
-    fn test_split_line_by_ifs_basic() {
-        let result = split_line_by_ifs(",", "a,b,c", None);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_leading_or_trailing_space() {
-        let result = split_line_by_ifs(" ", "  a b c ", None);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_extra_interior_space() {
-        let result = split_line_by_ifs(" ", "a  b c", None);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_leading_non_space_delimiter() {
-        let result = split_line_by_ifs(",", ",a,b,c", None);
-        assert_equal(result, VecDeque::from(vec!["", "a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_trailing_non_space_delimiter() {
-        // Bash does NOT include empty trailing field when input ends with non-ws delimiter.
-        let result = split_line_by_ifs(",", "a,b,c,", None);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_max_fields() {
-        // With max_fields=2, remainder goes into second field.
-        let result = split_line_by_ifs(" ", "a b c d", Some(2));
-        assert_equal(result, VecDeque::from(vec!["a", "b c d"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_max_fields_with_non_ws_delimiter() {
-        // With max_fields and non-whitespace delimiter.
-        let result = split_line_by_ifs(",", "a,b,c,d", Some(2));
-        assert_equal(result, VecDeque::from(vec!["a", "b,c,d"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_consecutive_delimiters_at_boundary() {
-        // Consecutive non-whitespace delimiters at field boundary should be preserved.
-        // e.g., "x::y" with IFS=":" and 2 vars gives ["x", ":y"]
-        let result = split_line_by_ifs(":", "x::y", Some(2));
-        assert_equal(result, VecDeque::from(vec!["x", ":y"]));
-
-        // Triple delimiter at boundary.
-        let result = split_line_by_ifs(":", "x:::y", Some(2));
-        assert_equal(result, VecDeque::from(vec!["x", "::y"]));
-
-        // Delimiter in middle of remainder is also preserved.
-        let result = split_line_by_ifs(":", "x:y:z:w", Some(2));
-        assert_equal(result, VecDeque::from(vec!["x", "y:z:w"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_mixed_delimiters() {
-        // Mixed whitespace and non-whitespace in IFS.
-        let result = split_line_by_ifs(": ", "a:b  c:d", None);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c", "d"]));
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_empty_input() {
-        let result = split_line_by_ifs(" ", "", None);
-        assert_equal(result, VecDeque::<String>::new());
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_whitespace_only() {
-        let result = split_line_by_ifs(" ", "   ", None);
-        assert_equal(result, VecDeque::<String>::new());
-    }
-
-    #[test]
-    fn test_split_line_by_ifs_consecutive_non_ws_delimiters() {
-        // Consecutive non-whitespace delimiters create empty fields.
-        let result = split_line_by_ifs(",", "a,,b", None);
-        assert_equal(result, VecDeque::from(vec!["a", "", "b"]));
-    }
-
-    // ==================== build_array_fields tests ====================
-
-    #[test]
-    fn test_build_array_fields_basic() {
-        let result = build_array_fields(Some("a b c"), " ", false);
-        assert_eq!(
-            result,
-            vec![
-                (None, "a".to_string()),
-                (None, "b".to_string()),
-                (None, "c".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn test_build_array_fields_skip_splitting() {
-        // With -N option, entire input goes as single element.
-        let result = build_array_fields(Some("a b c"), " ", true);
-        assert_eq!(result, vec![(None, "a b c".to_string())]);
-    }
-
-    #[test]
-    fn test_build_array_fields_none_input() {
-        let result = build_array_fields(None, " ", false);
-        assert_eq!(result, Vec::<(Option<String>, String)>::new());
-    }
-
-    // ==================== build_variable_fields tests ====================
-
-    #[test]
-    fn test_build_variable_fields_basic() {
-        let result = build_variable_fields(Some("a b c"), " ", false, 3);
-        assert_equal(result, VecDeque::from(vec!["a", "b", "c"]));
-    }
-
-    #[test]
-    fn test_build_variable_fields_fewer_vars_than_fields() {
-        // Last variable gets remainder.
-        let result = build_variable_fields(Some("a b c d"), " ", false, 2);
-        assert_equal(result, VecDeque::from(vec!["a", "b c d"]));
-    }
-
-    #[test]
-    fn test_build_variable_fields_skip_splitting() {
-        // With -N option, entire input goes to first variable.
-        let result = build_variable_fields(Some("a b c"), " ", true, 3);
-        assert_equal(result, VecDeque::from(vec!["a b c"]));
-    }
-
-    #[test]
-    fn test_build_variable_fields_none_input() {
-        let result = build_variable_fields(None, " ", false, 3);
-        assert_eq!(result, VecDeque::<String>::new());
+        assert!(matches!(result, ReadResult::Line(line) if line.text == "abc\u{e9}d"));
     }
 }

@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use brush_core::{ExecutionExitCode, ExecutionResult, builtins};
+use brush_core::{ExecutionResult, builtins};
 
 /// Shift positional arguments.
 #[derive(winnow_args::Args)]
@@ -8,7 +8,7 @@ use brush_core::{ExecutionExitCode, ExecutionResult, builtins};
 pub(crate) struct ShiftCommand {
     /// Number of positions to shift the arguments by (defaults to 1).
     #[arg(positional, allow_negative_numbers)]
-    n: Option<i32>,
+    n: Option<i64>,
 }
 
 brush_winnow_args_adapter::impl_parse_args!(ShiftCommand);
@@ -22,25 +22,20 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ShiftCommand {
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         let n = self.n.unwrap_or(1);
 
-        if n < 0 {
-            writeln!(
-                context.stderr(),
-                "{}: {n}: shift count out of range",
-                context.command_name
-            )?;
-            return Ok(ExecutionResult::general_error());
-        }
-
-        #[expect(clippy::cast_sign_loss)]
-        let n = n as usize;
-
+        let count = usize::try_from(n).ok();
         let args = context.shell.current_shell_args_mut();
+        let Some(count) = count.filter(|&count| count <= args.len()) else {
+            if n < 0 || context.shell.options().shift_verbose {
+                writeln!(
+                    context.stderr(),
+                    "{}: {n}: shift count out of range",
+                    context.command_name
+                )?;
+            }
+            return Ok(ExecutionResult::general_error());
+        };
 
-        if n > args.len() {
-            return Ok(ExecutionExitCode::InvalidUsage.into());
-        }
-
-        args.drain(0..n);
+        args.drain(0..count);
 
         Ok(ExecutionResult::success())
     }

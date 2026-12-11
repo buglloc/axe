@@ -1699,7 +1699,7 @@ async fn apply_assignment(
     };
 
     // Expand the values.
-    let new_value = match &assignment.value {
+    let mut new_value = match &assignment.value {
         ast::AssignmentValue::Scalar(unexpanded_value) => {
             let value =
                 expansion::basic_expand_assignment_word(shell, params, unexpanded_value).await?;
@@ -1791,6 +1791,20 @@ async fn apply_assignment(
         EnvironmentLookup::Anywhere,
         EnvironmentLookup::OnlyInCurrent,
     );
+    let integer_lookup = if required_scope.is_some()
+        && assignment.append
+        && array_index.is_none()
+        && matches!(new_value, ShellValueLiteral::Scalar(_))
+        && shell.env().get_using_policy(variable_name, lookup).is_none()
+    {
+        EnvironmentLookup::Anywhere
+    } else {
+        lookup
+    };
+    if shell.assignment_is_integer(variable_name, integer_lookup) {
+        new_value.evaluate_as_integer(shell)?;
+    }
+
     let existing_value = shell
         .env_mut()
         .get_mut_using_policy(variable_name.as_str(), lookup);

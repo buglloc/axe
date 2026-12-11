@@ -103,28 +103,37 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for MapFileCommand {
         // Read!
         let lines = self.read_lines(input_file).await?;
 
+        let lookup = env::EnvironmentLookup::Anywhere;
+        let integer = context.shell.assignment_is_integer(&self.array_var_name, lookup);
         if let Some(origin) = origin {
             // -O: preserve existing array, assign at offset.
-            for (elem_idx, value) in lines.into_iter().enumerate() {
+            for (elem_idx, mut value) in lines.into_iter().enumerate() {
                 // If the user is getting to wraparounds in *bash*, they got bigger problems.
                 #[allow(clippy::cast_possible_wrap)]
                 let elem_idx = elem_idx as i64;
+                if integer {
+                    brush_core::arithmetic::evaluate_assignment(context.shell, &mut value)?;
+                }
                 context.shell.env_mut().update_or_add_array_element(
                     &self.array_var_name,
                     (elem_idx + origin).to_string(),
                     value,
                     |_| Ok(()),
-                    env::EnvironmentLookup::Anywhere,
+                    lookup,
                     env::EnvironmentScope::Global,
                 )?;
             }
         } else {
             // No -O: replace the entire variable (clears existing).
+            let mut value = variables::ShellValueLiteral::from(lines);
+            if integer {
+                value.evaluate_as_integer(context.shell)?;
+            }
             context.shell.env_mut().update_or_add(
                 &self.array_var_name,
-                variables::ShellValueLiteral::from(lines),
+                value,
                 |_| Ok(()),
-                env::EnvironmentLookup::Anywhere,
+                lookup,
                 env::EnvironmentScope::Global,
             )?;
         }

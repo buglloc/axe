@@ -2,8 +2,8 @@ use itertools::Itertools;
 use std::io::Write;
 
 use brush_core::{
-    ExecutionExitCode, ExecutionResult, builtins,
-    env::{self, EnvironmentScope},
+    ExecutionResult, builtins,
+    env::{self, EnvironmentLookup, EnvironmentScope},
     parser::ast,
     variables,
 };
@@ -46,8 +46,13 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ExportCommand {
         mut context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if self.declarations.is_empty() {
-            // With `-f`, `-a` selects functions that are indexed arrays: none.
-            if !(self.make_indexed_array && self.names_are_functions) {
+            if self.names_are_functions {
+                for (name, function) in context.shell.funcs().iter().sorted_by_key(|v| v.0) {
+                    if self.unexport || function.is_exported() {
+                        display_function(&context, name, function)?;
+                    }
+                }
+            } else {
                 display_all_exported_vars(&context, self.make_indexed_array)?;
             }
             return Ok(ExecutionResult::success());
@@ -71,26 +76,30 @@ impl ExportCommand {
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         decl: &brush_core::CommandArg,
     ) -> Result<ExecutionResult, brush_core::Error> {
+        if self.names_are_functions {
+            if let brush_core::CommandArg::String(name) = decl
+                && let Some(function) = context.shell.func_mut(name)
+            {
+                if self.unexport {
+                    function.unexport();
+                } else {
+                    function.export();
+                }
+                return Ok(ExecutionResult::success());
+            }
+            writeln!(
+                context.stderr(),
+                "{}: {decl}: not a function",
+                context.command_name
+            )?;
+            return Ok(ExecutionResult::general_error());
+        }
+
         match decl {
             brush_core::CommandArg::String(s) => {
-                // See if this is supposed to be a function name.
-                if self.names_are_functions {
-                    // Try to find the function already present; if we find it, then mark it
-                    // exported.
-                    if let Some(func) = context.shell.func_mut(s) {
-                        if self.unexport {
-                            func.unexport();
-                        } else {
-                            func.export();
-                        }
-                    } else {
-                        writeln!(context.stderr(), "{s}: not a function")?;
-                        return Ok(ExecutionExitCode::InvalidUsage.into());
-                    }
-                }
                 // A word that expanded into an assignment (`export ${v}=x`): the
                 // parser can't see it as one, so it is split here, as bash does.
-                else if let Some((name, value)) = s.split_once('=') {
+                if let Some((name, value)) = s.split_once('=') {
                     let (name, append) = name
                         .strip_suffix('+')
                         .map_or((name, false), |name| (name, true));
@@ -172,9 +181,23 @@ impl ExportCommand {
         &self,
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         name: &str,
-        value: variables::ShellValueLiteral,
+        mut value: variables::ShellValueLiteral,
         append: bool,
     ) -> Result<ExecutionResult, brush_core::Error> {
+        let evaluated = if context
+            .shell
+            .assignment_is_integer(name, EnvironmentLookup::Anywhere)
+            && !(self.make_indexed_array
+                && context
+                    .shell
+                    .env()
+                    .get(name)
+                    .is_some_and(|(_, var)| var.value().is_associative_array()))
+        {
+            value.evaluate_as_integer(context.shell)
+        } else {
+            Ok(())
+        };
         let mut fresh = variables::ShellVariable::new(variables::ShellValue::Unset(
             variables::ShellValueUnsetType::Untyped,
         ));
@@ -194,7 +217,9 @@ impl ExportCommand {
         } else {
             Ok(())
         };
-        let result = converted.and_then(|()| var.assign(value, append));
+        let result = converted
+            .and(evaluated)
+            .and_then(|()| var.assign(value, append));
 
         if is_new {
             context
@@ -220,6 +245,19 @@ impl ExportCommand {
         writeln!(context.stderr(), "{name}: {message}")?;
         Ok(ExecutionResult::general_error())
     }
+}
+
+fn display_function(
+    context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    name: &str,
+    function: &brush_core::functions::Registration,
+) -> Result<(), brush_core::Error> {
+    let mut stdout = context.stdout();
+    writeln!(stdout, "{}", function.definition())?;
+    if function.is_exported() {
+        writeln!(stdout, "declare -fx {name}")?;
+    }
+    Ok(())
 }
 
 fn display_all_exported_vars(

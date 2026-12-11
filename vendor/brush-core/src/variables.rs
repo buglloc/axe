@@ -687,6 +687,22 @@ pub enum ShellValueLiteral {
 }
 
 impl ShellValueLiteral {
+    /// Evaluate the scalar or each array element as an already-expanded arithmetic expression.
+    pub fn evaluate_as_integer(
+        &mut self,
+        shell: &mut Shell<impl crate::ShellExtensions>,
+    ) -> Result<(), error::Error> {
+        match self {
+            Self::Scalar(value) => crate::arithmetic::evaluate_assignment(shell, value)?,
+            Self::Array(elements) => {
+                for (_, value) in &mut elements.0 {
+                    crate::arithmetic::evaluate_assignment(shell, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn fmt_for_tracing(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Scalar(s) => Self::fmt_scalar_for_tracing(s.as_str(), f),

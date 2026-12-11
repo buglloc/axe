@@ -1,7 +1,6 @@
-use std::borrow::Cow;
 use std::io::Write;
 
-use brush_core::{ExecutionResult, Shell, builtins};
+use brush_core::{ExecutionContext, ExecutionResult, builtins, variables};
 
 /// Unset a variable.
 #[derive(winnow_args::Args)]
@@ -44,7 +43,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
 
     async fn execute(
         self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         if self.name_interpretation.shell_functions && self.name_interpretation.shell_variables {
             writeln!(
@@ -82,12 +81,19 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
                             .unset(name.as_str())
                             .map(|v| v.is_some()),
                         brush_parser::word::Parameter::NamedWithIndex { name, index } => {
-                            unset_array_index(context.shell, name.as_str(), index.as_str())
+                            unset_array_index(&mut context, name.as_str(), index.as_str()).await
                         }
                         brush_parser::word::Parameter::NamedWithAllIndices {
-                            name: _,
-                            concatenate: _,
-                        } => continue,
+                            name,
+                            concatenate,
+                        } => {
+                            unset_array_index(
+                                &mut context,
+                                name.as_str(),
+                                if concatenate { "*" } else { "@" },
+                            )
+                            .await
+                        }
                     };
 
                     match result {
@@ -116,38 +122,55 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
     }
 }
 
-fn unset_array_index(
-    shell: &mut Shell<impl brush_core::ShellExtensions>,
+async fn unset_array_index(
+    context: &mut ExecutionContext<'_, impl brush_core::ShellExtensions>,
     name: &str,
     index: &str,
 ) -> Result<bool, brush_core::Error> {
-    // `unset_index` refuses a readonly array too, but only after the subscript is evaluated;
-    // bash refuses it first, so `unset 'a[i++]'` leaves `i` alone.
-    if shell
-        .env()
-        .get(name)
-        .is_some_and(|(_, var)| var.is_readonly())
-    {
+    let Some((_, var)) = context.shell.env_mut().get_mut(name) else {
+        return Ok(false);
+    };
+    // Refuse a readonly array before evaluating a subscript with side effects.
+    if var.is_readonly() {
         return Err(brush_core::ErrorKind::ReadonlyVariable.into());
     }
 
-    // First check to see if it's an associative array.
-    let is_assoc_array = shell
-        .env()
-        .get(name)
-        .is_some_and(|(_, var)| var.value().is_associative_array());
+    let value = var.value();
+    if value.is_associative_array() {
+        // For associative arrays, `@` and `*` name individual elements.
+        if index == "@" || index == "*" {
+            return var.unset_index(index);
+        }
+        let index = context
+            .shell
+            .basic_expand_string(&context.params, index)
+            .await?;
+        return context.shell.env_mut().unset_index(name, &index);
+    }
 
-    // Compute which index we should actually use. For indexed arrays, we need to evaluate
-    // the index string as an arithmetic expression first.
-    let index_to_use: Cow<'_, str> = if is_assoc_array {
-        index.into()
-    } else {
-        // First evaluate the index expression.
-        let index_as_expr = brush_parser::arithmetic::parse(index)?;
-        let evaluated_index = shell.eval_arithmetic(&index_as_expr)?;
-        evaluated_index.to_string().into()
-    };
+    if index == "@" || index == "*" {
+        return match value {
+            variables::ShellValue::IndexedArray(_) => {
+                var.assign(
+                    variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(Vec::new())),
+                    false,
+                )?;
+                Ok(true)
+            }
+            variables::ShellValue::Unset(variables::ShellValueUnsetType::IndexedArray) => Ok(true),
+            _ => Err(brush_core::ErrorKind::NotArray.into()),
+        };
+    }
 
-    // Now we can try to unset, and return the result.
-    shell.env_mut().unset_index(name, index_to_use.as_ref())
+    let is_indexed_array = value.is_indexed_array();
+    let index_as_expr = brush_parser::arithmetic::parse(index)?;
+    let index = context.shell.eval_arithmetic(&index_as_expr)?;
+    if !is_indexed_array && index == 0 {
+        return context.shell.env_mut().unset(name).map(|v| v.is_some());
+    }
+
+    context
+        .shell
+        .env_mut()
+        .unset_index(name, &index.to_string())
 }

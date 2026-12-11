@@ -113,6 +113,26 @@ pub(crate) async fn expand_and_eval(
     expr.eval(shell)
 }
 
+/// Evaluate an already-expanded assignment value without expanding it a second time.
+pub fn evaluate_assignment(
+    shell: &mut Shell<impl extensions::ShellExtensions>,
+    value: &mut String,
+) -> Result<(), EvalError> {
+    let expr =
+        brush_parser::arithmetic::parse(value).map_err(|_| EvalError::ParseError(value.clone()))?;
+    *value = expr.eval(shell)?.to_string();
+    Ok(())
+}
+
+impl<SE: extensions::ShellExtensions> Shell<SE> {
+    /// Return whether an assignment to an existing variable needs arithmetic evaluation.
+    pub fn assignment_is_integer(&self, name: &str, lookup: env::EnvironmentLookup) -> bool {
+        self.env()
+            .get_using_policy(name, lookup)
+            .is_some_and(|var| var.is_treated_as_integer() && !var.is_readonly())
+    }
+}
+
 /// Trait implemented by evaluatable arithmetic expressions.
 pub trait Evaluatable {
     /// Evaluate the given arithmetic expression, returning the resulting numeric value.

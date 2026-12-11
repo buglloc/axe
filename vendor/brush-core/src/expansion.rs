@@ -778,6 +778,7 @@ pub async fn assign_to_named_parameter(
     expander
         .assign_to_parameter(&parameter, value, context)
         .await
+        .map(|_| ())
 }
 
 struct WordExpander<'a, SE: extensions::ShellExtensions> {
@@ -1497,13 +1498,10 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                         let expanded_default =
                             self.expand_inheriting_word(default_value, context).await?;
                         let expanded_default_value = self.fields_to_string(expanded_default);
-                        self.assign_to_parameter(
-                            &parameter,
-                            expanded_default_value.clone(),
-                            context,
-                        )
-                        .await?;
-                        Ok(Expansion::from(expanded_default_value))
+                        let evaluated = self
+                            .assign_to_parameter(&parameter, expanded_default_value.clone(), context)
+                            .await?;
+                        Ok(Expansion::from(evaluated.unwrap_or(expanded_default_value)))
                     }
                 }
             }
@@ -2005,7 +2003,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
         parameter: &brush_parser::word::Parameter,
         value: T,
         context: WordContext,
-    ) -> Result<(), error::Error> {
+    ) -> Result<Option<String>, error::Error> {
         let (variable_name, index) = match parameter {
             brush_parser::word::Parameter::Named(name) => (name, None),
             brush_parser::word::Parameter::NamedWithIndex { name, index } => {
@@ -2034,7 +2032,16 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
             }
         };
 
-        let value = value.into();
+        let mut value = value.into();
+        let evaluated = if self
+            .shell
+            .assignment_is_integer(variable_name, env::EnvironmentLookup::Anywhere)
+        {
+            crate::arithmetic::evaluate_assignment(self.shell, &mut value)?;
+            Some(value.clone())
+        } else {
+            None
+        };
 
         if let Some(index) = index {
             self.shell.env_mut().update_or_add_array_element(
@@ -2044,7 +2051,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 |_| Ok(()),
                 env::EnvironmentLookup::Anywhere,
                 env::EnvironmentScope::Global,
-            )
+            )?;
         } else {
             self.shell.env_mut().update_or_add(
                 variable_name,
@@ -2052,8 +2059,9 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 |_| Ok(()),
                 env::EnvironmentLookup::Anywhere,
                 env::EnvironmentScope::Global,
-            )
+            )?;
         }
+        Ok(evaluated)
     }
 
     async fn try_resolve_parameter_to_variable(

@@ -272,7 +272,7 @@ impl DeclareCommand {
         }
 
         // Extract the variable name and the initial value being assigned (if any).
-        let (name, assigned_index, initial_value, name_is_array, append) =
+        let (name, assigned_index, mut initial_value, name_is_array, append) =
             Self::declaration_to_name_and_value(declaration)?;
 
         // Special-case: `local -`
@@ -300,39 +300,59 @@ impl DeclareCommand {
             EnvironmentLookup::Anywhere
         };
 
-        // `local -I x[=v]` / `declare -I` (bash 5.0+): the new local inherits
-        // value and attributes from the nearest same-name variable in an
-        // enclosing scope instead of starting unset; `+=` appends to the
-        // inherited value. With no same-name variable anywhere, fall through
-        // to ordinary creation.
-        if self.locals_inherit_from_prev_scope && create_var_local {
-            let inherited = context
+        let mut inherited = if self.locals_inherit_from_prev_scope && create_var_local {
+            context
                 .shell
                 .env()
                 .get_using_policy(name.as_str(), EnvironmentLookup::Anywhere)
-                .cloned();
-
-            if let Some(mut var) = inherited {
+                .cloned()
+        } else {
+            None
+        };
+        let existing = context.shell.env().get_using_policy(&name, lookup);
+        let previous = inherited.as_ref().or(existing);
+        let integer = change(&self.make_integer)
+            .unwrap_or_else(|| previous.is_some_and(ShellVariable::is_treated_as_integer));
+        if integer
+            && !previous.is_some_and(ShellVariable::is_readonly)
+            && let Some(value) = &mut initial_value
+        {
+            // A new local shadows its outer variable during evaluation of its initializer.
+            if create_var_local && existing.is_none() {
+                let mut var = inherited
+                    .take()
+                    .unwrap_or_else(|| self.new_variable(name_is_array));
                 self.apply_attributes_before_update(&mut var)?;
-
-                if let Some(initial_value) = initial_value {
-                    var.assign(initial_value, append || assigned_index.is_some())?;
-                }
-
-                if context.shell.options().export_variables_on_modification
-                    && !var.value().is_array()
+                if context.shell.options().export_variables_on_modification && !var.value().is_array()
                 {
                     var.export();
                 }
-
-                self.apply_attributes_after_update(&mut var, verb)?;
-
                 context
                     .shell
                     .env_mut()
-                    .add(name, var, EnvironmentScope::Local)?;
-                return Ok(true);
+                    .add(&name, var, EnvironmentScope::Local)?;
             }
+            value.evaluate_as_integer(context.shell)?;
+        }
+
+        if let Some(mut var) = inherited {
+            self.apply_attributes_before_update(&mut var)?;
+
+            if let Some(initial_value) = initial_value {
+                var.assign(initial_value, append || assigned_index.is_some())?;
+            }
+
+            if context.shell.options().export_variables_on_modification && !var.value().is_array() {
+                var.export();
+            }
+
+            self.apply_attributes_after_update(&mut var, verb)?;
+
+            context
+                .shell
+                .env_mut()
+                .add(name, var, EnvironmentScope::Local)?;
+            return Ok(true);
         }
 
         // Look up the variable.
@@ -361,17 +381,7 @@ impl DeclareCommand {
 
             self.apply_attributes_after_update(var, verb)?;
         } else {
-            let unset_type = if change(&self.make_indexed_array).is_some() {
-                ShellValueUnsetType::IndexedArray
-            } else if change(&self.make_associative_array).is_some() {
-                ShellValueUnsetType::AssociativeArray
-            } else if name_is_array {
-                ShellValueUnsetType::IndexedArray
-            } else {
-                ShellValueUnsetType::Untyped
-            };
-
-            let mut var = ShellVariable::new(ShellValue::Unset(unset_type));
+            let mut var = self.new_variable(name_is_array);
 
             self.apply_attributes_before_update(&mut var)?;
 
@@ -395,6 +405,19 @@ impl DeclareCommand {
         }
 
         Ok(true)
+    }
+
+    fn new_variable(&self, name_is_array: bool) -> ShellVariable {
+        let unset_type = if change(&self.make_indexed_array).is_some() {
+            ShellValueUnsetType::IndexedArray
+        } else if change(&self.make_associative_array).is_some() {
+            ShellValueUnsetType::AssociativeArray
+        } else if name_is_array {
+            ShellValueUnsetType::IndexedArray
+        } else {
+            ShellValueUnsetType::Untyped
+        };
+        ShellVariable::new(ShellValue::Unset(unset_type))
     }
 
     #[expect(clippy::type_complexity)]
