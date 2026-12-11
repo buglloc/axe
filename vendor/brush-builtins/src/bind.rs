@@ -101,12 +101,16 @@ pub(crate) enum BindError {
     #[error("unknown key binding function: {0}")]
     UnknownKeyBindingFunction(String),
 
+    /// There is no active keymap to query.
+    #[error("key bindings are unavailable with this input backend")]
+    KeyBindingsUnavailable,
+
     /// Unimplemented functionality.
     #[error("unimplemented: {0}")]
     Unimplemented(&'static str),
 
     /// An I/O error occurred.
-    #[error("I/O error occurred")]
+    #[error(transparent)]
     IoError(#[from] std::io::Error),
 
     /// A binding parse error occurred.
@@ -132,12 +136,14 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for BindCommand {
         if let Some(key_bindings) = context.shell.key_bindings() {
             Ok(self.execute_impl(key_bindings, &context).await?)
         } else {
+            if self.query_func_bindings.is_some() && context.shell.options().interactive {
+                return Err(BindError::KeyBindingsUnavailable);
+            }
+
             tracing::debug!(target: trace_categories::INPUT,
                  "bind: key bindings not supported in this config");
 
-            // Silently succeed when key bindings are unavailable (e.g., in
-            // non-interactive mode or with an input backend that doesn't
-            // yet support them).
+            // Keep the existing no-op for scripts that have no editor.
             Ok(ExecutionExitCode::Success.into())
         }
     }

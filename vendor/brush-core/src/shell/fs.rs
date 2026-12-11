@@ -358,7 +358,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                     });
                 }
                 if let Some(mask) = mask {
-                    return crate::sys::fs::open_with_umask(path, mode, mask);
+                    return crate::sys::fs::open_with_umask(path, mode, mask, 0o666);
                 }
             }
             mode.open(path)

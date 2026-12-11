@@ -2,9 +2,9 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 struct Scratch(PathBuf);
 
@@ -27,27 +27,41 @@ impl Drop for Scratch {
     }
 }
 
-fn run_shell(root: &Path, script: &str, input: &[u8]) -> Vec<u8> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_axe"))
+fn shell(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axe"));
+    command
         .env_clear()
         .env("HOME", root.join("home"))
         .env("PATH", "/nonexistent")
         .env("LC_ALL", "C")
         .env("AXE_STORE_MODE", "off")
         .current_dir(root)
-        .args(["--no-config", "--norc", "--noprofile", "-c", script])
+        .args(["--no-config", "--norc", "--noprofile"]);
+    command
+}
+
+fn run_shell(root: &Path, script: &str, input: &[u8]) -> Vec<u8> {
+    run_shell_with_input(shell(root).args(["-c", script]), input)
+}
+
+fn run_shell_with_input(command: &mut Command, input: &[u8]) -> Vec<u8> {
+    let output = shell_output_with_input(command, input);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    output.stdout
+}
+
+fn shell_output_with_input(command: &mut Command, input: &[u8]) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "{output:?}"
-    );
-    output.stdout
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -124,6 +138,138 @@ history
     assert_eq!(
         fs::read(root.0.join("diagnostic")).unwrap(),
         b"echo REPLAY\n"
+    );
+}
+
+#[test]
+fn history_files_start_private_and_rewrites_preserve_the_existing_mode() {
+    let root = Scratch::new("history-privacy");
+    let directory = root.0.join("home");
+    let existing = directory.join("existing");
+    fs::write(&existing, b"old history\n").unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o600)).unwrap();
+
+    run_shell(
+        &root.0,
+        r#"
+cd home || exit 6
+umask 022
+history -s 'printf sample' || exit 1
+history -w written || exit 2
+history -a appended || exit 3
+umask 222
+HISTFILE=masked
+history -w || exit 4
+umask 000
+history -w existing || exit 5
+"#,
+        b"",
+    );
+    for (name, mode) in [
+        ("written", 0o600),
+        ("appended", 0o600),
+        ("masked", 0o400),
+        ("existing", 0o600),
+    ] {
+        let path = directory.join(name);
+        assert_eq!(fs::read(&path).unwrap(), b"printf sample\n", "{name}");
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn automatic_history_creation_is_private() {
+    let root = Scratch::new("history-autosave");
+    let path = root.0.join("home/automatic");
+    run_shell_with_input(
+        shell(&root.0).args(["-o", "history", "-s"]),
+        b"cd home && HISTFILE=automatic && umask 222 && history -c && history -s 'printf sample' || exit 1\n",
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"printf sample\n");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+}
+
+#[test]
+fn interactive_command_string_lists_and_replays_its_only_explicit_history_entry() {
+    let root = Scratch::new("fc-command-string");
+    let output = run_shell_with_input(
+        shell(&root.0).args([
+            "-i",
+            "-c",
+            r#"history -c; history -s 'echo old'; fc -ln -1 -1; fc -s old=new echo 2>diagnostic"#,
+        ]),
+        b"",
+    );
+    assert_eq!(output, b"\t echo old\nnew\n");
+    assert_eq!(fs::read(root.0.join("diagnostic")).unwrap(), b"echo new\n");
+}
+
+#[test]
+fn fc_skips_its_input_line_but_not_explicit_entries_added_after_it() {
+    let root = Scratch::new("fc-input-history");
+    let output = shell_output_with_input(
+        shell(&root.0)
+            .env("PS1", "")
+            .env("HISTFILE", "")
+            .env("HISTCONTROL", "ignorespace")
+            .args(["-i", "-s"]),
+        b"history -c\n\
+          history -s 'echo old'; fc -l -1 -1; fc -ln 2 2; fc -s old=new echo 2>diagnostic\n\
+          \x20fc -ln -1 -1\n\
+          \x20history\n\
+          \x20exit 0\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"2\t echo old\n\t echo old\nnew\n\t echo new\n    1  echo old\n    2  echo new\n"
+    );
+    assert_eq!(fs::read(root.0.join("diagnostic")).unwrap(), b"echo new\n");
+}
+
+#[test]
+fn interactive_bind_queries_the_real_keymap_and_rejects_unsupported_sequences() {
+    let root = Scratch::new("bind-query");
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let output = shell(&root.0)
+        .env("TERM", "xterm")
+        .env("HISTFILE", "")
+        .stdin(Stdio::from(pty.slave))
+        .args([
+            "-i",
+            "-c",
+            r#"
+bind '"\C-]": beginning-of-line' || exit 11
+bind -q beginning-of-line || exit 12
+if bind '"\C-x\C-q": beginning-of-line' 2>unsupported; then exit 13; fi
+bind -r '\C-]' || exit 14
+bind -q beginning-of-line || exit 15
+bind -u beginning-of-line || exit 16
+bind -q beginning-of-line
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{output:?}");
+    assert!(lines[0].starts_with("beginning-of-line can be invoked via "));
+    assert!(lines[0].contains(r#""\C-]""#));
+    assert!(lines[1].starts_with("beginning-of-line can be invoked via "));
+    assert!(!lines[1].contains(r#""\C-]""#));
+    assert_eq!(lines[2], "beginning-of-line is not bound to any keys.");
+    assert!(
+        fs::read_to_string(root.0.join("unsupported"))
+            .unwrap()
+            .contains(r"unsupported key sequence: \C-x\C-q")
     );
 }
 

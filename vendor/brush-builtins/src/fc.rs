@@ -1,4 +1,4 @@
-use brush_core::{ExecutionResult, builtins, error, history, options::RuntimeOptions};
+use brush_core::{ExecutionResult, builtins, error, history};
 use std::io::Write;
 
 /// Process command history list.
@@ -63,29 +63,27 @@ impl FcCommand {
         let Some(history) = context.shell.history() else {
             return Ok(ExecutionResult::success());
         };
-        let count = effective_history_count(history, context.shell.options());
-        if count == 0 {
+        let selection = HistorySelection::new(history);
+        if selection.count() == 0 {
             return Ok(ExecutionResult::success());
         }
-        let (first_idx, last_idx, reverse) = self.resolve_range(history, count)?;
-
-        // Determine the order of iteration
-        let indices: Vec<usize> = if reverse {
-            (first_idx..=last_idx).rev().collect()
-        } else {
-            (first_idx..=last_idx).collect()
-        };
-
-        for idx in indices {
-            if let Some(item) = history.get(idx) {
+        let (first_idx, last_idx, reverse) = self.resolve_range(&selection)?;
+        let mut stdout = context.stdout();
+        let write_entry = |idx| {
+            if let Some((number, item)) = selection.entry(idx) {
                 if self.no_line_numbers {
-                    // With -n, bash still outputs a tab before the command
-                    writeln!(context.stdout(), "\t {}", item.command_line)?;
+                    writeln!(stdout, "\t {}", item.command_line)?;
                 } else {
-                    // Match bash's fc format: number, tab, command
-                    writeln!(context.stdout(), "{}\t {}", idx + 1, item.command_line)?;
+                    writeln!(stdout, "{number}\t {}", item.command_line)?;
                 }
             }
+            Ok::<_, std::io::Error>(())
+        };
+        let mut indices = first_idx..=last_idx;
+        if reverse {
+            indices.rev().try_for_each(write_entry)?;
+        } else {
+            indices.try_for_each(write_entry)?;
         }
 
         Ok(ExecutionResult::success())
@@ -99,7 +97,8 @@ impl FcCommand {
             .shell
             .history()
             .ok_or(error::ErrorKind::HistoryItemNotFound)?;
-        let count = effective_history_count(history, context.shell.options());
+        let selection = HistorySelection::new(history);
+        let count = selection.count();
         if count == 0 {
             return Err(error::ErrorKind::HistoryItemNotFound.into());
         }
@@ -121,57 +120,46 @@ impl FcCommand {
         };
 
         let idx = match cmd_spec {
-            Some(spec) => Self::resolve_position(history, count, spec)?,
+            Some(spec) => Self::resolve_position(&selection, spec)?,
             None => count - 1,
         };
-        let cmd_line = history
-            .get(idx)
-            .map(|item| item.command_line.clone())
+        let (_, item) = selection
+            .entry(idx)
             .ok_or(error::ErrorKind::HistoryItemNotFound)?;
 
         // Apply substitution if present
         let final_cmd = if let (Some(pat), Some(rep)) = (pattern, replacement) {
-            cmd_line.replace(pat, rep)
+            item.command_line.replace(pat, rep)
         } else {
-            cmd_line
+            item.command_line.clone()
         };
 
         // Echo the command to stderr.
         writeln!(context.stderr(), "{final_cmd}")?;
 
-        let replace_current = tracks_current_command(context.shell.options());
-        if replace_current {
-            let history = context.shell.ensure_history();
-            history.remove_nth_item(count);
-        }
+        context.shell.record_history_replay(&final_cmd)?;
 
         let source_info = brush_core::SourceInfo::from("(history)");
 
         // Execute the command
-        let result = context
+        context
             .shell
-            .run_string(final_cmd.clone(), &source_info, &context.params)
-            .await?;
-
-        if replace_current {
-            context.shell.add_to_history(&final_cmd)?;
-        }
-
-        Ok(result)
+            .run_string(final_cmd, &source_info, &context.params)
+            .await
     }
 
     fn resolve_range(
         &self,
-        history: &history::History,
-        count: usize,
+        selection: &HistorySelection<'_>,
     ) -> Result<(usize, usize, bool), brush_core::Error> {
+        let count = selection.count();
         let max_idx = count - 1;
 
         // Resolve first index
         let first_idx = self
             .first
             .as_ref()
-            .map(|s| Self::resolve_position(history, count, s))
+            .map(|s| Self::resolve_position(selection, s))
             .transpose()?
             .unwrap_or_else(|| {
                 if self.list {
@@ -186,7 +174,7 @@ impl FcCommand {
         let last_idx = self
             .last
             .as_ref()
-            .map(|s| Self::resolve_position(history, count, s))
+            .map(|s| Self::resolve_position(selection, s))
             .transpose()?
             .unwrap_or(default_last);
 
@@ -210,14 +198,13 @@ impl FcCommand {
     ///
     /// # Arguments
     ///
-    /// * `history` - The history to resolve against.
-    /// * `count` - The number of entries eligible for selection.
+    /// * `selection` - The entries eligible for selection.
     /// * `spec` - The position specifier (number or string prefix).
     fn resolve_position(
-        history: &history::History,
-        count: usize,
+        selection: &HistorySelection<'_>,
         spec: &str,
     ) -> Result<usize, brush_core::Error> {
+        let count = selection.count();
         // Try to parse it as a number. If it's not parseable, then we need to assume
         // it's a string prefix we need to search for.
         let num = match spec.parse::<i64>() {
@@ -226,7 +213,7 @@ impl FcCommand {
             Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => i64::MAX,
             Err(e) if *e.kind() == std::num::IntErrorKind::NegOverflow => i64::MIN,
             // Not a number, treat as string prefix
-            Err(_) => return Self::find_command_by_prefix(history, count, spec),
+            Err(_) => return Self::find_command_by_prefix(selection, spec),
         };
 
         #[expect(clippy::cast_sign_loss)]
@@ -237,14 +224,8 @@ impl FcCommand {
                 count - 1
             }
             std::cmp::Ordering::Greater => {
-                // Positive: 1-based index
-                let idx = (num - 1) as usize;
-                if idx < count {
-                    idx
-                } else {
-                    // Out of range - use 0 (first item)
-                    0
-                }
+                // Positive references use the same event numbers as `history`.
+                selection.position_of_event((num - 1) as usize).unwrap_or(0)
             }
             std::cmp::Ordering::Less => {
                 // Negative: offset from end (relative to effective count)
@@ -262,16 +243,14 @@ impl FcCommand {
     ///
     /// # Arguments
     ///
-    /// * `history` - The history to search.
-    /// * `count` - The number of entries eligible for selection.
+    /// * `selection` - The entries eligible for selection.
     /// * `prefix` - The command prefix to search for.
     fn find_command_by_prefix(
-        history: &history::History,
-        count: usize,
+        selection: &HistorySelection<'_>,
         prefix: &str,
     ) -> Result<usize, brush_core::Error> {
-        for idx in (0..count).rev() {
-            if let Some(item) = history.get(idx) {
+        for idx in (0..selection.count()).rev() {
+            if let Some((_, item)) = selection.entry(idx) {
                 if item.command_line.starts_with(prefix) {
                     return Ok(idx);
                 }
@@ -284,12 +263,32 @@ impl FcCommand {
     }
 }
 
-fn effective_history_count(history: &history::History, options: &RuntimeOptions) -> usize {
-    history
-        .count()
-        .saturating_sub(usize::from(tracks_current_command(options)))
+struct HistorySelection<'a> {
+    history: &'a history::History,
+    current_input: Option<usize>,
 }
 
-fn tracks_current_command(options: &RuntimeOptions) -> bool {
-    options.interactive && options.enable_command_history
+impl<'a> HistorySelection<'a> {
+    fn new(history: &'a history::History) -> Self {
+        Self {
+            history,
+            current_input: history.current_input_position(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.history.count() - usize::from(self.current_input.is_some())
+    }
+
+    fn entry(&self, idx: usize) -> Option<(usize, &'a history::Item)> {
+        let index = idx + usize::from(self.current_input.is_some_and(|input| idx >= input));
+        self.history.get(index).map(|item| (index + 1, item))
+    }
+
+    fn position_of_event(&self, idx: usize) -> Option<usize> {
+        if idx >= self.history.count() || self.current_input == Some(idx) {
+            return None;
+        }
+        Some(idx - usize::from(self.current_input.is_some_and(|input| idx > input)))
+    }
 }

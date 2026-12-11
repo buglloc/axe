@@ -302,6 +302,9 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     ///
     /// * `delta` - The number of lines to increment the current line offset by.
     pub fn increment_interactive_line_offset(&mut self, delta: usize) {
+        if let Some(history) = &mut self.history {
+            history.set_current_input(None);
+        }
         self.call_stack.increment_current_line_offset(delta);
         // shortcut: counts every line the loop runs, which bash doesn't for blank, comment-only
         // or unparsable ones or for a bound key; count where the reader loop parses, once it's

@@ -318,7 +318,7 @@ cases:
       history
 
   - name: "fc -s when HISTCONTROL leaves out the fc line"
-    known_failure: true # brush's fc assumes the newest entry is its own line
+    known_failure: true # Bash removes the last history entry even when the input was ignored.
     ignore_stderr: true # Ignore job control warnings from interactive shell without a tty
     args: ["-i"]
     env:
@@ -331,7 +331,6 @@ cases:
       history
 
   - name: "fc -l when HISTCONTROL leaves out the fc line"
-    known_failure: true # brush's fc assumes the newest entry is its own line
     ignore_stderr: true # Ignore job control warnings from interactive shell without a tty
     args: ["-i"]
     env:

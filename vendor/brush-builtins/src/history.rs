@@ -79,7 +79,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HistoryCommand {
         let stdout = context.stdout();
         let stderr = context.stderr();
 
-        self.execute_with_history(context.shell.ensure_history(), &config, stdout, stderr)
+        self.execute_with_history(context.shell, &config, stdout, stderr)
     }
 }
 
@@ -89,11 +89,12 @@ impl HistoryCommand {
     #[expect(clippy::cast_sign_loss)]
     fn execute_with_history(
         &self,
-        history: &mut history::History,
+        shell: &mut brush_core::Shell<impl brush_core::ShellExtensions>,
         config: &HistoryConfig,
         stdout: impl Write,
         mut stderr: impl Write,
     ) -> Result<ExecutionResult, brush_core::Error> {
+        let history = shell.ensure_history();
         if self.clear_history {
             history.clear()?;
         }
@@ -125,13 +126,12 @@ impl HistoryCommand {
             return Ok(ExecutionResult::success());
         }
 
-        if self.append_session_to_file {
+        if self.append_session_to_file || self.write_session_to_file {
             if let Some(file_path) = self.history_file_path(config) {
-                history.flush(
+                shell.flush_history(
                     file_path,
-                    true,                         /* append? */
-                    true,                         /* unsaved items only */
-                    config.time_format.is_some(), /* write timestamps? */
+                    self.append_session_to_file,
+                    config.time_format.is_some(),
                 )?;
             }
 
@@ -144,19 +144,6 @@ impl HistoryCommand {
 
         if self.append_file_to_session {
             return error::unimp("history -r is not yet implemented");
-        }
-
-        if self.write_session_to_file {
-            if let Some(file_path) = self.history_file_path(config) {
-                history.flush(
-                    file_path,
-                    false,                        /* append? */
-                    false,                        /* unsaved items only? */
-                    config.time_format.is_some(), /* write timestamps? */
-                )?;
-            }
-
-            return Ok(ExecutionResult::success());
         }
 
         // With -s, -p only expands the entry; history expansion isn't implemented.

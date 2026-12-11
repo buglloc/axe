@@ -15,8 +15,13 @@ use nix::unistd::{ForkResult, fork};
 
 use crate::sys::fs::RedirectMode;
 
-pub(crate) fn open_with_umask(path: &Path, mode: RedirectMode, mask: libc::mode_t) -> io::Result<File> {
-    open_redirect(path, mode, Some(mask), OFlag::empty())
+pub(crate) fn open_with_umask(
+    path: &Path,
+    mode: RedirectMode,
+    mask: libc::mode_t,
+    permissions: libc::mode_t,
+) -> io::Result<File> {
+    open_redirect(path, mode, Some(mask), OFlag::empty(), permissions)
 }
 
 pub(crate) fn open_background_redirect(
@@ -34,7 +39,8 @@ pub(crate) fn open_background_redirect(
         return File::open(path);
     }
 
-    match open_redirect(path, mode, mask, OFlag::O_NONBLOCK) {
+    let open = |flags| open_redirect(path, mode, mask, flags, 0o666);
+    match open(OFlag::O_NONBLOCK) {
         Ok(file) => {
             let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
             fcntl(&file, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
@@ -44,7 +50,7 @@ pub(crate) fn open_background_redirect(
             // A nonblocking open of a FIFO writer failed without opening it.
             // Let the parent start a reader before retrying in blocking mode.
             before_blocking();
-            open_redirect(path, mode, mask, OFlag::empty())
+            open(OFlag::empty())
         }
         Err(err) => Err(err),
     }
@@ -62,7 +68,8 @@ fn try_open_regular_input(path: &Path) -> Option<io::Result<File>> {
     let metadata = handle.metadata().ok()?;
     if !metadata.is_file()
         && !metadata.is_dir()
-        && !(metadata.file_type().is_char_device() && metadata.rdev() == nix::sys::stat::makedev(1, 3))
+        && !(metadata.file_type().is_char_device()
+            && metadata.rdev() == nix::sys::stat::makedev(1, 3))
     {
         return None;
     }
@@ -78,30 +85,37 @@ fn open_redirect(
     mode: RedirectMode,
     mask: Option<libc::mode_t>,
     extra_flags: OFlag,
+    permissions: libc::mode_t,
 ) -> io::Result<File> {
-    let flags = OFlag::O_CLOEXEC | extra_flags | match mode {
-        RedirectMode::Read => OFlag::O_RDONLY,
-        RedirectMode::Write => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC,
-        RedirectMode::WriteNew => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_EXCL,
-        RedirectMode::WriteWithoutTruncate => OFlag::O_CREAT | OFlag::O_WRONLY,
-        RedirectMode::Append => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_APPEND,
-        RedirectMode::ReadWrite => OFlag::O_CREAT | OFlag::O_RDWR,
-    };
+    let flags = OFlag::O_CLOEXEC
+        | extra_flags
+        | match mode {
+            RedirectMode::Read => OFlag::O_RDONLY,
+            RedirectMode::Write => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC,
+            RedirectMode::WriteNew => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_EXCL,
+            RedirectMode::WriteWithoutTruncate => OFlag::O_CREAT | OFlag::O_WRONLY,
+            RedirectMode::Append => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_APPEND,
+            RedirectMode::ReadWrite => OFlag::O_CREAT | OFlag::O_RDWR,
+        };
+    let permissions = Mode::from_bits_truncate(permissions);
     let Some(mask) = mask.filter(|_| flags.contains(OFlag::O_CREAT)) else {
-        return Ok(File::from(open(path, flags, Mode::from_bits_truncate(0o666))?));
+        return Ok(File::from(open(path, flags, permissions)?));
     };
     let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let (receiver, sender) = UnixStream::pair()?;
     let sender_fd = sender.as_raw_fd();
     // SAFETY: sysconf takes an integer selector and has no pointer arguments.
     let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
-    let max_fd = i32::try_from(max_fd).ok().filter(|&fd| fd > 0).unwrap_or(256);
+    let max_fd = i32::try_from(max_fd)
+        .ok()
+        .filter(|&fd| fd > 0)
+        .unwrap_or(256);
 
     // Opening under a separate process's mask preserves atomic creation and
     // filesystem ACLs without changing any other shell's file creation.
     // SAFETY: the child only calls async-signal-safe operations and _exit.
     match unsafe { fork()? } {
-        ForkResult::Child => open_in_child(sender_fd, &path, flags, mask, max_fd),
+        ForkResult::Child => open_in_child(sender_fd, &path, flags, mask, permissions, max_fd),
         ForkResult::Parent { child } => {
             drop(sender);
             let result = receive_file(&receiver);
@@ -111,7 +125,14 @@ fn open_redirect(
     }
 }
 
-fn open_in_child(socket: RawFd, path: &CStr, flags: OFlag, mask: libc::mode_t, max_fd: RawFd) -> ! {
+fn open_in_child(
+    socket: RawFd,
+    path: &CStr,
+    flags: OFlag,
+    mask: libc::mode_t,
+    permissions: Mode,
+    max_fd: RawFd,
+) -> ! {
     // Keep the handoff socket only. A blocking open of a named pipe must not
     // keep unrelated pipe ends inherited from the shell alive.
     // SAFETY: socket is live and dup2 does not affect the parent's descriptors.
@@ -120,7 +141,7 @@ fn open_in_child(socket: RawFd, path: &CStr, flags: OFlag, mask: libc::mode_t, m
         close_inherited_descriptors(max_fd);
         umask(Mode::from_bits_truncate(mask));
         let result = loop {
-            match open(path, flags, Mode::from_bits_truncate(0o666)) {
+            match open(path, flags, permissions) {
                 Err(Errno::EINTR) => (),
                 result => break result,
             }
@@ -208,7 +229,12 @@ fn receive_file(receiver: &UnixStream) -> io::Result<OwnedFd> {
     )))]
     let flags = MsgFlags::empty();
     let descriptor = loop {
-        match recvmsg::<()>(receiver.as_raw_fd(), &mut payload, Some(&mut control), flags) {
+        match recvmsg::<()>(
+            receiver.as_raw_fd(),
+            &mut payload,
+            Some(&mut control),
+            flags,
+        ) {
             Err(Errno::EINTR) => (),
             Ok(received) if received.bytes == 1 => {
                 break received.cmsgs()?.find_map(|message| match message {

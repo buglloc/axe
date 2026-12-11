@@ -55,22 +55,63 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// Saves history back to any backing storage.
     pub fn save_history(&mut self) -> Result<(), error::Error> {
         if let Some(history_file_path) = self.history_file_path()
-            && let Some(history) = &mut self.history
+            && self.history.is_some()
         {
             // See if there's *any* time format configured. That triggers writing out
             // timestamps.
             let write_timestamps = self.env.is_set("HISTTIMEFORMAT");
 
             // TODO(history): Observe options.append_to_history_file
-            history.flush(
-                history_file_path,
+            self.flush_history(
+                &history_file_path,
                 true, /* append? */
-                true, /* unsaved items only? */
                 write_timestamps,
             )?;
         }
 
         Ok(())
+    }
+
+    /// Writes history to a file, appending only unsaved entries or replacing its contents.
+    pub fn flush_history(
+        &mut self,
+        path: &std::path::Path,
+        append: bool,
+        write_timestamps: bool,
+    ) -> Result<(), error::Error> {
+        let file = self.open_history_file(path, append)?;
+        self.ensure_history().flush(file, append, write_timestamps)
+    }
+
+    fn open_history_file(
+        &self,
+        path: &std::path::Path,
+        append: bool,
+    ) -> std::io::Result<std::fs::File> {
+        let path = self.absolute_path(path);
+        let mut options = std::fs::File::options();
+        #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            if let Some(mask) = self.configured_umask() {
+                use crate::sys::fs::{RedirectMode, open_with_umask};
+
+                let mode = if append {
+                    RedirectMode::Append
+                } else {
+                    RedirectMode::Write
+                };
+                return open_with_umask(&path, mode, mask, 0o600);
+            }
+            options.mode(0o600);
+        }
+        options
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(path)
     }
 
     /// Returns the in-memory history, creating it for explicit builtin access.
@@ -86,8 +127,38 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     /// - `ignoreboth`: both of those.
     /// - `erasedups`: first remove any earlier entries the same as it.
     pub fn add_to_history(&mut self, command: &str) -> Result<(), error::Error> {
+        let current_input = self.record_history(command)?;
+        if let Some(history) = &mut self.history {
+            history.set_current_input(current_input);
+        }
+
+        Ok(())
+    }
+
+    /// Records a command replayed by `fc`, replacing its input line only if it was recorded.
+    pub fn record_history_replay(&mut self, command: &str) -> Result<(), error::Error> {
         if !self.options.enable_command_history {
             return Ok(());
+        }
+
+        let mut replaced_input = false;
+        if let Some(history) = &mut self.history
+            && let Some(index) = history.current_input_position()
+        {
+            replaced_input = history.remove_nth_item(index);
+            history.set_current_input(None);
+        }
+
+        if replaced_input || self.options.interactive {
+            self.record_history(command)?;
+        }
+
+        Ok(())
+    }
+
+    fn record_history(&mut self, command: &str) -> Result<Option<i64>, error::Error> {
+        if !self.options.enable_command_history {
+            return Ok(None);
         }
 
         let controls = if self.options.interactive {
@@ -99,13 +170,13 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         };
 
         if controls.contains(&HistoryControl::IgnoreSpace) && command.starts_with(' ') {
-            return Ok(());
+            return Ok(None);
         }
 
         // Like bash, save the command as typed, surrounding whitespace and all, but leave out
         // blank ones.
         if command.trim().is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         if controls.contains(&HistoryControl::IgnoreDups)
@@ -114,20 +185,20 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                 .and_then(crate::history::History::last)
                 .is_some_and(|last| last.command_line == command)
         {
-            return Ok(());
+            return Ok(None);
         }
         let history = self.ensure_history();
         if controls.contains(&HistoryControl::EraseDups) {
             history.retain(|item| item.command_line != command);
         }
 
-        history.add(crate::history::Item {
+        let id = history.add(crate::history::Item {
             id: 0,
             command_line: command.to_owned(),
             timestamp: Some(crate::history::ItemTimestamp::now()),
             dirty: true,
         })?;
 
-        Ok(())
+        Ok(Some(id))
     }
 }

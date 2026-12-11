@@ -3,7 +3,6 @@
 use std::{
     collections::BTreeSet,
     io::{BufRead, Read, Write},
-    path::Path,
 };
 
 use crate::error;
@@ -20,6 +19,8 @@ pub struct History {
     /// finds an item by ID (by binary search) without a separate map from IDs to items.
     items: rpds::VectorSync<Item>,
     next_id: ItemId,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    current_input: Option<ItemId>,
 }
 
 impl History {
@@ -188,33 +189,21 @@ impl History {
         Ok(())
     }
 
-    /// Flushes the history to backing storage (if relevant).
+    /// Flushes the history to the backing stream.
     ///
     /// # Arguments
     ///
-    /// * `history_file_path` - The path to the history file.
-    /// * `append` - Whether to append to the file or overwrite it.
+    /// * `writer` - The stream to write to.
     /// * `unsaved_items_only` - Whether to only write unsaved items; if true, any items will be
     ///   marked as "saved" once saved.
     /// * `write_timestamps` - Whether to write timestamps for each command line.
-    pub fn flush(
+    pub(crate) fn flush(
         &mut self,
-        history_file_path: impl AsRef<Path>,
-        append: bool,
+        writer: impl Write,
         unsaved_items_only: bool,
         write_timestamps: bool,
     ) -> Result<(), error::Error> {
-        // Open the file
-        let mut file_options = std::fs::File::options();
-
-        if append {
-            file_options.append(true);
-        } else {
-            file_options.write(true).truncate(true);
-        }
-
-        let mut file =
-            std::io::BufWriter::new(file_options.create(true).open(history_file_path.as_ref())?);
+        let mut file = std::io::BufWriter::new(writer);
 
         let mut written = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
@@ -278,6 +267,15 @@ impl History {
     /// Returns the newest item, if there is one.
     pub fn last(&self) -> Option<&Item> {
         self.items.last()
+    }
+
+    pub(crate) const fn set_current_input(&mut self, id: Option<ItemId>) {
+        self.current_input = id;
+    }
+
+    /// Returns the index of the input line being executed, if it is still recorded.
+    pub fn current_input_position(&self) -> Option<usize> {
+        self.current_input.and_then(|id| self.position_of(id))
     }
 
     /// Returns the number of items in the history.
@@ -847,22 +845,21 @@ mod tests {
     /// Appending unsaved items writes just those, once; writing everything writes it all.
     #[test]
     fn flush_writes_unsaved_items_once() -> Result<(), error::Error> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("history");
-        let read = || std::fs::read_to_string(&path);
+        let mut output = Vec::new();
 
         // Imported items are already saved; added ones aren't.
         let mut history = History::import(&b"old\n"[..])?;
         history.add(Item::new("new1"))?;
         history.add(Item::new("new2"))?;
 
-        history.flush(&path, true, true, false)?;
-        assert_eq!(read()?, "new1\nnew2\n");
-        history.flush(&path, true, true, false)?;
-        assert_eq!(read()?, "new1\nnew2\n");
+        history.flush(&mut output, true, false)?;
+        assert_eq!(output, b"new1\nnew2\n");
+        history.flush(&mut output, true, false)?;
+        assert_eq!(output, b"new1\nnew2\n");
 
-        history.flush(&path, false, false, false)?;
-        assert_eq!(read()?, "old\nnew1\nnew2\n");
+        output.clear();
+        history.flush(&mut output, false, false)?;
+        assert_eq!(output, b"old\nnew1\nnew2\n");
 
         Ok(())
     }
@@ -1006,9 +1003,7 @@ mod tests {
     /// have them if asked; importing that reads them back.
     #[test]
     fn flush_and_import_round_trip_with_timestamps() -> Result<(), error::Error> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("history");
-        std::fs::write(&path, "existing\n")?;
+        let mut output = b"existing\n".to_vec();
 
         let mut history = History::default();
         history.add(Item {
@@ -1019,13 +1014,10 @@ mod tests {
             timestamp: None,
             ..Item::new("b")
         })?;
-        history.flush(&path, true, true, true)?;
-        assert_eq!(
-            std::fs::read_to_string(&path)?,
-            "existing\n#1700000000\na\nb\n"
-        );
+        history.flush(&mut output, true, true)?;
+        assert_eq!(output, b"existing\n#1700000000\na\nb\n");
 
-        let reread = History::import(std::fs::File::open(&path)?)?;
+        let reread = History::import(output.as_slice())?;
         assert_eq!(command_lines(reread.iter()), ["existing", "a", "b"]);
         assert_eq!(
             reread.get(1).and_then(|item| item.timestamp),
