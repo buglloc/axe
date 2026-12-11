@@ -35,6 +35,12 @@ schema, TLS, integrity, and configuration failures also exit with status
 For an asynchronous command, `$!` holds the child PID. If the shell runs an
 asynchronous list in its own process, `$!` instead holds a `%N` job
 specification that `wait` accepts. That job ends with the shell.
+Unlike a Bash background PID, `%N` identifies a job inside AXE, not a process
+that another program can signal.
+`wait -n -p finished` waits for one job, stores its PID or job specification
+in `finished`, and returns its status. With no eligible jobs it returns 127
+and leaves `finished` unset.
+
 `disown` removes a job from the shell's table without stopping it. For a
 native process that must stay listed, `disown -h` instead exempts it from
 the SIGHUP sent when an interactive login shell exits with `huponexit` set.

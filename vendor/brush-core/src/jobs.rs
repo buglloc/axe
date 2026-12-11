@@ -1,11 +1,11 @@
 //! Job management
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Display;
 use std::sync::{Arc, Weak};
 
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 
 use crate::ExecutionResult;
 use crate::error;
@@ -71,6 +71,13 @@ impl JobTask {
                 }
             }
             Self::Internal(handle) => Ok(JobTaskWaitResult::Completed(handle.await??)),
+        }
+    }
+
+    async fn wait_for_exit(&mut self) -> Result<ExecutionResult, error::Error> {
+        match self {
+            Self::External(process) => process.wait_for_exit().await,
+            Self::Internal(handle) => handle.await?,
         }
     }
 
@@ -256,7 +263,9 @@ impl JobManager {
         let mut preferred = jobs
             .clone()
             .filter(|(_, job)| matches!(job.state, JobState::Stopped))
-            .chain(jobs.filter(|(_, job)| matches!(job.state, JobState::Running | JobState::Unknown)))
+            .chain(
+                jobs.filter(|(_, job)| matches!(job.state, JobState::Running | JobState::Unknown)),
+            )
             .map(|(index, _)| index);
         let current = preferred.next();
         let previous = preferred.next();
@@ -273,16 +282,17 @@ impl JobManager {
     pub(crate) fn hangup(&mut self) {
         let signal = traps::TrapSignal::Signal(sys::signal::Signal::SIGHUP);
         for job in &mut self.jobs {
-            if !job.no_hangup
-                && job.poll_done().is_ok()
-                && !matches!(job.state, JobState::Done)
-            {
+            if !job.no_hangup && job.poll_done().is_ok() && !matches!(job.state, JobState::Done) {
                 let _ = job.kill(signal);
             }
         }
     }
 
-    pub(crate) fn add_process_substitution(&mut self, file: &OpenFile, task: tasks::TaskHandle<()>) {
+    pub(crate) fn add_process_substitution(
+        &mut self,
+        file: &OpenFile,
+        task: tasks::TaskHandle<()>,
+    ) {
         let endpoint: Weak<dyn Send + Sync> = match file {
             OpenFile::PipeReader(reader) => Arc::<std::io::PipeReader>::downgrade(reader),
             OpenFile::PipeWriter(writer) => Arc::<std::io::PipeWriter>::downgrade(writer),
@@ -322,6 +332,62 @@ impl JobManager {
         }
 
         Ok(self.sweep_completed_jobs())
+    }
+
+    /// Waits on a resolved job, leaving it managed if it stops rather than exits.
+    pub async fn wait_job(
+        &mut self,
+        id: usize,
+    ) -> Result<Option<(JobReference, ExecutionResult)>, error::Error> {
+        let Some(index) = self.jobs.iter().position(|job| job.id == id) else {
+            return Ok(None);
+        };
+        let job = &mut self.jobs[index];
+        if matches!(job.state, JobState::Done) {
+            return Ok(None);
+        }
+        let reference = job.wait_reference();
+        let result = job.wait().await;
+        self.remove_if_done(index);
+        result.map(|result| Some((reference, result)))
+    }
+
+    /// Waits for one eligible job to exit. If `ids` is `None`, all managed,
+    /// unwaited jobs are eligible; an empty selection returns `None`.
+    pub async fn wait_next(
+        &mut self,
+        ids: Option<&HashSet<usize>>,
+    ) -> Result<Option<(JobReference, ExecutionResult)>, error::Error> {
+        let completed = {
+            let mut candidates: FuturesUnordered<_> = self
+                .jobs
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, job)| {
+                    !matches!(job.state, JobState::Done)
+                        && ids.is_none_or(|ids| ids.contains(&job.id))
+                })
+                .map(|(index, job)| async move {
+                    let reference = job.wait_reference();
+                    (index, reference, job.wait_for_exit().await)
+                })
+                .collect();
+            // Dropping the other waits leaves their child futures and any remaining
+            // pipeline stages in the job table.
+            candidates.next().await
+        };
+        let Some((index, reference, result)) = completed else {
+            return Ok(None);
+        };
+        self.remove_if_done(index);
+        result.map(|result| Some((reference, result)))
+    }
+
+    fn remove_if_done(&mut self, index: usize) {
+        if matches!(self.jobs[index].state, JobState::Done) {
+            self.jobs.remove(index);
+            self.refresh_annotations();
+        }
     }
 
     /// Polls all managed jobs for completion.
@@ -409,6 +475,21 @@ impl Display for JobAnnotation {
             Self::None => write!(f, ""),
             Self::Current => write!(f, "+"),
             Self::Previous => write!(f, "-"),
+        }
+    }
+}
+
+/// An identifier accepted by `wait`, with a PID only when the job has a real child.
+pub struct JobReference {
+    id: usize,
+    pid: Option<sys::process::ProcessId>,
+}
+
+impl Display for JobReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pid {
+            Some(pid) => write!(f, "{pid}"),
+            None => write!(f, "%{}", self.id),
         }
     }
 }
@@ -530,7 +611,7 @@ impl Job {
         Ok(result)
     }
 
-    /// Waits for the job to complete.
+    /// Waits for the job to complete or stop.
     pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
         let mut result = ExecutionResult::success();
 
@@ -548,8 +629,27 @@ impl Job {
         }
 
         self.state = JobState::Done;
-
         Ok(result)
+    }
+
+    async fn wait_for_exit(&mut self) -> Result<ExecutionResult, error::Error> {
+        let mut result = ExecutionResult::success();
+        while let Some(task) = self.tasks.front_mut() {
+            let outcome = task.wait_for_exit().await;
+            self.tasks.pop_front();
+            if self.tasks.is_empty() {
+                self.state = JobState::Done;
+            }
+            result = outcome?;
+        }
+        Ok(result)
+    }
+
+    fn wait_reference(&self) -> JobReference {
+        JobReference {
+            id: self.id,
+            pid: self.representative_pid(),
+        }
     }
 
     /// Moves the job to execute in the background.
@@ -633,9 +733,10 @@ impl Job {
 
     fn has_process_id(&self, pid: sys::process::ProcessId) -> bool {
         self.representative_pid == Some(pid)
-            || self.tasks.iter().any(|task| {
-                matches!(task, JobTask::External(child) if child.pid() == Some(pid))
-            })
+            || self
+                .tasks
+                .iter()
+                .any(|task| matches!(task, JobTask::External(child) if child.pid() == Some(pid)))
     }
 
     /// Tries to retrieve a "representative" pid for the job.

@@ -1,6 +1,11 @@
-use std::io::Write;
+use std::{collections::HashSet, io::Write};
 
-use brush_core::{ExecutionExitCode, ExecutionResult, builtins, error};
+use brush_core::{
+    ErrorKind, ExecutionExitCode, ExecutionResult, builtins,
+    env::{self, EnvironmentLookup, EnvironmentScope},
+    error, jobs,
+    variables::ShellValueLiteral,
+};
 
 /// Wait for jobs to terminate.
 #[derive(winnow_args::Args)]
@@ -10,12 +15,11 @@ pub(crate) struct WaitCommand {
     #[arg(short = 'f')]
     wait_for_terminate: bool,
 
-    /// Wait for a single job to change status; if jobs are specified, waits for
-    /// the first to change status, and otherwise waits for the next change.
+    /// Wait for one of the specified jobs, or any job if none are specified.
     #[arg(short = 'n')]
     wait_for_first_or_next: bool,
 
-    /// Name of variable to receive the job ID of the job whose status is indicated.
+    /// Store the completed job's PID or shell job specification in this variable.
     #[arg(short = 'p', value_name = "VAR_NAME")]
     variable_to_receive_id: Option<String>,
 
@@ -31,55 +35,52 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
 
     async fn execute(
         self,
-        context: brush_core::ExecutionContext<'_, SE>,
+        mut context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<ExecutionResult, Self::Error> {
         if self.wait_for_terminate {
             return error::unimp("wait -f");
         }
+        if let Some(name) = self.variable_to_receive_id.as_deref() {
+            if !env::valid_variable_name(name) {
+                writeln!(
+                    context.stderr(),
+                    "{}: `{name}': not a valid identifier",
+                    context.command_name
+                )?;
+                return Ok(ExecutionResult::general_error());
+            }
+            if let Err(error) = context.shell.env_mut().unset(name) {
+                if matches!(error.kind(), ErrorKind::ReadonlyVariable) {
+                    writeln!(
+                        context.stderr(),
+                        "{}: {name}: cannot unset: readonly variable",
+                        context.command_name
+                    )?;
+                    return Ok(ExecutionResult::general_error());
+                }
+                return Err(error);
+            }
+        }
+
         if self.wait_for_first_or_next {
-            return error::unimp("wait -n");
-        }
-        if self.variable_to_receive_id.is_some() {
-            return error::unimp("wait -p");
-        }
-
-        let mut result = ExecutionResult::success();
-
-        if !self.ids.is_empty() {
-            for id in &self.ids {
-                if id.starts_with('%') {
-                    // It's a job spec.
-                    if let Some(job) = context.shell.jobs_mut().resolve_job_spec(id) {
-                        // Take the job's status, but not its control flow: an `exit` in a
-                        // background job ends only that job.
-                        result = job.wait().await?.exit_code.into();
-                    } else {
-                        writeln!(
-                            context.stderr(),
-                            "{}: no such job: {}",
-                            context.command_name,
-                            id
-                        )?;
-
-                        result = ExecutionExitCode::GeneralError.into();
-                    }
-                } else {
-                    let pid = brush_core::int_utils::parse(id.as_str(), 10)?;
-                    if let Some(job) = context.shell.jobs_mut().resolve_process_id(pid) {
-                        result = job.wait().await?.exit_code.into();
-                    } else {
-                        writeln!(
-                            context.stderr(),
-                            "{}: {}: not a child of this shell",
-                            context.command_name,
-                            id
-                        )?;
-                        result = ExecutionExitCode::NotFound.into();
+            let ids = if self.ids.is_empty() {
+                None
+            } else {
+                let mut ids = HashSet::with_capacity(self.ids.len());
+                for operand in &self.ids {
+                    if let Ok(id) = resolve_operand(&mut context, operand)? {
+                        ids.insert(id);
                     }
                 }
-            }
-        } else {
-            // Wait for all jobs.
+                Some(ids)
+            };
+            return match context.shell.jobs_mut().wait_next(ids.as_ref()).await? {
+                Some((reference, result)) => self.report(&mut context, reference, result),
+                None => Ok(ExecutionExitCode::NotFound.into()),
+            };
+        }
+
+        if self.ids.is_empty() {
             let jobs = context.shell.jobs_mut().wait_all().await?;
 
             if context.shell.options().enable_job_control {
@@ -87,8 +88,85 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                     writeln!(context.stdout(), "{job}")?;
                 }
             }
+            return Ok(ExecutionResult::success());
         }
 
-        Ok(result)
+        let mut completed = None;
+        let mut missing_status = ExecutionExitCode::NotFound;
+        for operand in &self.ids {
+            match resolve_operand(&mut context, operand)? {
+                Ok(id) => {
+                    if let Some(waited) = context.shell.jobs_mut().wait_job(id).await? {
+                        completed = Some(waited);
+                    }
+                }
+                Err(status) => missing_status = status,
+            }
+        }
+
+        match completed {
+            Some((reference, result)) => self.report(&mut context, reference, result),
+            None => Ok(missing_status.into()),
+        }
+    }
+}
+
+impl WaitCommand {
+    fn report(
+        &self,
+        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+        reference: jobs::JobReference,
+        result: ExecutionResult,
+    ) -> Result<ExecutionResult, brush_core::Error> {
+        if let Some(name) = self.variable_to_receive_id.as_deref() {
+            context.shell.env_mut().update_or_add(
+                name,
+                ShellValueLiteral::Scalar(reference.to_string()),
+                |_| Ok(()),
+                EnvironmentLookup::Anywhere,
+                EnvironmentScope::Global,
+            )?;
+        }
+
+        // A background job's control flow belongs to that job, not to the waiter.
+        Ok(result.exit_code.into())
+    }
+}
+
+fn resolve_operand(
+    context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    operand: &str,
+) -> Result<Result<usize, ExecutionExitCode>, brush_core::Error> {
+    let jobs = context.shell.jobs_mut();
+    let (job, reason, status) = if operand.starts_with('%') {
+        (
+            jobs.resolve_job_spec(operand),
+            "no such job",
+            ExecutionExitCode::NotFound,
+        )
+    } else if let Ok(pid) = operand.parse::<i32>() {
+        (
+            jobs.resolve_process_id(pid),
+            "not a child of this shell",
+            ExecutionExitCode::NotFound,
+        )
+    } else {
+        (
+            None,
+            "not a pid or valid job spec",
+            ExecutionExitCode::GeneralError,
+        )
+    };
+    if let Some(job) = job
+        && !matches!(job.state, jobs::JobState::Done)
+    {
+        Ok(Ok(job.id))
+    } else {
+        writeln!(
+            context.stderr(),
+            "{}: {operand}: {reason}",
+            context.command_name
+        )?;
+        Ok(Err(status))
     }
 }

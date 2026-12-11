@@ -40,9 +40,11 @@ status=$?
 set -e
 ```
 
-Perform explicit cleanup after capturing `status`. Use plain `jobs` and
-explicit `wait REF`. `jobs -l`, `wait -n`, and `wait -p` are currently
-unimplemented and return status 99.
+Perform explicit cleanup after capturing `status`. To wait for one of several
+jobs, use `wait -n -p finished` (optionally followed by job references). It
+returns the job's exit status and sets `finished` to its PID or `%N`; if no job
+is eligible it returns 127 and leaves `finished` unset. Use plain `jobs` for
+the job listing; `jobs -l` is not implemented.
 
 ## Validated automation baseline
 
