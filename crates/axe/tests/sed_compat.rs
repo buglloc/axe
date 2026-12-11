@@ -175,6 +175,80 @@ fn files_and_stdin_share_line_numbers_hold_space_and_ranges_by_default() {
 }
 
 #[test]
+fn change_replaces_a_completed_range_once_across_input_boundaries() {
+    let scratch = Scratch::new();
+    fs::write(scratch.path().join("first"), b"keep\nstart\n").unwrap();
+    fs::write(scratch.path().join("last"), b"end\ntail").unwrap();
+    expect_output(
+        run(
+            scratch.path(),
+            &["/start/,/end/c replacement", "first", "-", "last"],
+            b"middle\n",
+        ),
+        0,
+        b"keep\nreplacement\ntail",
+    );
+    expect_output(
+        run(
+            scratch.path(),
+            &["/start/,/missing/c replacement", "first", "last"],
+            b"",
+        ),
+        0,
+        b"keep\n",
+    );
+}
+
+#[test]
+fn change_handles_ranges_that_close_on_the_first_or_miss_the_last_line() {
+    let scratch = Scratch::new();
+    for (script, input, expected) in [
+        (
+            "1,$c replacement",
+            b"one".as_slice(),
+            b"replacement\n".as_slice(),
+        ),
+        ("1,1~3c replacement", b"one\ntwo\n", b"replacement\ntwo\n"),
+        ("3d;1,3c replacement", b"one\ntwo\nthree\nfour\n", b"four\n"),
+        (
+            "1,1!c replacement",
+            b"one\ntwo\nthree\n",
+            b"one\nreplacement\nreplacement\n",
+        ),
+    ] {
+        expect_output(run(scratch.path(), &[script], input), 0, expected);
+    }
+}
+
+#[test]
+fn last_address_skips_directories_only_when_looking_ahead_to_later_inputs() {
+    let scratch = Scratch::new();
+    fs::write(scratch.path().join("first"), b"a1\na2\n").unwrap();
+    fs::write(scratch.path().join("last"), b"b1\nb2\n").unwrap();
+    fs::create_dir(scratch.path().join("dir")).unwrap();
+    expect_output(
+        run(scratch.path(), &["-n", "$p", "first", "dir", "last"], b""),
+        0,
+        b"b2\n",
+    );
+    expect_output(
+        run(scratch.path(), &["-n", "$p", "first", "dir"], b""),
+        0,
+        b"a2\n",
+    );
+    for (args, expected) in [
+        (&["-n", "$p", "dir", "last"][..], b"".as_slice()),
+        (&["", "first", "dir", "last"][..], b"a1\na2\n"),
+        (&["-s", "-n", "$p", "first", "dir", "last"][..], b"a2\n"),
+    ] {
+        let output = run(scratch.path(), args, b"");
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        assert_eq!(output.stdout, expected, "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
 fn missing_inputs_report_each_error_but_do_not_skip_independent_files() {
     let scratch = Scratch::new();
     fs::write(scratch.path().join("a"), b"a\n").unwrap();
@@ -826,6 +900,31 @@ fn byte_scripts_from_e_and_f_preserve_invalid_bytes() {
     fs::write(&script_file, b"s/[\xff]/Y/").unwrap();
     let file_args = [OsString::from("-f"), script_file.as_os_str().to_os_string()];
     expect_output(run(scratch.path(), &file_args, b"a\xffb\n"), 0, b"aYb\n");
+}
+
+#[test]
+fn mixed_script_files_and_expressions_run_in_argument_order() {
+    let scratch = Scratch::new();
+    fs::write(scratch.path().join("pre"), b"s/alpha/beta/\n").unwrap();
+    fs::write(scratch.path().join("post"), b"s/gamma/delta/\n").unwrap();
+    fs::write(scratch.path().join("input"), b"alpha\n").unwrap();
+    expect_output(
+        run(
+            scratch.path(),
+            &[
+                "-fpre",
+                "-es/beta/gamma/",
+                "--file=post",
+                "--expression",
+                "s/delta/done/",
+                "input",
+                "-",
+            ],
+            b"alpha\nuntouched\n",
+        ),
+        0,
+        b"done\ndone\nuntouched\n",
+    );
 }
 
 #[test]

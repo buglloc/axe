@@ -16,6 +16,9 @@ pub(crate) struct InputRecord {
 
 pub(crate) trait Input {
     fn next(&mut self) -> io::Result<Option<InputRecord>>;
+    fn next_for_lookahead(&mut self) -> io::Result<Option<InputRecord>> {
+        self.next()
+    }
     fn filename(&self, source: usize) -> &OsStr;
     fn status(&self) -> i32 {
         0
@@ -83,18 +86,25 @@ impl<'a> FilesInput<'a> {
             failed: false,
         }
     }
-}
 
-impl Input for FilesInput<'_> {
-    fn next(&mut self) -> io::Result<Option<InputRecord>> {
+    fn read_next(&mut self, lookahead: bool) -> io::Result<Option<InputRecord>> {
+        let previous_source = self.active;
         loop {
             if let Some(source) = self.active {
                 let record = match &mut self.file {
-                    Some(file) => read_record(file, self.delimiter)?,
-                    None => read_record(&mut self.stdin, self.delimiter)?,
+                    Some(file) => read_record(file, self.delimiter),
+                    None => read_record(&mut self.stdin, self.delimiter),
                 };
-                if let Some(record) = record {
-                    return Ok(Some(InputRecord { record, source }));
+                match record {
+                    Ok(Some(record)) => return Ok(Some(InputRecord { record, source })),
+                    Ok(None) => {}
+                    // GNU sed skips unreadable directory entries when `$`
+                    // checks whether any later file supplies another line.
+                    Err(error)
+                        if lookahead
+                            && previous_source != Some(source)
+                            && error.kind() == io::ErrorKind::IsADirectory => {}
+                    Err(error) => return Err(error),
                 }
                 self.active = None;
                 self.file = None;
@@ -119,6 +129,16 @@ impl Input for FilesInput<'_> {
                 }
             }
         }
+    }
+}
+
+impl Input for FilesInput<'_> {
+    fn next(&mut self) -> io::Result<Option<InputRecord>> {
+        self.read_next(false)
+    }
+
+    fn next_for_lookahead(&mut self) -> io::Result<Option<InputRecord>> {
+        self.read_next(true)
     }
 
     fn filename(&self, source: usize) -> &OsStr {
@@ -170,7 +190,7 @@ impl<I: Input> LineReader<I> {
 
     pub(crate) fn is_last(&mut self) -> io::Result<bool> {
         if !self.peeked {
-            self.pending = self.input.next()?;
+            self.pending = self.input.next_for_lookahead()?;
             self.peeked = true;
         }
         Ok(self.pending.is_none())

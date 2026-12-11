@@ -119,12 +119,13 @@ pub fn grep(mut args: Vec<OsString>) -> i32 {
     uu_grep::uumain(args.into_iter())
 }
 pub fn sed(args: Vec<OsString>) -> i32 {
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches};
+    use sed_rs::cli::Options;
 
     let processed = sed_rs::cli::preprocess_args(args);
 
-    let options = match sed_rs::cli::Options::try_parse_from(processed) {
-        Ok(options) => options,
+    let mut matches = match Options::command().try_get_matches_from(processed) {
+        Ok(matches) => matches,
         Err(error) => {
             let code = if error.use_stderr() { 2 } else { 0 };
             let _ = error.print();
@@ -132,13 +133,15 @@ pub fn sed(args: Vec<OsString>) -> i32 {
         }
     };
 
-    let (script, files) = match options.script_and_files() {
+    let (script, files) = match Options::script_and_files(&matches) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("sed: {error}");
             return 2;
         }
     };
+    let options =
+        Options::from_arg_matches_mut(&mut matches).expect("sed options validated by clap");
 
     let commands = match sed_rs::command::parse(&script) {
         Ok(commands) => commands,

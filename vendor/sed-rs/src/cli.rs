@@ -1,5 +1,5 @@
-use clap::Parser;
-use std::ffi::OsString;
+use clap::{ArgMatches, Parser};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Default)]
@@ -64,45 +64,76 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn script_and_files(&self) -> crate::Result<(Vec<u8>, Vec<PathBuf>)> {
-        let mut scripts = self
-            .expressions
-            .iter()
-            .map(|script| script.as_encoded_bytes().to_vec())
-            .collect::<Vec<_>>();
-        for path in &self.script_files {
-            let content = std::fs::read(path).map_err(|error| {
-                crate::Error::Parse(format!(
-                    "couldn't read script file '{}': {error}",
-                    path.display()
-                ))
-            })?;
-            scripts.push(content);
-        }
-
-        if scripts.is_empty() {
-            let Some((first, rest)) = self.args.split_first() else {
+    pub fn script_and_files(matches: &ArgMatches) -> crate::Result<(Vec<u8>, Vec<PathBuf>)> {
+        let mut operands = matches.get_many::<OsString>("args").into_iter().flatten();
+        if !matches.contains_id("expressions") && !matches.contains_id("script_files") {
+            let Some(script) = operands.next() else {
                 return Err(crate::Error::Parse(
                     "no script provided. Usage: sed [OPTIONS] SCRIPT [FILE...]".into(),
                 ));
             };
-            Ok((
-                first.as_encoded_bytes().to_vec(),
-                rest.iter().map(PathBuf::from).collect(),
-            ))
-        } else {
-            let script = scripts
-                .into_iter()
-                .enumerate()
-                .fold(Vec::new(), |mut script, (index, part)| {
-                    if index != 0 {
-                        script.push(b'\n');
-                    }
-                    script.extend(part);
-                    script
-                });
-            Ok((script, self.args.iter().map(PathBuf::from).collect()))
+            return Ok((
+                script.as_encoded_bytes().to_vec(),
+                operands.map(PathBuf::from).collect(),
+            ));
         }
+
+        enum Source<'a> {
+            Expression(&'a OsStr),
+            File(&'a PathBuf),
+        }
+
+        let mut expressions = matches
+            .indices_of("expressions")
+            .into_iter()
+            .flatten()
+            .zip(
+                matches
+                    .get_many::<OsString>("expressions")
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|(index, expr)| (index, Source::Expression(expr)))
+            .peekable();
+        let mut files = matches
+            .indices_of("script_files")
+            .into_iter()
+            .flatten()
+            .zip(
+                matches
+                    .get_many::<PathBuf>("script_files")
+                    .into_iter()
+                    .flatten(),
+            )
+            .map(|(index, path)| (index, Source::File(path)))
+            .peekable();
+        let sources = std::iter::from_fn(|| match (expressions.peek(), files.peek()) {
+            (Some((expr_index, _)), Some((file_index, _))) if file_index < expr_index => {
+                files.next()
+            }
+            (Some(_), _) => expressions.next(),
+            (None, _) => files.next(),
+        });
+
+        let mut script = Vec::new();
+        for (index, (_, source)) in sources.enumerate() {
+            if index != 0 {
+                script.push(b'\n');
+            }
+            match source {
+                Source::Expression(expr) => script.extend_from_slice(expr.as_encoded_bytes()),
+                Source::File(path) => {
+                    let content = std::fs::read(path).map_err(|error| {
+                        crate::Error::Parse(format!(
+                            "couldn't read script file '{}': {error}",
+                            path.display()
+                        ))
+                    })?;
+                    script.extend(content);
+                }
+            }
+        }
+        Ok((script, operands.map(PathBuf::from).collect()))
     }
 }
 

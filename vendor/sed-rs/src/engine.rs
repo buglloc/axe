@@ -420,6 +420,9 @@ impl Engine {
                 pc += 1;
                 continue;
             }
+            if matches!(command.command, CompiledCommand::Change(_)) && state.range_active[pc] {
+                return Ok(Flow::Restart);
+            }
             match self.execute_one(&command.command, state, input, output)? {
                 Flow::Continue => pc += 1,
                 Flow::Branch(label) => {
@@ -672,7 +675,13 @@ impl Engine {
                 if state.range_active[index] {
                     let start_line = state.range_start[index];
                     let last = match end {
-                        CompiledAddress::Line(line) => *line <= state.line_number,
+                        CompiledAddress::Line(line) => {
+                            if state.line_number > *line {
+                                state.range_active[index] = false;
+                                return Ok(address.negated);
+                            }
+                            state.line_number == *line
+                        }
                         CompiledAddress::Plus(lines) => {
                             state.line_number >= start_line.saturating_add(*lines)
                         }
@@ -693,6 +702,9 @@ impl Engine {
                         CompiledAddress::Line(line) => *line <= state.line_number,
                         CompiledAddress::Plus(lines) => *lines == 0,
                         CompiledAddress::Tilde(step) => *step == 0,
+                        CompiledAddress::Last | CompiledAddress::Step { .. } => {
+                            address_matches(end, state, input)?
+                        }
                         _ => false,
                     };
                     state.range_active[index] = !immediate;
