@@ -2095,22 +2095,40 @@ fn pty_winsize(size: PtySize) -> nix::pty::Winsize {
 
 async fn forward_stream(
     channel: Channel<Msg>,
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     kind: &'static str,
 ) {
-    let (input, writer) = channel.into_windowed_parts().expect("sshd channel input");
-    let closed = input.closed();
-    let mut ssh = tokio::io::join(input, writer.make_writer());
-    tokio::select! {
-        biased;
-        () = closed => return,
-        result = tokio::io::copy_bidirectional(&mut ssh, &mut stream) => {
-            if let Err(error) = result {
-                eprintln!("sshd: {kind} stream failed: {error}");
+    let (mut input, writer) = channel.into_windowed_parts().expect("sshd channel input");
+    let (mut read, mut write) = tokio::io::split(stream);
+    let mut output = writer.make_writer();
+    let stop_reading = input.closed();
+    let start_draining = input.closed();
+    let to_ssh = async {
+        tokio::select! {
+            biased;
+            () = stop_reading => Ok(()),
+            result = tokio::io::copy(&mut read, &mut output) => {
+                result?;
+                output.shutdown().await
             }
         }
+    };
+    let to_socket = async {
+        // OpenSSH can send DATA, EOF and CLOSE in one burst. Finish the same
+        // copy so neither its buffer nor the channel's queued bytes are lost.
+        let drain = async {
+            tokio::io::copy(&mut input, &mut write).await?;
+            write.shutdown().await
+        };
+        tokio::pin!(drain);
+        tokio::select! {
+            result = &mut drain => result,
+            () = start_draining => tokio::time::timeout(Duration::from_secs(5), drain).await?,
+        }
+    };
+    if let Err(error) = tokio::try_join!(to_ssh, to_socket) {
+        eprintln!("sshd: {kind} stream failed: {error}");
     }
-    drop(stream);
     let _ = writer.close().await;
 }
 
@@ -3661,6 +3679,36 @@ mod tests {
 
         echo.await.expect("TCP echo task failed");
 
+        close_test_connection(client, server).await;
+    }
+
+    #[tokio::test]
+    async fn reverse_tcpip_drains_buffered_data_when_close_follows_eof() {
+        let (client, mut forwarded, server) = test_connection(PathBuf::from("."), None, None).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let port = client.tcpip_forward("127.0.0.1", 0).await.unwrap();
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port as u16))
+                .await
+                .unwrap();
+            let ForwardedChannel::Tcp(channel, _, _) = forwarded.recv().await.unwrap() else {
+                panic!("expected forwarded TCP channel");
+            };
+            let (mut reader, writer) = channel.split();
+            socket.shutdown().await.unwrap();
+            assert_eq!(reader.make_reader().read(&mut [0]).await.unwrap(), 0);
+
+            let response = (0..=255).cycle().take(327_936).collect::<Vec<u8>>();
+            writer.make_writer().write_all(&response).await.unwrap();
+            writer.eof().await.unwrap();
+            writer.close().await.unwrap();
+
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received.len(), response.len());
+            assert_eq!(received, response);
+        })
+        .await
+        .expect("reverse forward did not finish after CLOSE");
         close_test_connection(client, server).await;
     }
 
