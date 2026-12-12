@@ -7,6 +7,7 @@ Source: the `rust_tree` 1.3.0 crate from crates.io, upstream revision
   choose C/UTF-8 quoting, rather than converting names through lossy UTF-8.
 - Add GNU-compatible `-N` raw-name and question-mark control-character modes,
   including locale-specific escaping and byte-exact output.
+- Use `nu-ansi-term` for file colors and attributes.
 - Keep a standalone manifest without the upstream binary, integration tests,
   benchmarks, benchmark dependencies, and Windows lockfile; AXE invokes the
   library through its own applet wrapper.

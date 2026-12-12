@@ -1,5 +1,5 @@
-use ansi_term::Colour::{Blue, Cyan, Green, Red, Yellow};
 use is_executable::IsExecutable;
+use nu_ansi_term::Color::{Blue, Cyan, Green, Red, Yellow};
 use std::fs;
 
 // Colorize the tree output based on the file type and extension.
