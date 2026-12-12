@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use clap::{crate_version, Arg, ArgAction, Command};
@@ -137,16 +137,21 @@ impl ChainedFileReader {
                 return bytes_to_skip;
             }
 
-            // This file doesn't support seeking, fall back to dummy reads
+            // A pipe cannot seek. Consume buffered bytes without charging
+            // them against the output length or discarding bytes past -s.
             while remaining > 0 {
-                let mut dummy_buf = vec![0u8; remaining.min(65536) as usize];
-                match self.current_file().read(&mut dummy_buf) {
-                    Ok(0) => {
+                match self.current_file().fill_buf() {
+                    Ok([]) => {
                         self.current_file = None;
                         self.current_file_index += 1;
                         break;
                     }
-                    Ok(n) => remaining -= n as u64,
+                    Ok(buf) => {
+                        let skipped = remaining.min(buf.len() as u64);
+                        self.current_file().consume(skipped as usize);
+                        remaining -= skipped;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         uucore::show_error!(
                             "cannot read '{}': {}",

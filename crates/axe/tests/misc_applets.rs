@@ -70,6 +70,24 @@ fn gzip_member(payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn hexdump_can_skip_bytes_on_a_pipe() {
+    let scratch = Scratch::new("hexdump-pipe");
+    let mut input = vec![0; 65539];
+    input.extend_from_slice(b"defgh");
+    let output = run(
+        scratch.path(),
+        "hexdump",
+        &["-C", "-s", "65539", "-n", "2"],
+        &input,
+    );
+    success(&output);
+    assert_eq!(
+        output.stdout,
+        b"00010003  64 65                                             |de|\n00010005\n"
+    );
+}
+
+#[test]
 fn hexdump_and_hd_preserve_non_utf8_operands() {
     use std::os::unix::ffi::OsStringExt;
 

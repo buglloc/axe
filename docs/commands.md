@@ -252,7 +252,8 @@ sticky, set-user-ID and set-group-ID bits. With `-p`, only newly created
 ancestors use the parent policy; the final directory receives the requested
 mode.
 `hexdump` and its `hd` alias (`hexdump -C`) are bundled on Linux and Darwin.
-They do not implement the custom format languages of `-e` and `-f`.
+Both can skip bytes with `-s` even when reading from a pipe. They do not
+implement the custom format languages of `-e` and `-f`.
 
 `file` uses bounded content heuristics, not the complete libmagic database. It
 samples at most 64 KiB from a regular file but reads all of stdin to detect
