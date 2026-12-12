@@ -1,0 +1,23 @@
+# Source: uutils/util-linux 6e305109ff428fd2906357a402ef5e42c8ec13fd.
+[package]
+name = "uu_dmesg"
+version = "0.0.1"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/uutils/util-linux"
+
+[lib]
+path = "src/dmesg.rs"
+doctest = false
+
+[dependencies]
+clap = { version = "4.4", features = ["wrap_help", "cargo"] }
+jiff = "0.2.46"
+parse_datetime = "0.17.0"
+regex = "1.10.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0.122", features = ["preserve_order"] }
+uucore = { version = "=0.13.0", features = ["libc"] }
+
+[features]
+fixed-boot-time = []

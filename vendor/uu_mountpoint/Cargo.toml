@@ -12,7 +12,7 @@ path = "src/mountpoint.rs"
 doctest = false
 
 [dependencies]
-uucore = "=0.2.2"
+uucore = "=0.13.0"
 clap = { version = "4.4", features = ["wrap_help", "cargo"] }
 
 [target.'cfg(unix)'.dependencies]

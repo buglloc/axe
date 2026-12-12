@@ -3,27 +3,18 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use crate::options;
-use crate::uu_app;
-
-use uucore::error::UIoError;
-use uucore::error::UResult;
-
-use uucore::error::USimpleError;
-use uucore_records::utmpx::time::{OffsetDateTime, UtcOffset};
-use uucore_records::utmpx::{time, Utmpx, UtmpxRecord};
-
+use crate::{options, uu_app};
+use jiff::{tz::TimeZone, SignedDuration, Timestamp};
 use std::fmt::Write;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
-
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
-
-use parse_datetime::parse_datetime;
+use uucore::error::{UIoError, UResult, USimpleError};
+use uucore::utmpx::{Utmpx, UtmpxRecord};
 
 fn get_long_usage() -> String {
     format!("If FILE is not specified, use {WTMP_PATH}.  /var/log/wtmp as FILE is common.")
@@ -42,22 +33,14 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let hostlast = matches.get_flag(options::HOSTLAST);
     let nohost = matches.get_flag(options::NO_HOST);
 
-    let since_default = "0000-01-01 00:00:00".to_string();
-    let until_default = "9999-12-31 23:59:59".to_string();
-
-    let since = parse_time_value(
-        &matches
-            .get_one::<String>(options::SINCE)
-            .cloned()
-            .unwrap_or(since_default),
-    )?;
-
-    let until = parse_time_value(
-        &matches
-            .get_one::<String>(options::UNTIL)
-            .cloned()
-            .unwrap_or(until_default),
-    )?;
+    let since = matches
+        .get_one::<String>(options::SINCE)
+        .map(|s| parse_time_value(s))
+        .transpose()?;
+    let until = matches
+        .get_one::<String>(options::UNTIL)
+        .map(|s| parse_time_value(s))
+        .transpose()?;
 
     let limit: i32 = if let Some(num) = matches.get_one::<i32>(options::LIMIT) {
         *num
@@ -65,25 +48,20 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         0 // Original implementation has 0 mean no limit (print all values)
     };
 
-    let time_format = if let Some(format) = matches.get_one::<String>(options::TIME_FORMAT) {
-        let format_str = format.as_str().trim();
-        if TIME_FORMAT_STR.contains(&format_str) {
-            Ok(format.to_string())
-        } else {
-            Err(USimpleError::new(
-                0,
-                format!("unknown time format: {format}"),
-            ))
-        }
-    } else {
-        Ok("short".to_string())
-    }?;
+    let time_format = matches
+        .get_one::<String>(options::TIME_FORMAT)
+        .expect("time format has a default")
+        .trim();
+    if !TIME_FORMAT_STR.contains(&time_format) {
+        return Err(USimpleError::new(
+            1,
+            format!("unknown time format: {time_format}"),
+        ));
+    }
 
-    let file: String = if let Some(files) = matches.get_one::<String>(options::FILE) {
-        files.to_string()
-    } else {
-        WTMP_PATH.to_string()
-    };
+    let file = matches
+        .get_one::<PathBuf>(options::FILE)
+        .expect("file has a default");
 
     let user: Option<Vec<String>> =
         if let Some(users) = matches.get_many::<String>(options::USER_TTY) {
@@ -101,15 +79,16 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         };
 
     let mut last = Last {
-        last_reboot_ut: None,
-        last_shutdown_ut: None,
-        last_dead_ut: vec![],
+        last_reboot: None,
+        last_shutdown: None,
+        logouts: vec![],
         system,
         dns,
         host_last: hostlast,
         no_host: nohost,
         limit,
-        file: file.to_string(),
+        file,
+        zone: TimeZone::system(),
         users: user,
         time_format,
         since,
@@ -119,65 +98,46 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     last.exec()
 }
 
-fn parse_time_value(time_value: &str) -> UResult<OffsetDateTime> {
-    let value = parse_datetime(time_value)
-        .map_err(|_| USimpleError::new(1, format!("invalid time value \"{time_value}\"")))?;
+fn parse_time_value(time_value: &str) -> UResult<Timestamp> {
+    parse_datetime::parse_datetime(time_value)
+        .ok()
+        .and_then(|value| value.into_zoned())
+        .map(|time| time.timestamp())
+        .ok_or_else(|| USimpleError::new(1, format!("invalid time value \"{time_value}\"")))
+}
 
-    let offset = UtcOffset::from_whole_seconds(value.offset().local_minus_utc())
-        .map_err(|_| USimpleError::new(2, "failed to extract time zone offset"))?;
-
-    Ok(
-        OffsetDateTime::from_unix_timestamp(value.naive_local().and_utc().timestamp())
-            .expect("Invalid timestamp")
-            .replace_offset(offset),
-    )
+fn login_time(ut: &Utmpx) -> UResult<Timestamp> {
+    Timestamp::from_nanosecond(ut.login_time().unix_timestamp_nanos())
+        .map_err(|_| USimpleError::new(1, "login timestamp out of range"))
 }
 
 const RUN_LEVEL_STR: &str = "runlevel";
 const REBOOT_STR: &str = "reboot";
 const SHUTDOWN_STR: &str = "shutdown";
 
-struct Last {
-    last_reboot_ut: Option<Utmpx>,
-    last_shutdown_ut: Option<Utmpx>,
-    last_dead_ut: Vec<Utmpx>,
+struct Last<'a> {
+    last_reboot: Option<Timestamp>,
+    last_shutdown: Option<Timestamp>,
+    logouts: Vec<(String, Timestamp)>,
     system: bool,
     dns: bool,
     host_last: bool,
     no_host: bool,
-    file: String,
-    time_format: String,
+    file: &'a Path,
+    zone: TimeZone,
+    time_format: &'a str,
     users: Option<Vec<String>>,
     limit: i32,
-    since: OffsetDateTime,
-    until: OffsetDateTime,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
 }
 
 fn is_numeric(s: &str) -> bool {
     s.chars().all(|c| c.is_numeric())
 }
 
-#[inline]
-fn calculate_time_delta(
-    curr_datetime: &OffsetDateTime,
-    last_datetime: &OffsetDateTime,
-) -> time::Duration {
-    let curr_duration = time::Duration::new(
-        curr_datetime.unix_timestamp(),
-        curr_datetime.nanosecond().try_into().unwrap_or_default(), // nanosecond value is always a value between 0 and 1.000.000.000, shouldn't panic
-    );
-
-    let last_duration = time::Duration::new(
-        last_datetime.unix_timestamp(),
-        last_datetime.nanosecond().try_into().unwrap_or_default(), // nanosecond value is always a value between 0 and 1.000.000.000, shouldn't panic
-    );
-
-    last_duration - curr_duration
-}
-
-#[inline]
-fn duration_string(duration: time::Duration) -> String {
-    let mut seconds = duration.whole_seconds();
+fn duration_string(duration: SignedDuration) -> String {
+    let mut seconds = duration.as_secs();
 
     let days = seconds / 86400;
     seconds -= days * 86400;
@@ -203,13 +163,9 @@ fn find_dns_name(ut: &Utmpx) -> String {
     }
 }
 
-impl Last {
-    const TIME_FULL_FMT: &'static str = "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]:[second] [year]";
-    const END_TIME_SHORT_FMT: &'static str = "[hour]:[minute]";
-    const START_TIME_SHORT_FMT: &'static str =
-        "[weekday repr:short] [month repr:short] [day padding:space] [hour]:[minute]";
-    const TIME_ISO_FMT: &'static str =
-        "[year]-[month]-[day]T[hour]:[minute]:[second][offset_hour sign:mandatory]:[offset_minute]";
+impl Last<'_> {
+    const TIME_FULL_FMT: &'static str = "%a %b %e %H:%M:%S %Y";
+    const TIME_ISO_FMT: &'static str = "%Y-%m-%dT%H:%M:%S%:z";
 
     #[allow(clippy::cognitive_complexity)]
     fn exec(&mut self) -> UResult<()> {
@@ -217,24 +173,21 @@ impl Last {
         // For 'last' output, older output needs to be printed last (FILO), as
         // UtmpxIter does not implement Rev trait. A better implementation
         // might include implementing UtmpxIter as doubly linked
-        Utmpx::iter_all_records_from(&self.file).for_each(|ut| {
+        Utmpx::iter_all_records_from(self.file).for_each(|ut| {
             let UtmpxRecord::Traditional(utmpx) = ut;
             ut_stack.push(*utmpx);
         });
 
         // "begins" is the time of the first record, whatever -n, --since and
         // --until skip
-        let first_ut_time = ut_stack.first().map(|ut| {
-            let first_login_time = ut.login_time();
-            self.utmp_file_time(
-                first_login_time.unix_timestamp(),
-                first_login_time.nanosecond().into(),
-            )
-        });
+        let first_ut_time = ut_stack.first().map(login_time).transpose()?;
 
         let mut counter = 0;
         while let Some(ut) = ut_stack.pop() {
-            if ut.login_time() < self.since || ut.login_time() > self.until {
+            let login = login_time(&ut)?;
+            if self.since.is_some_and(|since| login < since)
+                || self.until.is_some_and(|until| login > until)
+            {
                 continue;
             }
 
@@ -242,183 +195,104 @@ impl Last {
                 break;
             }
             if ut.is_user_process() {
-                let mut dead_proc: Option<Utmpx> = None;
-                if let Some(pos) = self
-                    .last_dead_ut
+                let tty = ut.tty_device();
+                let logout = self
+                    .logouts
                     .iter()
-                    .position(|dead_ut| ut.tty_device() == dead_ut.tty_device())
-                {
-                    dead_proc = Some(self.last_dead_ut.swap_remove(pos));
-                }
-                if self.print_user(&ut, dead_proc.as_ref()) {
+                    .position(|(device, _)| *device == tty)
+                    .map(|pos| self.logouts.swap_remove(pos).1);
+                if self.print_user(&ut, login, logout) {
                     counter += 1;
                 }
             } else if ut.user() == RUN_LEVEL_STR {
-                if self.print_runlevel(&ut) {
+                if self.print_runlevel(&ut, login) {
                     counter += 1;
                 }
             } else if ut.user() == SHUTDOWN_STR {
-                if self.print_shutdown(&ut) {
+                if self.print_shutdown(&ut, login) {
                     counter += 1;
                 }
-                self.last_shutdown_ut = Some(ut);
+                self.last_shutdown = Some(login);
             } else if ut.user() == REBOOT_STR {
-                if self.print_reboot(&ut) {
+                if self.print_reboot(&ut, login) {
                     counter += 1;
                 }
-                self.last_reboot_ut = Some(ut);
+                self.last_reboot = Some(login);
             } else if ut.user() == "" {
                 // Dead process end date
-                self.last_dead_ut.push(ut);
+                self.logouts.push((ut.tty_device(), login));
             }
         }
 
-        let path = std::path::absolute(&self.file)?;
-        let path_str = path
-            .file_name()
-            .ok_or_else(|| {
-                if path.is_dir() {
-                    UIoError::new(io::ErrorKind::InvalidData, "Is a directory")
-                } else {
-                    UIoError::new(io::ErrorKind::Unsupported, "Undefined")
-                }
-            })?
-            .to_str()
-            .ok_or(UIoError::new(
-                io::ErrorKind::InvalidData,
-                "invalid character data (not UTF-8)",
-            ))?;
-
-        if let Some(file_time) = first_ut_time {
-            println!("\n{path_str} begins {file_time}");
+        let path = std::path::absolute(self.file)?;
+        let name = path.file_name().ok_or_else(|| {
+            if path.is_dir() {
+                UIoError::new(io::ErrorKind::InvalidData, "Is a directory")
+            } else {
+                UIoError::new(io::ErrorKind::Unsupported, "Undefined")
+            }
+        })?;
+        let begin = if let Some(first) = first_ut_time {
+            first
         } else {
-            let secs = fs::metadata(&self.file)?.ctime();
-            let nsecs = fs::metadata(&self.file)?.ctime_nsec() as u64;
-            let file_time = self.utmp_file_time(secs, nsecs);
-
-            println!("\n{path_str} begins {file_time}");
-        }
+            let metadata = fs::metadata(self.file)?;
+            Timestamp::new(metadata.ctime(), metadata.ctime_nsec() as i32)
+                .map_err(|_| USimpleError::new(1, "file timestamp out of range"))?
+        };
+        let file_time = self.time_string(begin, Self::TIME_FULL_FMT);
+        let mut output = io::stdout().lock();
+        output.write_all(b"\n")?;
+        output.write_all(name.as_bytes())?;
+        writeln!(output, " begins {file_time}")?;
 
         Ok(())
     }
 
-    #[inline]
-    fn utmp_file_time(&self, secs: i64, nsecs: u64) -> String {
-        let description = match self.time_format.as_str() {
-            "short" | "full" => Self::TIME_FULL_FMT,
-            "iso" => Self::TIME_ISO_FMT,
-            _ => return "".to_string(),
-        };
-
-        let time_format: Vec<time::format_description::FormatItem> =
-            time::format_description::parse(description).unwrap_or_default();
-
-        let time = time::OffsetDateTime::from_unix_timestamp(secs)
-            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
-            + Duration::from_nanos(nsecs);
-
-        let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-
-        time.to_offset(offset)
-            .format(&time_format)
-            .unwrap_or_default()
-    }
-
-    #[inline]
-    fn time_string(&self, ut: &Utmpx) -> String {
-        let description = match self.time_format.as_str() {
-            "short" => Self::START_TIME_SHORT_FMT,
+    fn time_string(&self, time: Timestamp, short_format: &str) -> String {
+        let format = match self.time_format {
+            "short" => short_format,
             "full" => Self::TIME_FULL_FMT,
             "iso" => Self::TIME_ISO_FMT,
-            _ => return "".to_string(),
+            _ => return String::new(),
         };
-
-        // "%b %e %H:%M"
-        let time_format: Vec<time::format_description::FormatItem> =
-            time::format_description::parse(description).unwrap_or_default();
-        ut.login_time().format(&time_format).unwrap_or_default()
+        time.to_zoned(self.zone.clone())
+            .strftime(format)
+            .to_string()
     }
 
-    #[inline]
-    fn end_time_string(&self, user_process_str: Option<&str>, end_ut: &OffsetDateTime) -> String {
-        match user_process_str {
-            Some(val) => val.to_string(),
-            _ => {
-                let description = match self.time_format.as_str() {
-                    "short" => format!("- {}", Self::END_TIME_SHORT_FMT),
-                    "full" => format!("- {}", Self::TIME_FULL_FMT),
-                    "iso" => format!("- {}", Self::TIME_ISO_FMT),
-                    _ => return "".to_string(),
-                };
-
-                // "%H:%M"
-                let time_format: Vec<time::format_description::FormatItem> =
-                    time::format_description::parse(&description).unwrap_or_default();
-                end_ut.format(&time_format).unwrap_or_default()
-            }
-        }
+    fn start_time_string(&self, login: Timestamp) -> String {
+        self.time_string(login, "%a %b %e %H:%M")
     }
 
-    #[inline]
-    fn end_state_string(&self, ut: &Utmpx, dead_ut: Option<&Utmpx>) -> (String, String) {
-        // This function takes a considerable amount of CPU cycles to complete;
-        // root cause seems to be the ut.login_time function, which reads a
-        // file to determine local offset for UTC. Perhaps this function
-        // should be updated to save that UTC offset for subsequent calls
-        let mut proc_status: Option<&str> = None;
-        let curr_datetime = ut.login_time();
-
-        if let Some(dead) = dead_ut {
-            let dead_datetime = dead.login_time();
-            let time_delta = duration_string(calculate_time_delta(&curr_datetime, &dead_datetime));
-            return (
-                self.end_time_string(proc_status, &dead_datetime),
-                time_delta.to_string(),
-            );
+    fn end_state_string(
+        &self,
+        login: Timestamp,
+        logout: Option<Timestamp>,
+        user_process: bool,
+    ) -> (String, String) {
+        if self.time_format == "notime" {
+            return (String::new(), String::new());
         }
-
-        let reboot_datetime: Option<OffsetDateTime>;
-        let shutdown_datetime: Option<OffsetDateTime>;
-        if let Some(reboot) = &self.last_reboot_ut {
-            reboot_datetime = Some(reboot.login_time());
-        } else {
-            reboot_datetime = None;
-        }
-
-        if let Some(shutdown) = &self.last_shutdown_ut {
-            shutdown_datetime = Some(shutdown.login_time());
-        } else {
-            shutdown_datetime = None;
-        }
-
-        if shutdown_datetime.is_none() {
-            if ut.is_user_process() {
-                // If a reboot has occurred since the user logged in, but not shutdown is recorded
-                // then a crash must have occurred.
-                if reboot_datetime.is_some() && reboot_datetime.unwrap() > ut.login_time() {
-                    ("- crash".to_string(), "".to_string())
-                } else {
-                    ("  still logged in".to_string(), "".to_string())
-                }
+        if let Some(end) = logout.or(self.last_shutdown) {
+            let status = if logout.is_none() && user_process {
+                "- down ".to_string()
             } else {
-                ("  still running".to_string(), "".to_string())
-            }
-        } else {
-            let shutdown = shutdown_datetime
-                .unwrap_or_else(|| time::OffsetDateTime::from_unix_timestamp(0).unwrap());
-            let time_delta = duration_string(calculate_time_delta(&curr_datetime, &shutdown));
-            if ut.is_user_process() {
-                proc_status = Some("- down ");
-            }
-            (
-                self.end_time_string(proc_status, &shutdown),
-                time_delta.to_string(),
-            )
+                format!("- {}", self.time_string(end, "%H:%M"))
+            };
+            return (status, duration_string(end.duration_since(login)));
         }
+        let status = if !user_process {
+            "  still running"
+        } else if self.last_reboot.is_some_and(|reboot| reboot > login) {
+            "- crash"
+        } else {
+            "  still logged in"
+        };
+        (status.to_string(), String::new())
     }
 
     #[inline]
-    fn print_runlevel(&self, ut: &Utmpx) -> bool {
+    fn print_runlevel(&self, ut: &Utmpx, login: Timestamp) -> bool {
         if let Some(users) = &self.users {
             if !users
                 .iter()
@@ -430,7 +304,7 @@ impl Last {
         if self.system {
             let curr = (ut.pid() % 256) as u8 as char;
             let runlvline = format!("(to lvl {curr})");
-            let (end_date, delta) = self.end_state_string(ut, None);
+            let (end_date, delta) = self.end_state_string(login, None, false);
             let host = if self.dns {
                 find_dns_name(ut)
             } else {
@@ -439,7 +313,7 @@ impl Last {
             self.print_line(
                 RUN_LEVEL_STR,
                 &runlvline,
-                &self.time_string(ut),
+                &self.start_time_string(login),
                 &host,
                 &end_date,
                 &delta,
@@ -451,7 +325,7 @@ impl Last {
     }
 
     #[inline]
-    fn print_shutdown(&self, ut: &Utmpx) -> bool {
+    fn print_shutdown(&self, ut: &Utmpx, login: Timestamp) -> bool {
         if let Some(users) = &self.users {
             if !users.iter().any(|val| {
                 val.as_str().trim() == "system down" || val.as_str().trim() == ut.user().trim()
@@ -465,11 +339,11 @@ impl Last {
             ut.host()
         };
         if self.system {
-            let (end_date, delta) = self.end_state_string(ut, None);
+            let (end_date, delta) = self.end_state_string(login, None, false);
             self.print_line(
                 SHUTDOWN_STR,
                 "system down",
-                &self.time_string(ut),
+                &self.start_time_string(login),
                 &host,
                 &end_date,
                 &delta,
@@ -481,7 +355,7 @@ impl Last {
     }
 
     #[inline]
-    fn print_reboot(&self, ut: &Utmpx) -> bool {
+    fn print_reboot(&self, ut: &Utmpx, login: Timestamp) -> bool {
         if let Some(users) = &self.users {
             if !users.iter().any(|val| {
                 val.as_str().trim() == ut.user().trim() || val.as_str().trim() == "system boot"
@@ -489,7 +363,7 @@ impl Last {
                 return false;
             }
         }
-        let (end_date, delta) = self.end_state_string(ut, None);
+        let (end_date, delta) = self.end_state_string(login, None, false);
         let host = if self.dns {
             find_dns_name(ut)
         } else {
@@ -498,7 +372,7 @@ impl Last {
         self.print_line(
             REBOOT_STR,
             "system boot",
-            &self.time_string(ut),
+            &self.start_time_string(login),
             &host,
             &end_date,
             &delta,
@@ -508,7 +382,7 @@ impl Last {
     }
 
     #[inline]
-    fn print_user(&self, ut: &Utmpx, dead_ut: Option<&Utmpx>) -> bool {
+    fn print_user(&self, ut: &Utmpx, login: Timestamp, logout: Option<Timestamp>) -> bool {
         if let Some(users) = &self.users {
             if !users.iter().any(|val| {
                 val.as_str().trim() == ut.tty_device().as_str().trim()
@@ -517,20 +391,18 @@ impl Last {
                 return false;
             }
         }
-        let mut p = PathBuf::from("/dev");
-        p.push(ut.tty_device().as_str());
         let host = if self.dns {
             find_dns_name(ut)
         } else {
             ut.host()
         };
 
-        let (end_date, delta) = self.end_state_string(ut, dead_ut);
+        let (end_date, delta) = self.end_state_string(login, logout, true);
 
         self.print_line(
             ut.user().as_ref(),
             ut.tty_device().as_ref(),
-            self.time_string(ut).as_str(),
+            &self.start_time_string(login),
             &host,
             &end_date,
             &delta,

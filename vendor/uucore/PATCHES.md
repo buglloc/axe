@@ -8,6 +8,8 @@ multicall locale inventory (en-US and fr-FR, including shared core and error
 messages) from `locale-source/`. It mirrors the tagged source, except for the
 AXE ptx English help wording.
 
+- Use the applet's argument position for diagnostics and usage, including
+  `axe --applet NAME` and shell dispatch through `--invoke-bundled`.
 - Missing-mode canonicalization detects repeated symlink components before
   expansion and keeps the unresolved component, allowing later `..` traversal.
   Normal and existing-only modes still reject cycles. This also preserves

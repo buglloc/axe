@@ -8,8 +8,7 @@ Source: `uu_pidof` 0.0.1 from `https://github.com/uutils/procps`, revision
   process names containing spaces distinct.
 - Check `/proc/<pid>/exe` and retain the worker-name fallback, including the
   existing `--scripts` prefix rule, while preserving raw Unix argument bytes.
-- Use a standalone manifest with explicit procps/uucore revisions and no
-  workspace path dependency; AXE owns the lockfile and applet registration.
+- Share AXE's `uucore` and local `uu_pgrep` matcher with `pidwait`.
 
 Upstreamability: argument-boundary and executable-path matching target procps
 and are intended for upstream; no upstream issue or commit is recorded in AXE.

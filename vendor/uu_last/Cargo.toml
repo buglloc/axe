@@ -11,8 +11,8 @@ path = "src/last.rs"
 doctest = false
 
 [dependencies]
-uucore = "=0.2.2"
-uucore-records = { package = "uucore", version = "=0.13.0", features = ["utmpx"] }
+uucore = { version = "=0.13.0", features = ["utmpx"] }
 clap = { version = "4.4", features = ["wrap_help", "cargo"] }
 dns-lookup = "4.0.0"
-parse_datetime = "0.11.0"
+jiff = "0.2.46"
+parse_datetime = "0.17.0"

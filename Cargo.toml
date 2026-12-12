@@ -154,9 +154,6 @@ uucore = { path = "vendor/uucore" }
 [patch."https://github.com/reubeno/brush"]
 brush-core = { path = "vendor/brush-core" }
 
-[patch."https://github.com/uutils/procps"]
-uu_pgrep = { path = "vendor/uu_pgrep" }
-
 [profile.release]
 opt-level = "s"
 strip = true

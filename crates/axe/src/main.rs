@@ -365,10 +365,11 @@ impl<'a> DirectInvocation<'a> {
             return None;
         }
 
-        // Only `axe NAME` puts the applet name at argv[1]; the other routes
-        // either set argv[0] to it or leave it at a later position.
-        if matches!(self.route, Route::Positional) {
-            applets::mark_applet_as_second_arg();
+        // uucore reads process argv, not the arguments passed to uumain.
+        match self.route {
+            Route::Explicit | Route::Hidden => uucore::set_utility_arg_index(2),
+            Route::Positional => uucore::set_utility_arg_index(1),
+            Route::BusyBox | Route::Managed => {}
         }
         sigpipe::restore_for_applet();
         let code = brush_shell::bundled::invoke_installed(name, self.args.iter().cloned())

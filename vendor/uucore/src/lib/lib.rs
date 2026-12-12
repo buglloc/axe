@@ -190,7 +190,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::wasi::ffi::{OsStrExt, OsStringExt};
 use std::str::Utf8Chunk;
 use std::sync::LazyLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{iter, str};
 
 /// Disables the custom signal handlers installed by Rust for stack-overflow handling. With those custom signal handlers processes ignore the first SIGBUS and SIGSEGV signal they receive.
@@ -372,16 +372,12 @@ pub fn localized_help_template_with_colors(
     template
 }
 
-/// Used to check if the utility is the second argument.
-/// Used to check if we were called as a multicall binary (`coreutils <utility>`)
-pub fn get_utility_is_second_arg() -> bool {
-    macros::UTILITY_IS_SECOND_ARG.load(Ordering::SeqCst)
-}
+static UTILITY_ARG_INDEX: AtomicUsize = AtomicUsize::new(0);
 
-/// Change the value of `UTILITY_IS_SECOND_ARG` to true
-/// Used to specify that the utility is the second argument.
-pub fn set_utility_is_second_arg() {
-    macros::UTILITY_IS_SECOND_ARG.store(true, Ordering::SeqCst);
+/// Set the position of the applet name in process argv before the first
+/// call to `util_name` or `execution_phrase`.
+pub fn set_utility_arg_index(index: usize) {
+    UTILITY_ARG_INDEX.store(index, Ordering::Relaxed);
 }
 
 // args_os() can be expensive to call, it copies all of argv before iterating.
@@ -392,7 +388,7 @@ static ARGV: LazyLock<Vec<OsString>> = LazyLock::new(|| wild::args_os().collect(
 static ARGV: LazyLock<Vec<OsString>> = LazyLock::new(|| std::env::args_os().collect());
 
 static UTIL_NAME: LazyLock<String> = LazyLock::new(|| {
-    let base_index = usize::from(get_utility_is_second_arg());
+    let base_index = UTILITY_ARG_INDEX.load(Ordering::Relaxed);
     let is_man = usize::from(ARGV[base_index].eq("manpage"));
     let argv_index = base_index + is_man;
 
@@ -412,14 +408,11 @@ pub fn util_name() -> &'static str {
 }
 
 static EXECUTION_PHRASE: LazyLock<String> = LazyLock::new(|| {
-    if get_utility_is_second_arg() {
-        ARGV.iter()
-            .take(2)
-            .map(|os_str| os_str.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        ARGV[0].to_string_lossy().into_owned()
+    match UTILITY_ARG_INDEX.load(Ordering::Relaxed) {
+        0 => ARGV[0].to_string_lossy().into_owned(),
+        1 => format!("{} {}", ARGV[0].to_string_lossy(), ARGV[1].to_string_lossy()),
+        // The dispatch flag is not part of the command a shell user types.
+        _ => util_name().to_owned(),
     }
 });
 

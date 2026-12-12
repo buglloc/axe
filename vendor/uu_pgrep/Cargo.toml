@@ -13,7 +13,7 @@ license = "MIT"
 clap = { version = "4.5.4", features = ["wrap_help", "cargo", "env"] }
 regex = "1.10.4"
 rustix = { version = "1.1.2", features = ["fs", "process", "param", "thread"] }
-uucore = { version = "=0.12.0", features = ["entries", "signals"] }
+uucore = { version = "=0.13.0", features = ["entries", "signals"] }
 walkdir = "2.5.0"
 
 [lib]

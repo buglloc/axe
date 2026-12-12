@@ -43,23 +43,31 @@ fn run(scratch: &Scratch, applet: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[test]
-fn last_reads_wtmp_in_reverse_order_and_pairs_logout_with_login() {
-    let scratch = Scratch::new("last-wtmp");
-    let wtmp = scratch.path().join("wtmp");
+fn write_wtmp<const N: usize>(path: &Path, entries: [(i16, &[u8; 5], &[u8], i32); N]) {
     // The x86-64 Linux wtmp format uses 384-byte records and 32-bit timestamps.
-    let mut records = [[0_u8; 384]; 3];
-    for (record, (kind, tty, user, timestamp)) in records.iter_mut().zip([
-        (7_i16, b"pts/1", &b"alice"[..], 1_700_000_000_i32),
-        (8, b"pts/1", &b""[..], 1_700_000_120),
-        (7, b"pts/2", &b"bob"[..], 1_700_000_180),
-    ]) {
+    let mut records = [[0_u8; 384]; N];
+    for (record, (kind, tty, user, timestamp)) in records.iter_mut().zip(entries) {
         record[..2].copy_from_slice(&kind.to_ne_bytes());
         record[8..13].copy_from_slice(tty);
         record[44..44 + user.len()].copy_from_slice(user);
         record[340..344].copy_from_slice(&timestamp.to_ne_bytes());
     }
-    fs::write(&wtmp, records.as_flattened()).expect("write wtmp records");
+    fs::write(path, records.as_flattened()).expect("write wtmp records");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_reads_wtmp_in_reverse_order_and_pairs_logout_with_login() {
+    let scratch = Scratch::new("last-wtmp");
+    let wtmp = scratch.path().join("wtmp");
+    write_wtmp(
+        &wtmp,
+        [
+            (7, b"pts/1", b"alice", 1_700_000_000),
+            (8, b"pts/1", b"", 1_700_000_120),
+            (7, b"pts/2", b"bob", 1_700_000_180),
+        ],
+    );
 
     let output = run(
         &scratch,
@@ -75,6 +83,63 @@ fn last_reads_wtmp_in_reverse_order_and_pairs_logout_with_login() {
     assert!(latest.ends_with("still logged in"), "{stdout}");
     assert!(previous.starts_with("alice    pts/1"), "{stdout}");
     assert!(previous.ends_with("(00:02)"), "{stdout}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_distinguishes_the_two_local_hours_at_the_end_of_dst() {
+    let scratch = Scratch::new("last-dst");
+    let wtmp = scratch.path().join("wtmp");
+    write_wtmp(
+        &wtmp,
+        [
+            (7, b"pts/1", b"alice", 1_730_611_800),
+            (8, b"pts/1", b"", 1_730_615_400),
+        ],
+    );
+
+    let last = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_axe"))
+            .env_clear()
+            .env("HOME", scratch.path())
+            .env("AXE_STORE_MODE", "off")
+            .env("PATH", "/nonexistent")
+            .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            .args(["last", "-f"])
+            .arg(&wtmp)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = last(&["--time-format=iso", "--since", "2024-11-03T01:30:00-04:00"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("2024-11-03T01:30:00-04:00 - 2024-11-03T01:30:00-05:00 (01:00)"),
+        "{text}"
+    );
+    let later = last(&["--since", "2024-11-03T01:30:00-05:00"]);
+    assert!(later.status.success(), "{later:?}");
+    assert!(!String::from_utf8_lossy(&later.stdout).contains("alice"));
+}
+
+#[test]
+fn last_rejects_an_unknown_time_format() {
+    let scratch = Scratch::new("last-format");
+    let bad_format = run(&scratch, "last", &["--time-format=invalid"]);
+    assert!(!bad_format.status.success());
+    assert!(bad_format.stderr.starts_with(b"last: unknown time format"));
+}
+
+#[test]
+fn explicit_applet_help_names_the_command_not_the_launcher() {
+    let scratch = Scratch::new("applet-help");
+    for applet in ["dmesg", "hexdump", "last", "mountpoint"] {
+        let output = run(&scratch, applet, &["--help"]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(&format!("Usage: {applet} ")), "{text}");
+    }
 }
 
 #[test]

@@ -10,10 +10,7 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use uucore::error::{set_exit_code, strip_errno, UResult, USimpleError};
-use uucore::{format_usage, help_about, help_usage};
-
-const ABOUT: &str = help_about!("mountpoint.md");
-const USAGE: &str = help_usage!("mountpoint.md");
+use uucore::format_usage;
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
@@ -142,8 +139,8 @@ fn is_mountpoint(_path: &Path) -> std::io::Result<bool> {
 pub fn uu_app() -> Command {
     Command::new(uucore::util_name())
         .version(crate_version!())
-        .about(ABOUT)
-        .override_usage(format_usage(USAGE))
+        .about("See if a directory or file is a mountpoint")
+        .override_usage(format_usage("{} [-d|-q] directory|file\n{} -x device"))
         .infer_long_args(true)
         .arg(
             Arg::new("quiet")

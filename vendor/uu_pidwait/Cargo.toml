@@ -1,0 +1,21 @@
+[package]
+name = "uu_pidwait"
+version = "0.0.1"
+edition = "2021"
+repository = "https://github.com/uutils/procps/tree/main/src/uu/pidwait"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5.4", features = ["wrap_help", "cargo", "env"] }
+uucore = { version = "=0.13.0", features = ["entries"] }
+uu_pgrep = { path = "../uu_pgrep" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.2", features = ["event", "process"] }
+
+[lib]
+path = "src/pidwait.rs"
+
+[[bin]]
+name = "pidwait"
+path = "src/main.rs"

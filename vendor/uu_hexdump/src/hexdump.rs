@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use clap::{crate_version, Arg, ArgAction, Command};
 use uucore::{
     error::{set_exit_code, UResult, USimpleError},
-    format_usage, help_about, help_usage,
+    format_usage,
     parser::parse_size,
 };
 
@@ -172,9 +172,6 @@ impl ChainedFileReader {
         }
     }
 }
-
-const ABOUT: &str = help_about!("hexdump.md");
-const USAGE: &str = help_usage!("hexdump.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DisplayFormat {
@@ -377,9 +374,9 @@ where
 pub fn uu_app() -> Command {
     Command::new(uucore::util_name())
         .version(crate_version!())
-        .about(ABOUT)
+        .about("Display file contents in hexadecimal, decimal, octal, or ascii")
         .after_help("Supported formats: -b -c -C -d -o -x -X. Format strings (-e) and format files (-f) are not supported.")
-        .override_usage(format_usage(USAGE))
+        .override_usage(format_usage("{} [options] <file>..."))
         .infer_long_args(true)
         .arg(
             Arg::new("one-byte-octal")

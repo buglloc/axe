@@ -4,7 +4,8 @@
 // file that was distributed with this source code.
 
 use clap::{crate_version, Arg, ArgAction, Command};
-use uucore::{format_usage, help_about, help_usage};
+use std::path::PathBuf;
+use uucore::format_usage;
 
 mod platform;
 
@@ -21,8 +22,8 @@ mod options {
     pub const FILE: &str = "file";
 }
 
-const ABOUT: &str = help_about!("last.md");
-const USAGE: &str = help_usage!("last.md");
+const ABOUT: &str = "Show a listing of last logged in users.";
+const USAGE: &str = "{} [options] [<username>...] [<tty>...]";
 
 #[uucore::main]
 use platform::uumain;
@@ -38,6 +39,7 @@ pub fn uu_app() -> Command {
                 .short('f')
                 .long("file")
                 .action(ArgAction::Set)
+                .value_parser(clap::value_parser!(PathBuf))
                 .default_value("/var/log/wtmp")
                 .help("use a specific file instead of /var/log/wtmp")
                 .required(false),

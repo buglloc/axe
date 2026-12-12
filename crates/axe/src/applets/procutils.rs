@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::io::Write;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
@@ -102,14 +101,6 @@ pub fn pkill(args: Vec<OsString>) -> i32 {
     )
 }
 
-pub fn pidof(args: Vec<OsString>) -> i32 {
-    run_uutil("uu_pidof", args, uu_pidof::uumain)
-}
-
-pub fn pidwait(args: Vec<OsString>) -> i32 {
-    run_uutil("uu_pidwait", args, uu_pidwait::uumain)
-}
-
 pub fn watch(mut args: Vec<OsString>) -> i32 {
     if let Ok(matches) = procutils_watch::Args::command().try_get_matches_from(args.clone())
         && matches.get_flag("exec")
@@ -122,27 +113,6 @@ pub fn watch(mut args: Vec<OsString>) -> i32 {
         return 4;
     }
     parse_and_run::<procutils_watch::Args>(args, procutils_watch::run)
-}
-
-fn run_uutil(
-    util_crate_name: &str,
-    args: Vec<OsString>,
-    run: impl FnOnce(std::vec::IntoIter<OsString>) -> i32,
-) -> i32 {
-    procps_uucore::panic::preserve_inherited_sigpipe();
-    procps_uucore::panic::mute_sigpipe_panic();
-
-    let name = procps_uucore::get_canonical_util_name(util_crate_name);
-    if let Err(error) = procps_uucore::locale::setup_localization(name) {
-        eprintln!("axe: could not initialize localization for '{name}': {error}");
-        return 99;
-    }
-
-    let code = run(args.into_iter());
-    if let Err(error) = std::io::stdout().flush() {
-        eprintln!("axe: error flushing stdout: {error}");
-    }
-    code
 }
 
 fn parse_and_run<A: Parser>(args: Vec<OsString>, run: fn(A) -> ExitCode) -> i32 {

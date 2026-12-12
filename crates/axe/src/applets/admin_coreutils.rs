@@ -339,10 +339,13 @@ pub fn commands() -> HashMap<String, AppletFn> {
     register!(commands, "chown", uu_chown);
     #[cfg(unix)]
     register!(commands, "chroot", uu_chroot);
+    #[cfg(target_os = "linux")]
+    register!(commands, "dmesg", uu_dmesg);
     #[cfg(unix)]
     commands.insert("groups".to_string(), groups as AppletFn);
     #[cfg(not(unix))]
     register!(commands, "groups", uu_groups);
+    register!(commands, "hexdump", uu_hexdump);
     #[cfg(unix)]
     register!(commands, "hostid", uu_hostid);
     #[cfg(unix)]
@@ -352,13 +355,21 @@ pub fn commands() -> HashMap<String, AppletFn> {
     #[cfg(unix)]
     register!(commands, "install", uu_install);
     register!(commands, "kill", uu_kill);
+    #[cfg(target_os = "linux")]
+    register!(commands, "last", uu_last);
     register!(commands, "logname", uu_logname);
     register!(commands, "mkfifo", uu_mkfifo);
     register!(commands, "mknod", uu_mknod);
+    #[cfg(target_os = "linux")]
+    register!(commands, "mountpoint", uu_mountpoint);
     #[cfg(unix)]
     register!(commands, "nice", uu_nice);
     commands.insert("nohup".to_string(), nohup as AppletFn);
     register!(commands, "pathchk", uu_pathchk);
+    #[cfg(target_os = "linux")]
+    register!(commands, "pidof", uu_pidof);
+    #[cfg(target_os = "linux")]
+    register!(commands, "pidwait", uu_pidwait);
     #[cfg(unix)]
     register!(commands, "pinky", uu_pinky);
     register!(commands, "stat", uu_stat);

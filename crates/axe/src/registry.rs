@@ -677,8 +677,6 @@ pub fn build(
         ("hugetop".into(), crate::applets::hugetop as BundledFn),
         ("killall".into(), crate::applets::killall as BundledFn),
         ("pgrep".into(), crate::applets::pgrep as BundledFn),
-        ("pidof".into(), crate::applets::pidof as BundledFn),
-        ("pidwait".into(), crate::applets::pidwait as BundledFn),
         ("pkill".into(), crate::applets::pkill as BundledFn),
         ("pmap".into(), crate::applets::pmap as BundledFn),
         ("ps".into(), crate::applets::ps as BundledFn),
@@ -693,7 +691,6 @@ pub fn build(
         ("w".into(), crate::applets::w as BundledFn),
         ("watch".into(), crate::applets::watch as BundledFn),
     ]);
-    commands.extend_bundled(crate::applets::util_linux::commands());
     commands.insert_bundled("tree", None, crate::applets::tree as BundledFn);
     commands.insert_bundled("which", None, crate::applets::which as BundledFn);
     commands.insert_bundled("sshd", None, crate::applets::sshd as BundledFn);
