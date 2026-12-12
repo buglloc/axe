@@ -221,6 +221,9 @@ those bytes. `which` does not parse shell aliases or functions.
 
 `find -printf` and `-fprintf` emit pathname directives byte-for-byte on Unix,
 including invalid UTF-8, and `-regex`/`-iregex` accept byte-oriented operands.
+Unknown time suffixes print literally (`%TQ` prints `%Q`). For access,
+change and modification times, AXE also accepts `f` for nanoseconds, `q`
+for the quarter and `v` for a date such as ` 3-Nov-2024`.
 Output write failures report an error and return status 1. `xargs` supports
 GNU logical EOF options `-E`, legacy `-e`, and `--eof`; the marker is ignored
 with `-0` and `-d`.

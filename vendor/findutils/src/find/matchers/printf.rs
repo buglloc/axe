@@ -51,6 +51,28 @@ enum TimeFormat {
 }
 
 impl TimeFormat {
+    fn from_suffix(suffix: char) -> Option<Self> {
+        let format = match suffix {
+            '@' => return Some(Self::SinceEpoch),
+            's' => return Some(Self::EpochSeconds),
+            // GNU find appends a literal zero after all nine nanosecond digits.
+            '+' => "%F+%T.%9f0",
+            'S' => "%S.%9f0",
+            'T' | 'X' => "%T.%9f0",
+            // Spell out the C locale forms rather than Jiff's unknown locale.
+            'c' => "%a %b %e %T %Y",
+            'r' => "%I:%M:%S %p",
+            'x' => "%D",
+            'v' => "%e-%b-%Y",
+            'f' => "%9f",
+            c if "%ABCDFGHIMPRUVWYZabdeghjklmnpqtuwyz".contains(c) => {
+                return Some(Self::Strftime(format!("%{c}")));
+            }
+            _ => return None,
+        };
+        Some(Self::Strftime(format.to_owned()))
+    }
+
     fn apply(&self, time: SystemTime) -> Result<String, Box<dyn Error>> {
         let format = match self {
             Self::SinceEpoch | Self::EpochSeconds => {
@@ -115,6 +137,8 @@ enum FormatDirective {
     Sparseness,
     // %t, %Tk
     ModificationTime(TimeFormat),
+    // Unknown strftime conversions are strings subject to width and precision.
+    TimeLiteral([u8; 2]),
     // %u, %U
     User { as_name: bool },
     // %y, %Y
@@ -203,6 +227,7 @@ impl FormatStringParser<'_> {
         self.advance_one()?;
 
         if first == 'c' {
+            self.string = "";
             Ok(FormatComponent::Flush)
         } else {
             let c = match first {
@@ -259,34 +284,15 @@ impl FormatStringParser<'_> {
         }
     }
 
-    fn parse_time_specifier(&mut self, first: char) -> Result<TimeFormat, Box<dyn Error>> {
-        let format = match self.advance_one()? {
-            '@' => return Ok(TimeFormat::SinceEpoch),
-            's' => return Ok(TimeFormat::EpochSeconds),
-            // GNU find appends a literal zero after all nine nanosecond digits.
-            '+' => "%F+%T.%9f0",
-            'S' => "%S.%9f0",
-            'T' | 'X' => "%T.%9f0",
-            // Spell out the C locale forms rather than Jiff's unknown locale.
-            'c' => "%a %b %e %T %Y",
-            'r' => "%I:%M:%S %p",
-            'x' => "%D",
-            'v' => "%e-%b-%Y",
-            'f' => "%9f",
-            c if "%ABCDFGHIMPRUVWYZabdeghjklmnpqtuwyz".contains(c) => {
-                return Ok(TimeFormat::Strftime(format!("%{c}")));
-            }
-            c => return Err(format!("Invalid time specifier: %{first}{c}").into()),
-        };
-        Ok(TimeFormat::Strftime(format.to_owned()))
-    }
-
-    fn parse_format_specifier(&mut self) -> Result<FormatComponent, Box<dyn Error>> {
+    fn parse_format_specifier(
+        &mut self,
+        components: &mut Vec<FormatComponent>,
+    ) -> Result<(), Box<dyn Error>> {
         let start = self.string;
         let mut justify = Justify::Right;
         let mut flags = Flags::default();
-        loop {
-            match self.front()? {
+        while let Ok(c) = self.front() {
+            match c {
                 ' ' => flags.space = true,
                 '+' => flags.plus = true,
                 '#' => flags.alternate = true,
@@ -298,13 +304,13 @@ impl FormatStringParser<'_> {
             self.advance_one().unwrap();
         }
         // GNU find only takes `0` after the other flags.
-        if self.front()? == '0' {
+        if self.string.starts_with('0') {
             flags.zero = true;
             self.advance_one()?;
         }
 
         let width = self.parse_format_width()?;
-        let precision = if self.front()? == '.' {
+        let precision = if self.string.starts_with('.') {
             self.advance_one()?;
             // A precision too large for usize is still too large to print, so
             // saturate it; print() reports it as GNU find does.
@@ -316,19 +322,55 @@ impl FormatStringParser<'_> {
             None
         };
 
-        let first = self.advance_one()?;
-        if first == '%' {
-            return Ok(FormatComponent::Literal("%".to_owned()));
-        }
-
-        let directive = match first {
+        let first = self.advance_one().map_err(|_| {
+            if start.is_empty() {
+                "error: % at end of format string"
+            } else {
+                "error: the format directive `%' is reserved for future use"
+            }
+        })?;
+        let directive = |directive| FormatComponent::Directive {
+            directive,
+            width,
+            precision,
+            justify,
+            flags,
+        };
+        let value = match first {
+            '%' => {
+                components.push(FormatComponent::Literal("%".to_owned()));
+                return Ok(());
+            }
+            'A' | 'C' | 'T' => {
+                if self.string.is_empty() {
+                    eprintln!(
+                        "{}: warning: format directive `%{first}' should be followed by another character",
+                        crate::find::program_name()
+                    );
+                    components.push(FormatComponent::Literal(format!("%{start}")));
+                    return Ok(());
+                }
+                let suffix = self.advance_one()?;
+                let Some(format) = TimeFormat::from_suffix(suffix) else {
+                    // GNU consumes one byte, so padding and precision exclude
+                    // any remaining bytes of a multibyte character.
+                    let mut buf = [0; 4];
+                    let bytes = suffix.encode_utf8(&mut buf).as_bytes();
+                    components.push(directive(FormatDirective::TimeLiteral([b'%', bytes[0]])));
+                    components.extend(bytes[1..].iter().copied().map(FormatComponent::Byte));
+                    return Ok(());
+                };
+                match first {
+                    'A' => FormatDirective::AccessTime(format),
+                    'C' => FormatDirective::ChangeTime(format),
+                    _ => FormatDirective::ModificationTime(format),
+                }
+            }
             'a' => FormatDirective::AccessTime(TimeFormat::Ctime),
-            'A' => FormatDirective::AccessTime(self.parse_time_specifier(first)?),
             'b' => FormatDirective::Blocks {
                 large_blocks: false,
             },
             'c' => FormatDirective::ChangeTime(TimeFormat::Ctime),
-            'C' => FormatDirective::ChangeTime(self.parse_time_specifier(first)?),
             'd' => FormatDirective::Depth,
             'D' => FormatDirective::Device,
             'f' => FormatDirective::Basename,
@@ -352,7 +394,6 @@ impl FormatStringParser<'_> {
             's' => FormatDirective::Size,
             'S' => FormatDirective::Sparseness,
             't' => FormatDirective::ModificationTime(TimeFormat::Ctime),
-            'T' => FormatDirective::ModificationTime(self.parse_time_specifier(first)?),
             'u' => FormatDirective::User { as_name: true },
             'U' => FormatDirective::User { as_name: false },
             'y' => FormatDirective::Type {
@@ -366,17 +407,13 @@ impl FormatStringParser<'_> {
                     crate::find::program_name()
                 );
                 let text = &start[..start.len() - self.string.len()];
-                return Ok(FormatComponent::Literal(format!("%{text}")));
+                components.push(FormatComponent::Literal(format!("%{text}")));
+                return Ok(());
             }
         };
 
-        Ok(FormatComponent::Directive {
-            directive,
-            width,
-            precision,
-            justify,
-            flags,
-        })
+        components.push(directive(value));
+        Ok(())
     }
 
     pub fn parse(&mut self) -> Result<FormatString, Box<dyn Error>> {
@@ -394,12 +431,11 @@ impl FormatStringParser<'_> {
 
             // safe to unwrap: we've only advanced as far as 'i', which is right
             // before the character it identified.
-            let component = match self.advance_one().unwrap() {
-                '\\' => self.parse_escape_sequence()?,
-                '%' => self.parse_format_specifier()?,
+            match self.advance_one().unwrap() {
+                '\\' => components.push(self.parse_escape_sequence()?),
+                '%' => self.parse_format_specifier(&mut components)?,
                 _ => panic!("{}", "Stopped at unexpected character: {self.string}"),
-            };
-            components.push(component);
+            }
         }
 
         if !self.string.is_empty() {
@@ -534,7 +570,7 @@ fn str_bytes(s: Cow<'_, str>) -> Cow<'_, [u8]> {
 
 fn format_directive<'entry>(
     file_info: &'entry WalkEntry,
-    directive: &FormatDirective,
+    directive: &'entry FormatDirective,
 ) -> Result<FormatContent<'entry>, Box<dyn Error>> {
     let meta = || file_info.metadata();
 
@@ -634,6 +670,7 @@ fn format_directive<'entry>(
         FormatDirective::Inode => meta()?.ino().to_string().into(),
 
         FormatDirective::ModificationTime(tf) => tf.apply(meta()?.modified()?)?.into(),
+        FormatDirective::TimeLiteral(bytes) => FormatContent::Bytes(Cow::Borrowed(bytes)),
 
         FormatDirective::Path {
             strip_starting_point,
@@ -944,7 +981,6 @@ mod tests {
                 FormatComponent::Byte(b'a'),
                 FormatComponent::Literal("de".to_owned()),
                 FormatComponent::Flush,
-                FormatComponent::Literal("f".to_owned())
             ]
         );
 
@@ -1002,7 +1038,6 @@ mod tests {
             FormatString::parse("\\€").unwrap().components,
             vec![FormatComponent::Literal("\\€".to_owned())]
         );
-        assert!(FormatString::parse("%A€").is_err());
     }
 
     #[test]
@@ -1085,7 +1120,6 @@ mod tests {
         );
 
         assert!(FormatString::parse("%").is_err());
-        assert!(FormatString::parse("%A!").is_err());
     }
 
     #[test]

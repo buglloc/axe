@@ -306,6 +306,88 @@ fn find_printf_and_regex_preserve_raw_path_bytes() {
 }
 
 #[test]
+fn find_formats_time_suffixes_and_keeps_unknown_conversions_literal() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let scratch = Scratch::new("find-time");
+    let file = fs::File::create(scratch.path().join("stamp")).unwrap();
+    file.set_times(
+        fs::FileTimes::new()
+            .set_accessed(UNIX_EPOCH - Duration::from_millis(125))
+            .set_modified(UNIX_EPOCH + Duration::from_millis(1_704_070_923_125)),
+    )
+    .unwrap();
+    let meta = file.metadata().unwrap();
+    let result = command(scratch.path(), "find")
+        .args([
+            "stamp",
+            "-printf",
+            concat!(
+                "%TA|%TB|%TC|%TD|%TE|%TF|%TG|%TH|%TI|%TJ|%TK|%TL|%TM|",
+                "%TN|%TO|%TP|%TQ|%TR|%TS|%TT|%TU|%TV|%TW|%TX|%TY|%TZ\\n",
+                "%Ta|%Tb|%Tc|%Td|%Te|%Tf|%Tg|%Th|%Ti|%Tj|%Tk|%Tl|%Tm|",
+                "%Tn|%To|%Tp|%Tq|%Tr|%Ts|%Tt|%Tu|%Tv|%Tw|%Tx|%Ty|%Tz\\n",
+            ),
+            "-fprintf",
+            "times",
+            "%A@|%As|%.5A@|%A+|%C@|%4AQ|%-4CJ|%.1TQ|%T%|%T!|%5Té|%.1Té|%f",
+        ])
+        .output()
+        .unwrap();
+    success(&result);
+    assert_eq!(
+        result.stdout,
+        concat!(
+            "Monday|January|20|01/01/24|%E|2024-01-01|2024|01|01|%J|%K|%L|02|",
+            "%N|%O|am|%Q|01:02|03.1250000000|01:02:03.1250000000|00|01|01|",
+            "01:02:03.1250000000|2024|UTC\n",
+            "Mon|Jan|Mon Jan  1 01:02:03 2024|01| 1|125000000|24|Jan|%i|001| 1| 1|01|",
+            "\n|%o|AM|1|01:02:03 AM|1704070923|\t|1| 1-Jan-2024|1|01/01/24|24|+0000\n",
+        )
+        .as_bytes()
+    );
+    let mut expected = format!(
+        "-1.8750000000|-1|-1.87|1969-12-31+23:59:59.8750000000|{}.{:09}0|",
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+    .into_bytes();
+    expected.extend_from_slice(b"  %Q|%J  |%|%|%!|   %\xc3\xa9|%\xa9|stamp");
+    assert_eq!(fs::read(scratch.path().join("times")).unwrap(), expected);
+}
+
+#[test]
+fn find_warns_on_missing_time_suffix_but_rejects_a_trailing_percent() {
+    let scratch = Scratch::new("find-time-incomplete");
+    let result = command(scratch.path(), "find")
+        .args([".", "-maxdepth", "0"])
+        .args(["-printf", "%-8.3A", "-printf", "%C"])
+        .args(["-fprintf", "times", "end%T", "-printf", "\\c%T"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(0), "{result:?}");
+    assert_eq!(result.stdout, b"%-8.3A%C");
+    assert_eq!(fs::read(scratch.path().join("times")).unwrap(), b"end%T");
+    assert_eq!(
+        result.stderr,
+        concat!(
+            "find: warning: format directive `%A' should be followed by another character\n",
+            "find: warning: format directive `%C' should be followed by another character\n",
+            "find: warning: format directive `%T' should be followed by another character\n",
+        )
+        .as_bytes()
+    );
+
+    let result = command(scratch.path(), "find")
+        .args([".", "-printf", "%TQ%"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, b"find: error: % at end of format string\n");
+}
+
+#[test]
 fn find_exec_preserves_byte_literals_and_embedded_path_replacement() {
     let scratch = Scratch::new("find-exec");
     let name = OsStr::from_bytes(b"raw-\xff");

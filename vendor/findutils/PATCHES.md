@@ -17,8 +17,12 @@ provenance, not a local AXE edit. Archive SHA-256:
 - Keep `-printf`/`-fprintf` pathname directives byte-oriented before upstream's
   precision, flag, padding, and output-error handling.
 - Use Jiff for local timestamps in `-ls`, `-printf`, and `-daystart`. Keep
-  GNU find's fixed-width fractions and signed epoch seconds. Compare `-newerXY`
-  against the requested reference field or a nanosecond-precision date.
+  GNU find's fixed-width fractions and signed epoch seconds. For `-printf`
+  and `-fprintf`, print unknown time suffixes literally (`%TQ` → `%Q`) and
+  warn on a missing suffix. Retain the `f` (nanoseconds), `q` (quarter), and
+  `v` (space-padded day, abbreviated month, year) extensions for `%A`, `%C`,
+  and `%T`. Compare `-newerXY` against the requested reference field or a
+  nanosecond-precision date.
 - Activate the requested C/locale byte collation and ctype state around find's
   matching work so raw-byte glob/regex behavior follows GNU find in the C
   locale without changing process-global locale state.
