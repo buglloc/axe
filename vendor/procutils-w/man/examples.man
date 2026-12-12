@@ -13,10 +13,11 @@ Show only sessions belonging to user \fIalice\fR.
 Add the \fIFROM\fR column to see where each session was opened from
 (SSH host, display, or local seat).
 .TP
-.B w \-fi
-Same as \fB\-f\fR but show IP addresses instead of resolved
-hostnames in the \fIFROM\fR column. Faster on hosts where reverse
-DNS is slow.
+.B w \-i
+Show the recorded IP address in \fIFROM\fR when available.
+.TP
+.B w \-ct
+Show container uptime and active terminals, including those without a login record.
 .TP
 .B w \-p
 Show the login PID and the foreground PID side by side in the
@@ -26,5 +27,4 @@ Show the login PID and the foreground PID side by side in the
 Count active sessions without the header noise.
 .TP
 .B w \-o
-Old-style output: idle times below one minute show as a blank cell.
-Useful when sub-minute precision is just visual clutter.
+Old-style output: leave intervals of one minute or less blank.

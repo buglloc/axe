@@ -1,5 +1,5 @@
 # Vendored from procutils-w 0.2.0; see .cargo_vcs_info.json for upstream provenance.
-# AXE changes: missing utmp is an empty session table; -h suppresses both headings.
+# AXE changes are recorded in PATCHES.md.
 [package]
 name = "procutils-w"
 version = "0.2.0"
@@ -14,6 +14,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 clap = { version = "4", features = ["derive", "wrap_help"] }
 jiff = "1.1.1"
+libc = "0.2"
 procfs = "0.18"
 procutils-common = "0.2.0"
 

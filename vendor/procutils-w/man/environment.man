@@ -1,9 +1,12 @@
 .TP
+.B PROCPS_CONTAINER
+If set, measure uptime from the start of PID 1, as with \fB\-c\fR.
+.TP
 .B PROCPS_USERLEN
-Width of the \fIUSER\fR column, in characters. Defaults to 8. Useful
-when login names are longer than the default and would otherwise be
-truncated.
+Width of the \fIUSER\fR column, from 8 to 32. Defaults to 8.
 .TP
 .B PROCPS_FROMLEN
-Width of the \fIFROM\fR column, in characters. Defaults to 16. Only
-relevant under \fB\-f\fR.
+Width of the \fIFROM\fR column, from 8 to 256. Defaults to 16.
+.TP
+.B COLUMNS
+Output width used to limit the command line if the terminal size is unavailable.

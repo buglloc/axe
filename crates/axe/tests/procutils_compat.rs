@@ -416,7 +416,7 @@ fn memory_fixture() -> Scratch {
     fs::write(scratch.0.join("meminfo"), MEMINFO).unwrap();
     write_vmstat(&scratch.0, 10240, 20480);
     fs::write(scratch.0.join("uptime"), b"20.00 10.00\n").unwrap();
-    fs::create_dir(scratch.0.join("empty-run")).unwrap();
+    fs::create_dir_all(scratch.0.join("var/run")).unwrap();
     scratch
 }
 
@@ -468,8 +468,15 @@ fn namespace_command(root: &Path, mode: &str, name: &str, args: &[&str]) -> Comm
                 }
             }
         }
-    } else if Path::new("/var/run").is_dir() {
-        bind(root.join("empty-run"), "/var/run");
+    } else {
+        if root.join("passwd").is_file() {
+            bind(root.join("passwd"), "/etc/passwd");
+        }
+        if root.join("proc").is_dir() {
+            bind(root.join("proc"), "/proc");
+        }
+        // A minimal host may have /var but no /var/run mount point.
+        bind(root.join("var"), "/var");
     }
     let setup = move || {
         // SAFETY: pre_exec runs in a single-threaded fork child. No mount
@@ -792,11 +799,8 @@ fn w_missing_utmp_is_an_empty_successful_session_table() {
 
 #[test]
 fn w_preserves_non_missing_utmp_read_errors() {
-    if !Path::new("/var/run").is_dir() {
-        return;
-    }
     let fixture = memory_fixture();
-    fs::create_dir(fixture.0.join("empty-run/utmp")).unwrap();
+    fs::create_dir(fixture.0.join("var/run/utmp")).unwrap();
     let Some(child) = namespace_child(&fixture.0, "utmp", "w", &["-h"]) else {
         return;
     };
@@ -1636,7 +1640,7 @@ fn pmap_mapping_columns_distinguish_files_deleted_backing_and_kernel_names_in_al
     );
 }
 
-fn write_utmp_session(path: &Path, pid: i32) {
+fn write_utmp_session(path: &Path, pid: i32, line: &str) {
     let mut storage = std::mem::MaybeUninit::<libc::utmpx>::uninit();
     let size = std::mem::size_of::<libc::utmpx>();
     // SAFETY: the aligned utmpx storage is writable for size bytes. All-zero
@@ -1651,12 +1655,13 @@ fn write_utmp_session(path: &Path, pid: i32) {
     for (slot, byte) in entry.ut_user.iter_mut().zip(b"layoutuser") {
         *slot = *byte as libc::c_char;
     }
-    for (slot, byte) in entry.ut_line.iter_mut().zip(b"pts/2147483647") {
+    for (slot, byte) in entry.ut_line.iter_mut().zip(line.as_bytes()) {
         *slot = *byte as libc::c_char;
     }
     for (slot, byte) in entry.ut_host.iter_mut().zip(b"example.test") {
         *slot = *byte as libc::c_char;
     }
+    entry.ut_addr_v6[0] = u32::from_ne_bytes([192, 0, 2, 42]) as _;
     // SAFETY: the storage remains alive and every byte, including padding,
     // was initialized before the scalar field updates.
     let bytes = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), size) };
@@ -1665,14 +1670,13 @@ fn write_utmp_session(path: &Path, pid: i32) {
 
 #[test]
 fn w_supported_layouts_keep_session_values_in_their_fixed_columns() {
-    if !Path::new("/var/run").is_dir() {
-        return;
-    }
     let fixture = memory_fixture();
+    fs::write(fixture.0.join("passwd"), "layoutuser:x:0:0::/:/bin/sh\n").unwrap();
     let mut process = ProcessFixture::new();
     write_utmp_session(
-        &fixture.0.join("empty-run/utmp"),
+        &fixture.0.join("var/run/utmp"),
         process.pid().parse().unwrap(),
+        "pts/2147483647",
     );
     for (args, from, short) in [
         (&[][..], false, false),
@@ -1713,7 +1717,8 @@ fn w_supported_layouts_keep_session_values_in_their_fixed_columns() {
             assert!(row[position..position + 7].trim().ends_with('s'));
             position += 7;
             assert_eq!(header.find("PCPU"), Some(position + 2));
-            assert!(row[position..position + 7].trim().ends_with('s'));
+            let pcpu = row[position..position + 7].trim();
+            assert!(pcpu == "?" || pcpu.ends_with('s'), "{row}");
             position += 7;
         }
         assert_eq!(header.find("WHAT"), Some(position + 1));
@@ -1722,4 +1727,213 @@ fn w_supported_layouts_keep_session_values_in_their_fixed_columns() {
             "{row}"
         );
     }
+}
+
+#[test]
+fn w_terminal_finds_an_owned_pty_without_a_login_record() {
+    let mut command = applet("sleep");
+    command.arg("30");
+    let mut session = PtySession::spawn(command, 160);
+    let pid = session.child.child().id();
+    let tty = pty_name(&session.slave);
+    let fixture = memory_fixture();
+    let args = ["--terminal", "-hsp", "ax_absent_user"];
+    let output = isolated(&fixture.0, "utmp", "w", &args).unwrap_or_else(|| run("w", &args));
+    assert!(output.status.success(), "{output:?}");
+    let row = text(&output)
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some(&tty))
+        .unwrap();
+    assert!(
+        row.contains(&format!("-1/{pid:6} ")) && row.contains("sleep"),
+        "{row}"
+    );
+}
+
+fn pty_name(fd: &impl AsRawFd) -> String {
+    let path = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
+    path.strip_prefix("/dev")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn w_fixture() -> Scratch {
+    let fixture = memory_fixture();
+    let root = &fixture.0;
+    fs::write(
+        root.join("passwd"),
+        "layoutuser:x:42:42::/:/bin/sh\nowner:x:0:0::/:/bin/sh\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("proc")).unwrap();
+    fs::write(root.join("proc/stat"), KERNEL_STAT).unwrap();
+    fs::write(root.join("proc/loadavg"), "1.25 3.50 0.75 1/5 8\n").unwrap();
+    fs::write(root.join("proc/uptime"), "90000.00 12345.00\n").unwrap();
+    fixture
+}
+
+fn w_process(
+    root: &Path,
+    pid: u32,
+    tty: u64,
+    group: i32,
+    ids: (u32, u32),
+    start: u64,
+    label: &str,
+) {
+    let path = root.join(format!("proc/{pid}"));
+    fs::create_dir_all(&path).unwrap();
+    let parent = match pid {
+        1 => 0,
+        10 => 1,
+        _ => 10,
+    };
+    // SAFETY: sysconf only reads the kernel tick rate.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+    let cpu = ticks * u64::from(pid % 10);
+    let mut stat = format!("{pid} (a) ").into_bytes();
+    stat.extend_from_slice(b"\xff\n)");
+    stat.extend_from_slice(
+        format!(" S {parent} {group} 11 {tty} 12 0 0 0 0 0 {cpu} 0 0 0 0 0 1 0 {start} 0 0\n")
+            .as_bytes(),
+    );
+    fs::write(path.join("stat"), stat).unwrap();
+    fs::write(path.join("cmdline"), format!("{label}\0arg\nnext\0")).unwrap();
+    let mut status = b"Name:\t\xff\n".to_vec();
+    status.extend_from_slice(format!("Uid:\t{}\t{}\t0\t0\n", ids.0, ids.1).as_bytes());
+    fs::write(path.join("status"), status).unwrap();
+}
+
+#[test]
+fn w_login_matches_the_newest_foreground_group_member_and_counts_every_job() {
+    let fixture = w_fixture();
+    let root = &fixture.0;
+    let pair = openpty(None, None).unwrap();
+    let tty = pty_name(&pair.slave);
+    let device = fs::metadata(format!("/dev/{tty}")).unwrap().rdev();
+    write_utmp_session(&root.join("var/run/utmp"), 11, &tty);
+    for (pid, group, ids, command) in [
+        (11, 11, (42, 42), "login"),
+        (12, 12, (42, 42), "leader"),
+        (13, 12, (42, 77), "real"),
+        (14, 12, (77, 42), "effective"),
+        (15, 12, (77, 77), "other"),
+        (16, 16, (42, 42), "background"),
+    ] {
+        w_process(root, pid, device, group, ids, u64::from(pid) * 100, command);
+    }
+    w_process(root, 10, device, 10, (0, 0), 2000, "getty");
+    for (args, what) in [
+        (&["-hp"][..], "21.00s  4.00s 11/14 effective arg?next"),
+        (&["-hup"][..], "21.00s  5.00s 11/15 other arg?next"),
+        (&["--no-current", "-hsp"][..], "11/15 other arg?next"),
+        (
+            &["-htp"][..],
+            "21.00s  1.00s     11/    16 background arg?next",
+        ),
+    ] {
+        let Some(output) = isolated(root, "utmp", "w", args) else {
+            return;
+        };
+        let row = text(&output).trim_end();
+        assert!(row.ends_with(what), "{args:?}: {row:?}");
+        assert_eq!(row.lines().count(), 1);
+        assert!(
+            row.starts_with(if args == ["-htp"] {
+                "owner   "
+            } else {
+                "layoutus"
+            }),
+            "{row:?}"
+        );
+    }
+    fs::remove_dir_all(root.join("proc/14")).unwrap();
+    let output = isolated(root, "utmp", "w", &["-hp"]).unwrap();
+    assert!(text(&output).contains("11/13 real"), "{output:?}");
+    for (args, from) in [
+        ("-ti", true),
+        ("-tif", false),
+        ("-tfi", true),
+        ("-tiff", true),
+        ("-tff", false),
+    ] {
+        let output = isolated(root, "utmp", "w", &[args, "missing"]).unwrap();
+        assert_eq!(text(&output).contains("FROM"), from, "{output:?}");
+        assert_eq!(text(&output).contains("192.0.2.42"), from, "{output:?}");
+        assert!(
+            text(&output).contains("1 user,") && text(&output).contains("background"),
+            "{output:?}"
+        );
+    }
+    let output = isolated(root, "utmp", "w", &["-htofp"]).unwrap();
+    let row = text(&output).trim_end();
+    assert!(
+        row.contains("example.test") && row.contains("01Jan70"),
+        "{row:?}"
+    );
+    assert!(
+        !row.contains(".00s") && row.ends_with("11/    16 background arg?next"),
+        "{row:?}"
+    );
+    let output = isolated(root, "utmp", "w", &["missing"]).unwrap();
+    assert!(text(&output).contains("1 user,") && !text(&output).contains("layoutus"));
+    fs::remove_dir_all(root.join("proc/11")).unwrap();
+    let output = isolated(root, "utmp", "w", &["-hu"]).unwrap();
+    assert_eq!(text(&output), "");
+}
+
+#[test]
+fn w_container_uses_pid_one_and_boottime_even_when_proc_uptime_disagrees() {
+    let fixture = w_fixture();
+    let root = &fixture.0;
+    let Some(output) = isolated(root, "utmp", "w", &[]) else {
+        return;
+    };
+    assert!(text(&output).contains(" up 1 day,  1:00,"), "{output:?}");
+    let mut clock = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: the kernel initializes the writable timespec on success.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, clock.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: clock_gettime succeeded and sysconf only reads a constant.
+    let (boot, hz) = unsafe {
+        (
+            clock.assume_init().tv_sec as u64,
+            libc::sysconf(libc::_SC_CLK_TCK) as u64,
+        )
+    };
+    let start = boot.saturating_sub(330) * hz;
+    w_process(root, 1, 0, 1, (0, 0), start, "init");
+    let expected = format!(" up {} min,", boot.min(330) / 60);
+    for flag in ["-c", "--container"] {
+        let output = isolated(root, "utmp", "w", &[flag]).unwrap();
+        assert!(text(&output).contains(&expected), "{output:?}");
+    }
+    w_process(root, 1, 0, 1, (0, 0), (boot + 300) * hz, "init");
+    let output = namespace_command(root, "utmp", "w", &[])
+        .env("PROCPS_CONTAINER", "")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && text(&output).contains(" up 0 min,"),
+        "{output:?}"
+    );
+    fs::write(root.join("proc/1/stat"), b"1 (broken)").unwrap();
+    let output = namespace_child(root, "utmp", "w", &["-c"])
+        .unwrap()
+        .output();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        output.stdout.is_empty()
+            && String::from_utf8_lossy(&output.stderr).contains("container uptime")
+    );
+    assert!(
+        isolated(root, "utmp", "w", &["-ch"])
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
 }

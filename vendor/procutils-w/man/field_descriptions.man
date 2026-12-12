@@ -1,40 +1,35 @@
 .TP
 .B USER
-Login name from the utmp entry.
+Login name from utmp, or the terminal owner with \fB\-t\fR.
 .TP
 .B TTY
 Controlling terminal of the session (\fItty2\fR, \fIpts/0\fR,
 \fIseat0\fR for desktop seat managers, etc.).
 .TP
 .B FROM
-(\fB\-f\fR only) Where the session was initiated from: remote
-hostname or IP address for SSH connections, the display name for
-graphical sessions, "login screen" for the GDM/SDDM greeter slot.
-With \fB\-i\fR, hostnames are replaced by IP addresses verbatim.
+Remote hostname or display. \fB\-f\fR toggles this field. \fB\-i\fR
+enables it and uses the IP address stored in utmp when available.
 .TP
 .B LOGIN@
-Time the user logged in. Same-day logins are shown as
-\fIHH:MM\fR; older logins use a short weekday format like
-\fITue11\fR. Omitted under \fB\-s\fR.
+Time the user logged in. Recent logins are shown as
+\fIHH:MM\fR, earlier ones as \fITue11\fR or \fI01Jan24\fR.
+Omitted under \fB\-s\fR.
 .TP
 .B IDLE
 Time since the controlling terminal was last active. Formats vary by
-magnitude: seconds (\fI29.00s\fR), minutes (\fI1:51m\fR), hours
-(\fI17:51m\fR), days (\fI4days\fR), or \fB?\fR if the tty's idle time
-cannot be read. With \fB\-o\fR, idle times below one minute are
-shown as a blank cell instead of seconds.
+magnitude: seconds (\fI29.00s\fR), minutes (\fI1:51\fR), hours
+(\fI17:51m\fR), or days (\fI4days\fR). With \fB\-o\fR,
+intervals of one minute or less are blank.
 .TP
 .B JCPU
-"Job CPU" — total CPU time consumed by every process attached to
-this session's tty, summed across active and ended children.
+Total CPU time of the processes currently attached to the terminal.
 Omitted under \fB\-s\fR.
 .TP
 .B PCPU
-"Process CPU" — CPU time consumed by the current foreground process
-on this session. With \fB\-u\fR, this is the login process itself.
+CPU time of the selected process, or of the oldest process under
+\fB\-t\fR. A zero value is shown as \fB?\fR.
 Omitted under \fB\-s\fR.
 .TP
 .B WHAT
-The command line of the session's foreground process. With \fB\-u\fR,
-the login process's command line. With \fB\-p\fR, the values are
+The selected command line. With \fB\-p\fR, the values are
 prefixed with \fIloginpid\fR\fB/\fR\fIwhatpid\fR.

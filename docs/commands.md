@@ -400,6 +400,11 @@ provides read-only routing-table inspection. `route -n` selects numeric
 output; `route -A inet` and `route -A inet6` select an address family.
 Route mutation, cache-table inspection, and unsupported options are rejected.
 
+`w -t` lists terminals even when there are no utmp login records. As in
+procps, terminal mode ignores the optional username. `w -c` measures uptime
+from the start of PID 1 in the current PID namespace.
+`w -u` lets the foreground command belong to a different user from the login.
+
 The bundled `ps` accepts BSD option clusters such as `aux` and `auxww`. `a` selects processes with a terminal, `x` selects the current user's processes including those without a terminal, and `ax` or `aux` selects all processes visible through `/proc`, including other users' processes without a terminal.
 
 `ps -a` selects terminal-attached processes other than session leaders. `T`

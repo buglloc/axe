@@ -1,14 +1,20 @@
-use clap::Parser;
+use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches, Parser};
 use jiff::{Timestamp, ZonedDateTime};
 use procfs::prelude::*;
-use procutils_common::{MAX_TERM_WIDTH, man::ManContent, utmp};
+use procutils_common::{MAX_TERM_WIDTH, man::ManContent, uid, utmp};
 use std::{
     collections::HashMap,
-    os::linux::fs::MetadataExt as _,
-    path::PathBuf,
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
     process::ExitCode,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+mod process;
+mod sessions;
+
+use process::{ProcInfo, ProcessTable};
+use sessions::Session;
 
 pub const MAN: ManContent = ManContent {
     description: Some(include_str!("../man/description.man")),
@@ -26,21 +32,25 @@ pub const MAN: ManContent = ManContent {
 
 /// Show who is logged on and what they are doing.
 #[derive(Parser)]
-#[command(name = "w", version, about, disable_help_flag = true, max_term_width = MAX_TERM_WIDTH)]
+#[command(name = "w", version, about, disable_help_flag = true, args_override_self = true, max_term_width = MAX_TERM_WIDTH)]
 pub struct Args {
-    /// Show information for the specified user only.
-    user: Option<String>,
+    /// Show logins for this user only (ignored with --terminal).
+    #[arg(value_name = "USER")]
+    user: Vec<String>,
 
     /// Print help.
     #[arg(long, action = clap::ArgAction::HelpLong)]
     help: Option<bool>,
 
+    /// Show container uptime, measured from the start of PID 1.
+    #[arg(short, long)]
+    container: bool,
+
     /// Don't print the header line.
     #[arg(short = 'h', long = "no-header")]
     no_header: bool,
 
-    /// Don't try to identify the foreground process — only consult the
-    /// utmp entry's own pid. Matches `w(1)`.
+    /// Ignore the current process username when selecting the foreground command.
     #[arg(short = 'u', long = "no-current")]
     no_current: bool,
 
@@ -48,70 +58,146 @@ pub struct Args {
     #[arg(short, long)]
     short: bool,
 
-    /// Show the FROM (remote host or display) column.
+    /// Show active terminals, even without utmp login records.
     #[arg(short, long)]
-    from: bool,
+    terminal: bool,
 
-    /// Show the IP address rather than the hostname in the FROM column.
-    #[arg(short = 'i', long = "ip-addr")]
-    ip_addr: bool,
+    #[command(flatten)]
+    from: FromColumn,
 
     /// Show PIDs in the WHAT column as `loginpid/whatpid`.
     #[arg(short, long)]
     pids: bool,
 
-    /// Old-style output: blank IDLE for less than one minute.
+    /// Use old-style intervals, leaving short times blank.
     #[arg(short, long)]
     old_style: bool,
 }
 
+#[derive(Default)]
+struct FromColumn {
+    show: bool,
+    ip: bool,
+}
+
+impl clap::Args for FromColumn {
+    fn augment_args(cmd: Command) -> Command {
+        cmd.arg(
+            Arg::new("from")
+                .short('f')
+                .long("from")
+                .action(ArgAction::Append)
+                .num_args(0)
+                .default_missing_value("toggle")
+                .help("Toggle the FROM column (default: off)"),
+        )
+        .arg(
+            Arg::new("ip-addr")
+                .short('i')
+                .long("ip-addr")
+                .action(ArgAction::SetTrue)
+                .help("Show FROM using the recorded IP address when available"),
+        )
+    }
+
+    fn augment_args_for_update(cmd: Command) -> Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl FromArgMatches for FromColumn {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let mut column = Self::default();
+        column.update_from_arg_matches(matches)?;
+        Ok(column)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        // Each -i forces FROM on. Only toggles after the last -i still matter.
+        let mut after = 0;
+        if matches.get_flag("ip-addr") {
+            self.ip = true;
+            self.show = true;
+            after = matches.index_of("ip-addr").unwrap_or(0);
+        }
+        for index in matches.indices_of("from").into_iter().flatten() {
+            if index > after {
+                self.show = !self.show;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn run(args: Args) -> ExitCode {
-    let entries = match utmp::read(utmp::DEFAULT_UTMP_PATH) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            eprintln!("w: cannot read {}: {e}", utmp::DEFAULT_UTMP_PATH);
-            return ExitCode::FAILURE;
+    let sessions = if args.terminal && args.no_header && !args.pids && !args.from.show {
+        Vec::new()
+    } else {
+        match sessions::read(args.from.ip) {
+            Ok(entries) => entries,
+            Err(e) if args.terminal || e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                eprintln!("w: cannot read {}: {e}", utmp::DEFAULT_UTMP_PATH);
+                return ExitCode::FAILURE;
+            }
         }
     };
 
-    let users: Vec<_> = entries
-        .into_iter()
-        .filter(|e| e.ut_type == utmp::USER_PROCESS)
-        .filter(|e| match &args.user {
-            Some(u) => e.user == *u,
-            None => true,
-        })
-        .collect();
-
+    let layout = Layout::new(&args);
     let now = ZonedDateTime::now();
     if !args.no_header {
-        print_header(users.len(), &now);
-        print_column_header(&args);
+        let container = args.container || std::env::var_os("PROCPS_CONTAINER").is_some();
+        let uptime = if container {
+            process::container_uptime()
+        } else {
+            procfs::Uptime::current().map(|u| u.uptime)
+        };
+        let uptime = match uptime {
+            Ok(secs) => secs,
+            Err(e) => {
+                let source = if container { "container" } else { "system" };
+                eprintln!("w: cannot get {source} uptime: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        print_header(sessions.len(), &now, uptime);
+        layout.print_heading();
     }
 
-    if users.is_empty() {
+    let user = args.user.first();
+    let matching = sessions
+        .iter()
+        .filter(|s| user.is_none_or(|u| *u == s.user));
+    if !args.terminal && matching.clone().next().is_none() {
         return ExitCode::SUCCESS;
     }
 
-    let proc_index = ProcIndex::build();
-
-    for entry in &users {
-        print_user_row(entry, &args, &proc_index, &now);
+    let table = match ProcessTable::build(&args, &sessions) {
+        Ok(table) => table,
+        Err(e) => {
+            eprintln!("w: cannot load process information: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.terminal {
+        layout.print_terminals(&table, &sessions, &now);
+    } else {
+        for session in matching {
+            layout.print_session(session, &table, &now);
+        }
     }
 
     ExitCode::SUCCESS
 }
 
-fn print_header(n_users: usize, now: &ZonedDateTime) {
+fn print_header(n_users: usize, now: &ZonedDateTime, uptime_secs: f64) {
     let now = now.strftime("%T");
-    let uptime_secs = procfs::Uptime::current().map(|u| u.uptime).unwrap_or(0.0);
     let load = procfs::LoadAverage::current()
         .map(|l| (l.one as f64, l.five as f64, l.fifteen as f64))
         .unwrap_or((0.0, 0.0, 0.0));
 
     println!(
-        " {now} up {uptime},  {n_users} user{plural},  load average: {:.2}, {:.2}, {:.2}",
+        " {now} up {uptime}, {n_users:2} user{plural},  load average: {:.2}, {:.2}, {:.2}",
         load.0,
         load.1,
         load.2,
@@ -125,219 +211,282 @@ fn format_uptime(secs: f64) -> String {
     let days = total / 86400;
     let hours = (total % 86400) / 3600;
     let mins = (total % 3600) / 60;
-    if days > 0 {
-        format!(
-            "{} {}, {:2}:{:02}",
-            days,
-            if days == 1 { "day" } else { "days" },
-            hours,
-            mins,
-        )
-    } else if hours > 0 {
-        format!("{hours}:{mins:02}")
+    let time = if hours > 0 {
+        format!("{hours:2}:{mins:02}")
     } else {
         format!("{mins} min")
+    };
+    match days {
+        0 => time,
+        1 => format!("1 day, {time}"),
+        _ => format!("{days} days, {time}"),
     }
 }
 
-fn print_column_header(args: &Args) {
-    let user_w = userlen();
-    let from_w = fromlen();
-    if args.from {
-        if args.short {
-            println!(
-                "{:<user_w$} TTY      {:<from_w$}   IDLE WHAT",
-                "USER", "FROM",
-            );
-        } else {
-            println!(
-                "{:<user_w$} TTY      {:<from_w$} LOGIN@   IDLE   JCPU   PCPU  WHAT",
-                "USER", "FROM",
-            );
+struct Layout<'a> {
+    args: &'a Args,
+    user_width: usize,
+    from_width: usize,
+    command_width: usize,
+    hz: u64,
+}
+
+struct Row<'a> {
+    user: &'a str,
+    tty: &'a str,
+    device: Option<&'a fs::Metadata>,
+    session: Option<&'a Session>,
+    login: Option<SystemTime>,
+    jcpu: u64,
+    pcpu: u64,
+    current: &'a ProcInfo,
+}
+
+impl<'a> Layout<'a> {
+    fn new(args: &'a Args) -> Self {
+        let user_width = field_width("PROCPS_USERLEN", 8, 32);
+        let from_width = field_width("PROCPS_FROMLEN", 16, 256);
+        let fixed = 21
+            + user_width
+            + if args.from.show { from_width } else { 0 }
+            + if args.short { 0 } else { 20 };
+        Self {
+            args,
+            user_width,
+            from_width,
+            command_width: output_width().saturating_sub(fixed).max(7),
+            hz: procfs::ticks_per_second(),
         }
-    } else if args.short {
-        println!("{:<user_w$} TTY         IDLE WHAT", "USER");
-    } else {
-        println!(
-            "{:<user_w$} TTY       LOGIN@   IDLE   JCPU   PCPU  WHAT",
-            "USER",
-        );
     }
-}
 
-fn userlen() -> usize {
-    std::env::var("PROCPS_USERLEN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8)
-}
+    fn print_heading(&self) {
+        print!("{:<width$} TTY      ", "USER", width = self.user_width);
+        if self.args.from.show {
+            print!("{:<width$}", "FROM", width = self.from_width);
+        }
+        if self.args.short {
+            println!("   IDLE WHAT");
+        } else {
+            println!(" LOGIN@   IDLE   JCPU   PCPU  WHAT");
+        }
+    }
 
-fn fromlen() -> usize {
-    std::env::var("PROCPS_FROMLEN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(16)
-}
-
-/// Index of /proc snapshots by tty device number and by pid, so we can
-/// look up jcpu / foreground process / login pid info without rescanning
-/// /proc per utmp entry.
-struct ProcIndex {
-    by_tty: HashMap<i32, Vec<ProcInfo>>,
-    by_pid: HashMap<i32, ProcInfo>,
-    tps: u64,
-}
-
-#[derive(Clone)]
-struct ProcInfo {
-    pid: i32,
-    tpgid: i32,
-    cpu_ticks: u64,
-    comm: String,
-    cmdline: String,
-}
-
-impl ProcIndex {
-    fn build() -> Self {
-        let tps = procfs::ticks_per_second();
-        let mut by_tty: HashMap<i32, Vec<ProcInfo>> = HashMap::new();
-        let mut by_pid: HashMap<i32, ProcInfo> = HashMap::new();
-
-        if let Ok(iter) = procfs::process::all_processes() {
-            for proc in iter.flatten() {
-                let stat = match proc.stat() {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let cmdline = proc.cmdline().ok().map(|v| v.join(" ")).unwrap_or_default();
-
-                let info = ProcInfo {
-                    pid: stat.pid,
-                    tpgid: stat.tpgid,
-                    cpu_ticks: stat.utime + stat.stime,
-                    comm: stat.comm.clone(),
-                    cmdline,
-                };
-
-                if stat.tty_nr != 0 {
-                    by_tty.entry(stat.tty_nr).or_default().push(info.clone());
-                }
-                by_pid.insert(stat.pid, info);
+    fn print_session(&self, session: &Session, table: &ProcessTable, now: &ZonedDateTime) {
+        let Some(login) = table.by_pid.get(&session.pid) else {
+            return;
+        };
+        let uid = if self.args.no_current {
+            None
+        } else if let Some(uid) = uid::resolve_uid(&session.user) {
+            Some(uid)
+        } else {
+            return;
+        };
+        let inferred;
+        let tty = if session.line.is_empty() {
+            inferred = table.child_tty(session.pid).unwrap_or_default();
+            &inferred
+        } else {
+            &session.line
+        };
+        let device = tty_metadata(tty);
+        let group = device
+            .as_ref()
+            .and_then(|d| table.by_tty.get(&(d.rdev() as i32)));
+        let mut current = login;
+        let mut jcpu = 0u64;
+        for pid in group.into_iter().flatten() {
+            let p = &table.by_pid[pid];
+            jcpu = jcpu.saturating_add(p.cpu);
+            if p.start > current.start && p.foreground && uid.is_none_or(|id| p.has_uid(id)) {
+                current = p;
             }
         }
-
-        Self {
-            by_tty,
-            by_pid,
-            tps,
-        }
+        self.print_row(
+            Row {
+                user: &session.user,
+                tty,
+                device: device.as_ref(),
+                session: Some(session),
+                login: session.login,
+                jcpu,
+                pcpu: current.cpu,
+                current,
+            },
+            now,
+        );
     }
-}
 
-fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex, now: &ZonedDateTime) {
-    let user_w = userlen();
-    let from_w = fromlen();
-
-    let tty_path: Option<PathBuf> = if entry.line.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from("/dev").join(&entry.line))
-    };
-
-    // Resolve the controlling tty's tty_nr (matches /proc/[pid]/stat tty_nr).
-    let tty_nr = tty_path.as_ref().and_then(|p| {
-        std::fs::metadata(p).ok().map(|m| {
-            let rdev = m.st_rdev();
-            // tty_nr in /proc/.../stat uses the "new_encode_dev" formula:
-            //   ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & 0xffffff00) << 12)
-            let major = ((rdev >> 8) & 0xfff) as i32;
-            let minor_lo = (rdev & 0xff) as i32;
-            let minor_hi = ((rdev >> 12) & 0xffffff00) as i32;
-            (major << 8) | minor_lo | minor_hi
-        })
-    });
-
-    // Pick the "current" foreground process on the tty.
-    let (jcpu_ticks, pcpu_proc) = match tty_nr.and_then(|n| idx.by_tty.get(&n)) {
-        Some(procs) => {
-            let jcpu: u64 = procs.iter().map(|p| p.cpu_ticks).sum();
-            let tpgid = procs.iter().map(|p| p.tpgid).max().unwrap_or(-1);
-            let fg = if args.no_current {
-                idx.by_pid.get(&entry.pid).cloned()
-            } else {
-                procs
-                    .iter()
-                    .find(|p| p.pid == tpgid)
-                    .cloned()
-                    .or_else(|| idx.by_pid.get(&entry.pid).cloned())
-            };
-            (jcpu, fg)
+    fn print_terminals(&self, table: &ProcessTable, sessions: &[Session], now: &ZonedDateTime) {
+        let mut names = uid::UidCache::new();
+        let mut logins = HashMap::new();
+        if self.args.pids || self.args.from.show {
+            for session in sessions {
+                logins.entry(session.line.as_str()).or_insert(session);
+            }
         }
-        None => {
-            let p = idx.by_pid.get(&entry.pid).cloned();
-            let jcpu = p.as_ref().map(|p| p.cpu_ticks).unwrap_or(0);
-            (jcpu, p)
-        }
-    };
-
-    let idle = compute_idle(tty_path.as_deref());
-    let jcpu_str = format_cpu_ticks(jcpu_ticks, idx.tps);
-    let pcpu_str = match &pcpu_proc {
-        Some(p) => format_cpu_ticks(p.cpu_ticks, idx.tps),
-        None => "?".to_string(),
-    };
-    let idle_str = format_idle(idle, args.old_style);
-    let what = format_what(entry, &pcpu_proc, args.pids);
-    let from = format_from(&entry.host, args.ip_addr);
-
-    if args.from {
-        if args.short {
-            println!(
-                "{:<user_w$} {:<8} {:<from_w$} {:>6} {what}",
-                truncate(&entry.user, user_w),
-                truncate(&entry.line, 8),
-                truncate(&from, from_w),
-                idle_str,
-            );
+        let boot = if self.args.short {
+            None
         } else {
-            println!(
-                "{:<user_w$} {:<8} {:<from_w$} {:<7} {:>6} {:>6} {:>6} {what}",
-                truncate(&entry.user, user_w),
-                truncate(&entry.line, 8),
-                truncate(&from, from_w),
-                format_login_time(entry.login_time, now),
-                idle_str,
-                jcpu_str,
-                pcpu_str,
+            procfs::boot_time_secs().ok()
+        };
+        for (&number, group) in &table.by_tty {
+            let tty = process::tty_name(number);
+            let device = tty_metadata(&tty);
+            let user = device.as_ref().map(|m| names.get(m.uid())).unwrap_or("?");
+            let first = &table.by_pid[&group[0]];
+            let mut current = first;
+            let mut jcpu = 0u64;
+            for pid in group {
+                let p = &table.by_pid[pid];
+                jcpu = jcpu.saturating_add(p.cpu);
+                if p.start > current.start {
+                    current = p;
+                }
+            }
+            let login = boot
+                .and_then(|boot| boot.checked_add(first.start / self.hz))
+                .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+            // procps terminal mode takes PCPU and LOGIN@ from the oldest
+            // process, but displays the newest command, even a background job.
+            self.print_row(
+                Row {
+                    user,
+                    tty: &tty,
+                    device: device.as_ref(),
+                    session: logins.get(tty.as_str()).copied(),
+                    login,
+                    jcpu,
+                    pcpu: first.cpu,
+                    current,
+                },
+                now,
             );
         }
-    } else if args.short {
-        println!(
-            "{:<user_w$} {:<8}  {:>6} {what}",
-            truncate(&entry.user, user_w),
-            truncate(&entry.line, 8),
-            idle_str,
+    }
+
+    fn print_row(&self, row: Row<'_>, now: &ZonedDateTime) {
+        let user = truncate(row.user, self.user_width);
+        print!(
+            "{user:<width$} {:<8} ",
+            truncate(row.tty, 8),
+            width = self.user_width
         );
-    } else {
-        println!(
-            "{:<user_w$} {:<8}  {:<7} {:>6} {:>6} {:>6} {what}",
-            truncate(&entry.user, user_w),
-            truncate(&entry.line, 8),
-            format_login_time(entry.login_time, now),
-            idle_str,
-            jcpu_str,
-            pcpu_str,
-        );
+        if self.args.from.show {
+            let host = row.session.map(|s| s.host.as_str()).unwrap_or("-");
+            print!(
+                "{:<width$}",
+                truncate(host, self.from_width),
+                width = self.from_width
+            );
+        }
+        if !self.args.short {
+            let login = row
+                .login
+                .map(|t| format_login_time(t, now))
+                .unwrap_or_else(|| "?".into());
+            print!(" {login:<7}");
+        }
+        if row.session.is_some_and(|s| s.xdm) && !self.args.terminal {
+            print!(" ?xdm? ");
+        } else if row.tty.is_empty() {
+            print!("       ");
+        } else {
+            let last = row.device.map(|d| d.atime().max(d.mtime()));
+            let idle = last.map_or(0, |time| now.timestamp().as_second().saturating_sub(time));
+            if idle < 0 {
+                print!("   ?   ");
+            } else {
+                self.print_interval(idle as u64, 0);
+            }
+        }
+        if !self.args.short {
+            self.print_cpu(row.jcpu);
+            if row.pcpu == 0 {
+                print!("   ?   ");
+            } else {
+                self.print_cpu(row.pcpu);
+            }
+        }
+        let mut width = self.command_width;
+        if self.args.pids {
+            let login = row.session.map_or(-1, |s| s.pid);
+            let current = row.current.pid;
+            let prefix = if self.args.terminal {
+                format!(" {login:6}/{current:6}")
+            } else {
+                format!(" {login}/{current}")
+            };
+            print!("{prefix}");
+            width = width.saturating_sub(prefix.len());
+        }
+        println!(" {}", truncate(&row.current.command, width));
+    }
+
+    fn print_cpu(&self, ticks: u64) {
+        self.print_interval(ticks / self.hz, (ticks % self.hz) * 100 / self.hz);
+    }
+
+    fn print_interval(&self, secs: u64, hundredths: u64) {
+        let old = self.args.old_style;
+        match secs {
+            172800.. => print!(" {:2}days", secs / 86400),
+            3600.. => print!(
+                " {:2}:{:02}{}",
+                secs / 3600,
+                secs / 60 % 60,
+                if old { ' ' } else { 'm' }
+            ),
+            61.. => print!(
+                " {:2}:{:02}{}",
+                secs / 60,
+                secs % 60,
+                if old { 'm' } else { ' ' }
+            ),
+            _ if old => print!("       "),
+            _ => print!(" {secs:2}.{hundredths:02}s"),
+        }
     }
 }
 
-fn compute_idle(tty_path: Option<&std::path::Path>) -> Option<Duration> {
-    let path = tty_path?;
-    let meta = std::fs::metadata(path).ok()?;
-    let atime = meta.accessed().ok()?;
-    let mtime = meta.modified().ok()?;
-    let last = atime.max(mtime);
-    SystemTime::now().duration_since(last).ok()
+fn field_width(name: &str, default: usize, max: usize) -> usize {
+    let Some(value) = std::env::var_os(name) else {
+        return default;
+    };
+    match value.to_str().and_then(|s| s.parse().ok()) {
+        Some(n) if (8..=max).contains(&n) => n,
+        _ => {
+            eprintln!("w: {name} must be between 8 and {max}, ignoring");
+            default
+        }
+    }
+}
+
+fn output_width() -> usize {
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
+    // SAFETY: TIOCGWINSZ initializes the entire winsize on success.
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, size.as_mut_ptr()) } == 0 {
+        // SAFETY: ioctl succeeded and initialized the output above.
+        let columns = unsafe { size.assume_init() }.ws_col;
+        if columns != 0 {
+            return usize::from(columns).clamp(7, 512);
+        }
+    }
+    std::env::var("COLUMNS").map_or(512, |s| s.parse().unwrap_or(0).clamp(7, 512))
+}
+
+fn tty_metadata(tty: &str) -> Option<fs::Metadata> {
+    if tty.is_empty() {
+        return None;
+    }
+    let tty = tty.strip_prefix("/dev/").unwrap_or(tty);
+    ["/dev/", "/dev/tty", "/dev/pts/"]
+        .into_iter()
+        .find_map(|prefix| {
+            fs::metadata(format!("{prefix}{tty}"))
+                .ok()
+                .filter(|m| m.file_type().is_char_device())
+        })
 }
 
 fn format_login_time(t: SystemTime, now: &ZonedDateTime) -> String {
@@ -345,9 +494,10 @@ fn format_login_time(t: SystemTime, now: &ZonedDateTime) -> String {
         return "?".to_string();
     };
     let local = now.time_zone().to_datetime(login);
-    let format = if local.date() == now.date() {
+    let elapsed = now.timestamp().duration_since(login).as_secs();
+    let format = if local.date() == now.date() || elapsed <= 12 * 3600 {
         "%H:%M"
-    } else if now.timestamp().duration_since(login).as_secs() < 7 * 86400 {
+    } else if elapsed <= 6 * 86400 {
         "%a%H"
     } else {
         "%d%b%y"
@@ -355,89 +505,11 @@ fn format_login_time(t: SystemTime, now: &ZonedDateTime) -> String {
     local.strftime(format).to_string()
 }
 
-fn format_idle(d: Option<Duration>, old_style: bool) -> String {
-    let Some(d) = d else {
-        return "?".to_string();
-    };
-    if old_style && d.as_secs() < 60 {
-        return String::new();
-    }
-    format_duration_short(d)
-}
-
-fn format_cpu_ticks(ticks: u64, tps: u64) -> String {
-    if tps == 0 {
-        return "0.00s".to_string();
-    }
-    let total_secs = ticks as f64 / tps as f64;
-    format_duration_short(Duration::from_secs_f64(total_secs))
-}
-
-fn format_duration_short(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        let hundredths = d.subsec_millis() / 10;
-        format!("{}.{:02}s", secs, hundredths)
-    } else if secs < 3600 {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    } else if secs < 86400 {
-        format!("{}:{:02}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}days", secs / 86400)
-    }
-}
-
-fn format_what(entry: &utmp::UtmpEntry, fg: &Option<ProcInfo>, show_pids: bool) -> String {
-    let (pid, label) = match fg {
-        Some(p) => {
-            let label = if p.cmdline.is_empty() {
-                p.comm.clone()
-            } else {
-                p.cmdline.clone()
-            };
-            (p.pid, label)
-        }
-        None => (entry.pid, "-".to_string()),
-    };
-    if show_pids {
-        format!("{}/{} {}", entry.pid, pid, label)
-    } else {
-        label
-    }
-}
-
-fn format_from(host: &str, ip_only: bool) -> String {
-    if ip_only {
-        // If host is already a numeric IPv4/IPv6, return as-is. Otherwise
-        // try a DNS lookup; this is best-effort and falls back to the host
-        // string when resolution fails.
-        if host.is_empty() || looks_like_ip(host) {
-            host.to_string()
-        } else {
-            resolve_ip(host).unwrap_or_else(|| host.to_string())
-        }
-    } else if host.is_empty() {
-        "-".to_string()
-    } else {
-        host.to_string()
-    }
-}
-
-fn looks_like_ip(s: &str) -> bool {
-    s.parse::<std::net::IpAddr>().is_ok()
-}
-
-fn resolve_ip(host: &str) -> Option<String> {
-    use std::net::ToSocketAddrs as _;
-    (host, 0)
-        .to_socket_addrs()
-        .ok()?
-        .next()
-        .map(|sa| sa.ip().to_string())
-}
-
 fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max { s } else { &s[..max] }
+    if s.len() <= max {
+        return s;
+    }
+    s.char_indices().nth(max).map_or(s, |(end, _)| &s[..end])
 }
 
 #[cfg(test)]
@@ -445,7 +517,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_uses_local_dates_and_elapsed_weeks_across_dst() {
+    fn login_uses_local_dates_and_elapsed_time_across_dst() {
         let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
         let now = "2024-03-10T07:30:00Z"
             .parse::<Timestamp>()
@@ -453,9 +525,10 @@ mod tests {
             .to_zoned_datetime(zone);
         for (login, expected) in [
             ("2024-03-10T06:30:00Z", "01:30"),
-            ("2024-03-10T04:59:00Z", "Sat23"),
-            ("2024-03-03T07:30:00.001Z", "Sun02"),
-            ("2024-03-03T07:30:00Z", "03Mar24"),
+            ("2024-03-10T04:59:00Z", "23:59"),
+            ("2024-03-09T18:59:00Z", "Sat13"),
+            ("2024-03-04T07:30:00Z", "Mon02"),
+            ("2024-03-04T07:29:59Z", "04Mar24"),
         ] {
             let time = SystemTime::try_from(login.parse::<Timestamp>().unwrap()).unwrap();
             assert_eq!(format_login_time(time, &now), expected, "{login}");

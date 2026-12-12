@@ -7,11 +7,11 @@ use utmp logging" — so the count can disagree with \fBloginctl
 list\-sessions\fR on systemd hosts in either direction. Stale tmux
 or screen ptys inflate it; session managers that bypass utmp deflate
 it. \fBprocps-ng\fR's \fBw\fR resolves this by linking against
-\fBlibsystemd\fR; \fBprocutils\fR currently reads only utmp.
+\fBlibsystemd\fR; this implementation counts nonempty utmp logins.
 .PP
 A missing \fI/var/run/utmp\fR is an empty session table, not a read
-error. Other read failures remain errors. With \fB\-h\fR, both the
-uptime summary and column headings are suppressed.
+error. Other read failures are errors in login mode. With \fB\-h\fR,
+both the uptime summary and column headings are suppressed.
 .SS Column layout
 .PP
 Default USER and TTY fields are eight columns; TTY names are limited
@@ -21,19 +21,21 @@ occupy seven. \fB\-s\fR omits LOGIN@, JCPU, and PCPU without changing
 the remaining column layout.
 .SS Foreground process detection
 .PP
-Without \fB\-u\fR, \fBw\fR identifies each session's foreground
-process by walking \fI/proc\fR for processes whose \fItty_nr\fR
-matches the session's controlling terminal and picking the one
-matching the terminal's \fItpgid\fR. This is best-effort: in
-unusual configurations (multiplexers, processes that detach from
-their controlling tty, very short-lived foreground processes) the
-chosen process may not be the one a user would name. Pass \fB\-u\fR
-to fall back to the utmp entry's own login PID.
+For each login, \fBw\fR looks for the newest process in the foreground
+group (\fIpgrp\fR equals \fItpgid\fR) on the same terminal. Either
+the real or effective UID must match the login name, unless \fB\-u\fR
+is set. If there is no newer match, \fBw\fR shows the login process.
+Records whose login process has exited do not produce a row.
+.SS Terminal mode
+.PP
+\fB\-t\fR groups processes by controlling terminal, excluding processes
+whose parent is PID 0 or 1. The terminal owner supplies \fIUSER\fR.
+The oldest process supplies \fILOGIN@\fR and \fIPCPU\fR; the newest
+supplies \fIWHAT\fR, even if it runs in the background. A matching
+utmp record can supply \fIFROM\fR and the login PID. Without one,
+the login PID is \fB\-1\fR. Neither \fB\-u\fR nor the user operand
+restricts this view.
 .SS Idle time
 .PP
-\fIIDLE\fR is computed from the modification time of the session's
-tty device file (\fI/dev/<TTY>\fR). It reflects when the device was
-last written to (typically when the user typed something), not when
-the foreground process last did anything. A session running a
-long-lived process that never reads stdin still shows growing idle
-time.
+\fIIDLE\fR uses the more recent of the terminal device's access
+and modification times. It does not measure CPU activity.
