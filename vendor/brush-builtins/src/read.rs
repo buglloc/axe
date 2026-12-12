@@ -337,13 +337,8 @@ struct InputReader {
     /// Bytes from a malformed UTF-8 sequence, still owed to the caller one at a time.
     pending: VecDeque<char>,
     readiness: InputReadiness,
-    /// Terminal mode guard - kept alive for RAII cleanup on drop.
-    /// The guard restores original terminal settings when dropped, even though
-    /// we don't access the field directly after construction.
-    ///
-    /// The leading underscore suppresses the "unused field" warning while making
-    /// it explicit this field exists solely for its `Drop` implementation.
-    _term_mode: Option<brush_core::terminal::AutoModeGuard>,
+    /// Restores terminal settings on drop. Present only for raw terminal input.
+    term_mode: Option<brush_core::terminal::AutoModeGuard>,
 }
 
 /// Events that can occur when reading input.
@@ -395,7 +390,7 @@ impl InputReader {
             ),
             pending: VecDeque::new(),
             readiness: InputReadiness::default(),
-            _term_mode: term_mode,
+            term_mode,
         }
     }
 
@@ -437,9 +432,9 @@ impl InputReader {
             }
         };
 
-        Ok(match (ch, self._term_mode.is_some()) {
-            (CTRL_C, true) => InputEvent::CtrlC,
-            (CTRL_D, true) => InputEvent::CtrlD,
+        Ok(match ch {
+            CTRL_C if self.term_mode.is_some() => InputEvent::CtrlC,
+            CTRL_D if self.term_mode.is_some() => InputEvent::CtrlD,
             _ => InputEvent::Char(ch),
         })
     }
@@ -643,6 +638,11 @@ async fn read_line_with_reader(
             }
 
             InputEvent::Char(ch) => {
+                if ch == NUL_DELIMITER && config.delimiter != Some(NUL_DELIMITER) {
+                    // A discarded NUL still consumes a preceding escape.
+                    pending_backslash = false;
+                    continue;
+                }
                 // Handle backslash escape processing (when enabled).
                 if config.process_escapes {
                     if pending_backslash {
@@ -675,12 +675,10 @@ async fn read_line_with_reader(
                     return Ok(ReadResult::Line(line));
                 }
 
-                if ch != NUL_DELIMITER {
-                    line.text.push(ch);
-                    output_chars += 1;
-                    if config.char_limit == Some(output_chars) {
-                        return Ok(ReadResult::Line(line));
-                    }
+                line.text.push(ch);
+                output_chars += 1;
+                if config.char_limit == Some(output_chars) {
+                    return Ok(ReadResult::Line(line));
                 }
             }
         }
@@ -757,6 +755,11 @@ impl ReadCommand {
         &self,
         file: &brush_core::openfiles::OpenFile,
     ) -> Result<Option<brush_core::terminal::AutoModeGuard>, brush_core::Error> {
+        // The terminal settings stubs can create a guard for any file.
+        if !file.is_terminal() {
+            return Ok(None);
+        }
+
         let mode = brush_core::terminal::AutoModeGuard::new(file.to_owned()).ok();
         if let Some(mode) = &mode {
             let config = brush_core::terminal::Settings::builder()

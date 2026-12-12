@@ -49,6 +49,7 @@ use self::num_format::Formatter;
 use crate::error::{UError, strip_errno};
 use crate::{NonUtf8OsStrError, translate, translate_text};
 pub use spec::Spec;
+use std::fmt::Arguments;
 use std::io::{Write, stdout};
 use std::marker::PhantomData;
 use std::ops::{ControlFlow, Range};
@@ -218,7 +219,7 @@ impl<C: FormatChar> FormatItem<C> {
     pub fn write(
         &self,
         writer: impl Write,
-        args: &mut FormatArguments,
+        args: &mut FormatArguments<impl FnMut(bool, Arguments<'_>)>,
     ) -> Result<ControlFlow<()>, FormatError> {
         match self {
             Self::Spec(spec) => spec.write(writer, args),

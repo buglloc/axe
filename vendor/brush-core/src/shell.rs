@@ -433,7 +433,7 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     }
 
     pub(crate) fn shell_pid(&self) -> u32 {
-        self.inherited_shell_pid.unwrap_or_else(std::process::id)
+        self.inherited_shell_pid.unwrap_or_else(crate::sys::process::id)
     }
 
     pub(crate) const fn command_number(&self) -> usize {

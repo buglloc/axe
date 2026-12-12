@@ -198,7 +198,7 @@ version = "0.1.44"
 version = "3.0.6"
 
 [dependencies.winnow-args]
-version = "0.6.0"
+version = "0.6.7"
 features = [
     "derive",
     "help-text",
@@ -246,7 +246,7 @@ features = ["format"]
 default-features = false
 
 [target."cfg(unix)".dependencies.nix]
-version = "0.31.2"
+version = "0.32.0"
 features = [
     "fs",
     "process",
@@ -257,7 +257,7 @@ features = [
 ]
 
 [target."cfg(unix)".dependencies.rlimit]
-version = "0.11.0"
+version = "0.12.0"
 
 [lints.clippy]
 bool_to_int_with_if = "allow"

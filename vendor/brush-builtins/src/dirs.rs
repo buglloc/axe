@@ -97,8 +97,13 @@ pub(crate) struct DirsCommand {
     #[arg(short = 'v')]
     print_one_per_line_with_index: bool,
 
+    /// Show one entry: `+N` from the left, `-N` from the right. The last index wins.
     #[arg(positional, allow_negative_numbers, value_name = "+N|-N")]
     indices: Vec<String>,
+
+    /// Ignore arguments after `--`.
+    #[arg(positional, double_dash = "required", value_name = "ARG", hide)]
+    _ignored: Vec<String>,
 }
 
 brush_winnow_args_adapter::impl_parse_args!(DirsCommand);

@@ -64,13 +64,13 @@ impl FcCommand {
             return Ok(ExecutionResult::success());
         };
         let selection = HistorySelection::new(history);
-        if selection.count() == 0 {
+        if history.is_empty() {
             return Ok(ExecutionResult::success());
         }
         let (first_idx, last_idx, reverse) = self.resolve_range(&selection)?;
         let mut stdout = context.stdout();
         let write_entry = |idx| {
-            if let Some((number, item)) = selection.entry(idx) {
+            if let Some((number, item)) = selection.listing_entry(idx) {
                 if self.no_line_numbers {
                     writeln!(stdout, "\t {}", item.command_line)?;
                 } else {
@@ -153,13 +153,17 @@ impl FcCommand {
         selection: &HistorySelection<'_>,
     ) -> Result<(usize, usize, bool), brush_core::Error> {
         let count = selection.count();
-        let max_idx = count - 1;
+        let max_idx = count.saturating_sub(1);
+        let listing_end = selection.current_input.map_or(max_idx, |_| count);
+        let resolve = |spec: &String| {
+            Self::resolve_position(selection, spec).map(|idx| idx.min(listing_end))
+        };
 
         // Resolve first index
         let first_idx = self
             .first
             .as_ref()
-            .map(|s| Self::resolve_position(selection, s))
+            .map(resolve)
             .transpose()?
             .unwrap_or_else(|| {
                 if self.list {
@@ -169,12 +173,17 @@ impl FcCommand {
                 }
             });
 
-        // Resolve last index (default depends on mode and first_idx)
-        let default_last = if self.list { max_idx } else { first_idx };
+        // Resolve last index (default depends on mode and first_idx). Only -0
+        // is past max_idx, and by default it is listed alone.
+        let default_last = if self.list {
+            max_idx.max(first_idx)
+        } else {
+            first_idx
+        };
         let last_idx = self
             .last
             .as_ref()
-            .map(|s| Self::resolve_position(selection, s))
+            .map(resolve)
             .transpose()?
             .unwrap_or(default_last);
 
@@ -185,12 +194,7 @@ impl FcCommand {
             (first_idx, last_idx, false)
         };
 
-        // Clamp both indices to valid range
-        Ok((
-            first_idx.min(max_idx),
-            last_idx.min(max_idx),
-            force_reverse || self.reverse,
-        ))
+        Ok((first_idx, last_idx, force_reverse || self.reverse))
     }
 
     /// Resolves a position specifier (number or string prefix) to a history index.
@@ -205,6 +209,11 @@ impl FcCommand {
         spec: &str,
     ) -> Result<usize, brush_core::Error> {
         let count = selection.count();
+        // A leading plus is part of a history prefix, not a numeric sign.
+        if spec.starts_with('+') {
+            return Self::find_command_by_prefix(selection, spec);
+        }
+
         // Try to parse it as a number. If it's not parseable, then we need to assume
         // it's a string prefix we need to search for.
         let num = match spec.parse::<i64>() {
@@ -219,10 +228,9 @@ impl FcCommand {
         #[expect(clippy::cast_sign_loss)]
         #[expect(clippy::cast_possible_truncation)]
         let result = match num.cmp(&0) {
-            std::cmp::Ordering::Equal => {
-                // 0 means -1 for listing (relative to effective count)
-                count - 1
-            }
+            // -0 is the current command: the fc command itself.
+            std::cmp::Ordering::Equal if spec.starts_with('-') => count,
+            std::cmp::Ordering::Equal => count.saturating_sub(1),
             std::cmp::Ordering::Greater => {
                 // Positive references use the same event numbers as `history`.
                 selection.position_of_event((num - 1) as usize).unwrap_or(0)
@@ -283,6 +291,15 @@ impl<'a> HistorySelection<'a> {
     fn entry(&self, idx: usize) -> Option<(usize, &'a history::Item)> {
         let index = idx + usize::from(self.current_input.is_some_and(|input| idx >= input));
         self.history.get(index).map(|item| (index + 1, item))
+    }
+
+    fn listing_entry(&self, idx: usize) -> Option<(usize, &'a history::Item)> {
+        if idx == self.count() {
+            let index = self.current_input?;
+            self.history.get(index).map(|item| (index + 1, item))
+        } else {
+            self.entry(idx)
+        }
     }
 
     fn position_of_event(&self, idx: usize) -> Option<usize> {

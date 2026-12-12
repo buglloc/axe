@@ -421,8 +421,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         // (e.g. /dev/null on Windows, which needs to open NUL instead).
         // This is checked before absolute_path so that paths like /dev/null
         // are intercepted on platforms where they aren't valid native paths.
-        if let Some(result) = crate::sys::fs::try_open_special_file(path) {
-            return OpenFileTarget::Open(result.map(openfiles::OpenFile::from));
+        if let Some(result) = crate::sys::fs::try_open_special_open_file(path) {
+            return OpenFileTarget::Open(result);
         }
 
         let path_to_open = if path.as_os_str().is_empty() || path.is_absolute() {

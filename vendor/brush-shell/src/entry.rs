@@ -761,11 +761,12 @@ const fn is_input_backend_available(backend: InputBackendType) -> bool {
 }
 
 fn get_default_input_backend_type(args: &CommandLineArgs) -> InputBackendType {
-    // Interactive commands need the same programmable keymap as the terminal
-    // prompt, even when the editor does not read a line.
+    // Interactive commands need the terminal keymap even without reading a line,
+    // unless the user disables editing.
     default_input_backend_type(
-        std::io::stdin().is_terminal()
-            && (args.will_read_commands_from_stdin() || (args.interactive && !args.no_editing)),
+        !args.no_editing
+            && std::io::stdin().is_terminal()
+            && (args.will_read_commands_from_stdin() || args.interactive),
     )
 }
 

@@ -1,7 +1,7 @@
 # brush-core patches
 
 Source: the `brush-core` 0.6.0 package from the `reubeno/brush` git
-repository, revision `c10a42388bced8949a905fb784040ca31eb1ae93` (path
+repository, revision `8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06` (path
 `brush-core`; the same fork revision is recorded in the root
 `[workspace.metadata.brush-fork]`). Everything not listed below is upstream
 source at that revision.

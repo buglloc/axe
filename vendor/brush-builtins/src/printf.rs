@@ -43,7 +43,12 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
         if let Some(variable_name) = self.output_variables.last() {
             // Format to a u8 vector.
             let mut result: Vec<u8> = vec![];
-            format(self.format_and_args.as_slice(), &mut result)?;
+            let status = format(
+                &self.format_and_args,
+                &mut result,
+                context.stderr(),
+                &context.command_name,
+            )?;
 
             // Convert to a string.
             let result_str = String::from_utf8(result).map_err(|_| {
@@ -58,12 +63,18 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for PrintfCommand {
                 result_str,
             )
             .await?;
+            Ok(status)
         } else {
-            format(self.format_and_args.as_slice(), context.stdout())?;
-            context.stdout().flush()?;
+            let mut stdout = context.stdout();
+            let status = format(
+                &self.format_and_args,
+                &mut stdout,
+                context.stderr(),
+                &context.command_name,
+            )?;
+            stdout.flush()?;
+            Ok(status)
         }
-
-        Ok(ExecutionResult::success())
     }
 }
 
@@ -83,10 +94,15 @@ fn valid_output_variable(name: &str, options: &brush_parser::ParserOptions) -> b
     }
 }
 
-fn format(format_and_args: &[String], writer: impl Write) -> Result<(), brush_core::Error> {
+fn format(
+    format_and_args: &[String],
+    writer: impl Write,
+    stderr: impl Write,
+    command_name: &str,
+) -> Result<ExecutionResult, brush_core::Error> {
     match format_and_args {
         // Handle format string with arguments using uucore
-        [fmt, args @ ..] => format_via_uucore(fmt, args.iter(), writer),
+        [fmt, args @ ..] => format_via_uucore(fmt, args.iter(), writer, stderr, command_name),
         // Handle case with no format string (we shouldn't be able to get here since parsing
         // fails when the format string is missing)
         [] => Err(ErrorKind::PrintfInvalidUsage("missing operand".into()).into()),
@@ -97,7 +113,9 @@ fn format_via_uucore(
     format_string: &str,
     args: impl Iterator<Item = impl Into<OsString>>,
     mut writer: impl Write,
-) -> Result<(), brush_core::Error> {
+    mut stderr: impl Write,
+    command_name: &str,
+) -> Result<ExecutionResult, brush_core::Error> {
     // Convert string arguments to FormatArgument::Unparsed
     let format_args: Vec<_> = args
         .map(|s| format::FormatArgument::Unparsed(s.into()))
@@ -106,8 +124,16 @@ fn format_via_uucore(
     // Parse format string once.
     let format_items = parse_format_string(format_string)?;
 
-    // Wrap the format arguments.
-    let mut format_args_wrapper = format::FormatArguments::new(&format_args);
+    let mut numeric_error = false;
+    let mut diagnostics = Ok(());
+    let mut format_args_wrapper =
+        format::FormatArguments::with_numeric_diagnostics(&format_args, |is_error, message| {
+            numeric_error |= is_error;
+            if diagnostics.is_ok() {
+                let kind = if is_error { "" } else { "warning: " };
+                diagnostics = writeln!(stderr, "{command_name}: {kind}{message}");
+            }
+        });
 
     // Determine whether the format string contains any specifiers that consume arguments. If it
     // doesn't, then we must only run through it once -- even when extra arguments are provided --
@@ -163,7 +189,8 @@ fn format_via_uucore(
         }
     }
 
-    Ok(())
+    diagnostics?;
+    Ok(ExecutionResult::new(u8::from(numeric_error)))
 }
 
 fn quote_printf_q(s: &str) -> String {
@@ -220,7 +247,7 @@ mod tests {
         args: impl Iterator<Item = impl Into<OsString>>,
     ) -> Result<String> {
         let mut result = vec![];
-        format_via_uucore(format_string, args, &mut result)?;
+        format_via_uucore(format_string, args, &mut result, std::io::sink(), "printf")?;
 
         Ok(String::from_utf8(result)?)
     }

@@ -11,6 +11,7 @@ use crate::quoting_style::{QuotingStyle, locale_aware_escape_name};
 use crate::{os_str_as_bytes, show_error, show_warning};
 use os_display::Quotable;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Arguments;
 use std::num::NonZero;
 
 /// An argument for formatting
@@ -33,21 +34,38 @@ pub enum FormatArgument {
 
 /// A struct that holds a slice of format arguments and provides methods to access them
 #[derive(Debug, PartialEq)]
-pub struct FormatArguments<'a> {
+pub struct FormatArguments<'a, D = fn(bool, Arguments<'_>)> {
     args: &'a [FormatArgument],
     next_arg_position: usize,
     highest_arg_position: Option<usize>,
     current_offset: usize,
+    numeric_diagnostics: Option<D>,
 }
 
 impl<'a> FormatArguments<'a> {
     /// Create a new [`FormatArguments`] from a slice of [`FormatArgument`]
     pub fn new(args: &'a [FormatArgument]) -> Self {
+        Self::with_optional_diagnostics(args, None)
+    }
+}
+
+impl<'a, D: FnMut(bool, Arguments<'_>)> FormatArguments<'a, D> {
+    /// Report numeric conversion diagnostics to a caller instead of using process stderr
+    /// and the utility exit code. The boolean distinguishes errors (`true`) from warnings.
+    pub fn with_numeric_diagnostics(args: &'a [FormatArgument], report: D) -> Self {
+        Self::with_optional_diagnostics(args, Some(report))
+    }
+
+    fn with_optional_diagnostics(
+        args: &'a [FormatArgument],
+        numeric_diagnostics: Option<D>,
+    ) -> Self {
         Self {
             args,
             next_arg_position: 0,
             highest_arg_position: None,
             current_offset: 0,
+            numeric_diagnostics,
         }
     }
 
@@ -89,7 +107,7 @@ impl<'a> FormatArguments<'a> {
     pub fn next_i64(&mut self, position: ArgumentLocation) -> i64 {
         match self.next_arg(position) {
             Some(FormatArgument::SignedInt(n)) => *n,
-            Some(FormatArgument::Unparsed(os)) => Self::get_num::<i64>(os),
+            Some(FormatArgument::Unparsed(os)) => self.get_num::<i64>(os),
             _ => 0,
         }
     }
@@ -97,7 +115,7 @@ impl<'a> FormatArguments<'a> {
     pub fn next_u64(&mut self, position: ArgumentLocation) -> u64 {
         match self.next_arg(position) {
             Some(FormatArgument::UnsignedInt(n)) => *n,
-            Some(FormatArgument::Unparsed(os)) => Self::get_num::<u64>(os),
+            Some(FormatArgument::Unparsed(os)) => self.get_num::<u64>(os),
             _ => 0,
         }
     }
@@ -105,7 +123,7 @@ impl<'a> FormatArguments<'a> {
     pub fn next_extended_big_decimal(&mut self, position: ArgumentLocation) -> ExtendedBigDecimal {
         match self.next_arg(position) {
             Some(FormatArgument::Float(n)) => n.clone(),
-            Some(FormatArgument::Unparsed(os)) => Self::get_num::<ExtendedBigDecimal>(os),
+            Some(FormatArgument::Unparsed(os)) => self.get_num::<ExtendedBigDecimal>(os),
             _ => ExtendedBigDecimal::zero(),
         }
     }
@@ -157,7 +175,7 @@ impl<'a> FormatArguments<'a> {
         Ok(val)
     }
 
-    fn get_num<T>(os: &OsStr) -> T
+    fn get_num<T>(&mut self, os: &OsStr) -> T
     where
         T: ExtendedParser + From<u8> + From<u32> + Default,
     {
@@ -173,7 +191,16 @@ impl<'a> FormatArguments<'a> {
         };
 
         // Get the best possible value, even if parsed was an error.
-        extract_value(parsed, &s, quote_start)
+        extract_value(parsed, &s, quote_start, |is_error, message| {
+            if let Some(report) = &mut self.numeric_diagnostics {
+                report(is_error, message);
+            } else if is_error {
+                set_exit_code(1);
+                show_error!("{message}");
+            } else {
+                show_warning!("{message}");
+            }
+        })
     }
 
     fn get_at_relative_position(&mut self, pos: NonZero<usize>) -> Option<&'a FormatArgument> {
@@ -199,6 +226,7 @@ fn extract_value<T: Default>(
     p: Result<T, ExtendedParserError<T>>,
     input: &str,
     quote_start: bool,
+    mut report: impl FnMut(bool, Arguments<'_>),
 ) -> T {
     match p {
         Ok(v) => v,
@@ -206,13 +234,17 @@ fn extract_value<T: Default>(
             let input = locale_aware_escape_name(OsStr::new(input), QuotingStyle::Escape);
             match e {
                 ExtendedParserError::Overflow(v) | ExtendedParserError::Underflow(v) => {
-                    set_exit_code(1);
-                    show_error!("{}: Numerical result out of range", input.quote());
+                    report(
+                        true,
+                        format_args!("{}: Numerical result out of range", input.quote()),
+                    );
                     v
                 }
                 ExtendedParserError::NotNumeric => {
-                    set_exit_code(1);
-                    show_error!("{}: expected a numeric value", input.quote());
+                    report(
+                        true,
+                        format_args!("{}: expected a numeric value", input.quote()),
+                    );
                     Default::default()
                 }
                 ExtendedParserError::PartialMatch(v, rest) => {
@@ -223,14 +255,19 @@ fn extract_value<T: Default>(
                         if std::env::var_os("POSIXLY_CORRECT").is_none() {
                             let rest =
                                 locale_aware_escape_name(OsStr::new(&rest), QuotingStyle::Escape);
-                            show_warning!(
-                                "{}: character(s) following character constant have been ignored",
-                                rest.quote()
+                            report(
+                                false,
+                                format_args!(
+                                    "{}: character(s) following character constant have been ignored",
+                                    rest.quote()
+                                ),
                             );
                         }
                     } else {
-                        set_exit_code(1);
-                        show_error!("{}: value not completely converted", input.quote());
+                        report(
+                            true,
+                            format_args!("{}: value not completely converted", input.quote()),
+                        );
                     }
 
                     v

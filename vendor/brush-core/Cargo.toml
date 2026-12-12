@@ -115,7 +115,7 @@ version = "0.3.32"
 version = "1.0.13"
 
 [dependencies.jiff]
-version = "0.2.43"
+version = "1.0.1"
 
 [dependencies.itertools]
 version = "0.15.0"
@@ -186,6 +186,10 @@ features = [
     "sync",
 ]
 
+[target.'cfg(target_os = "wasi")'.dependencies.rustix]
+version = "1.1.6"
+features = ["fs"]
+
 [target."cfg(unix)".dependencies.ciborium]
 version = "0.2.2"
 optional = true
@@ -197,7 +201,7 @@ version = "0.3.2"
 version = "0.2.183"
 
 [target."cfg(unix)".dependencies.nix]
-version = "0.31.2"
+version = "0.32.0"
 features = [
     "fs",
     "poll",
@@ -211,7 +215,7 @@ features = [
 ]
 
 [target."cfg(unix)".dependencies.rlimit]
-version = "0.11.0"
+version = "0.12.0"
 
 [target."cfg(unix)".dependencies.signal-hook-registry]
 version = "1.4"
@@ -236,7 +240,7 @@ version = "0.4.2"
 features = ["wasm_js"]
 
 [target.wasm32-unknown-unknown.dependencies.jiff]
-version = "0.2.43"
+version = "1.0.1"
 features = ["js"]
 
 [target.wasm32-unknown-unknown.dependencies.uuid]

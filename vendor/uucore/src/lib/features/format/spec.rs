@@ -16,6 +16,7 @@ use super::{
 use crate::format::FormatArguments;
 use crate::os_str_as_bytes;
 use crate::quoting_style::{QuotingStyle, locale_aware_escape_name};
+use std::fmt::Arguments;
 use std::io::Write;
 use std::num::NonZero;
 use std::ops::ControlFlow;
@@ -342,7 +343,7 @@ impl Spec {
     pub fn write(
         &self,
         mut writer: impl Write,
-        args: &mut FormatArguments,
+        args: &mut FormatArguments<impl FnMut(bool, Arguments<'_>)>,
     ) -> Result<ControlFlow<()>, FormatError> {
         let mut control_flow = ControlFlow::Continue(());
         match self {
@@ -516,7 +517,7 @@ impl Spec {
 /// Returns the non-negative width and whether the value should be left-aligned.
 fn resolve_asterisk_width(
     option: Option<CanAsterisk<usize>>,
-    args: &mut FormatArguments,
+    args: &mut FormatArguments<impl FnMut(bool, Arguments<'_>)>,
 ) -> Option<(usize, bool)> {
     match option {
         None => None,
@@ -540,7 +541,7 @@ fn resolve_asterisk_width(
 /// precision written in the format is not capped here.
 fn resolve_asterisk_precision(
     option: Option<CanAsterisk<usize>>,
-    args: &mut FormatArguments,
+    args: &mut FormatArguments<impl FnMut(bool, Arguments<'_>)>,
 ) -> Result<Option<usize>, FormatError> {
     match option {
         None => Ok(None),

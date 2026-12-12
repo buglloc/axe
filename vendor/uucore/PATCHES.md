@@ -14,6 +14,9 @@ AXE ptx English help wording.
   the correct relative target for `ln -sr` pointing at a cyclic symlink.
 - Unicode escape output follows `LC_CTYPE`: UTF-8 stays UTF-8, C/POSIX
   escapes unrepresentable code points, and other codesets use conversion.
+- The shell can collect numeric `printf` diagnostics per invocation instead
+  of changing the process-wide exit code. Standalone utilities keep their
+  existing diagnostic handler.
 - Group delivery of SIGKILL bypasses handler installation, which the kernel
   rejects for an uncatchable signal. Non-foreground `timeout -s KILL` therefore
   preserves the group termination status.
