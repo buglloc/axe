@@ -6,6 +6,7 @@
   portableSystems,
   packageSetFor,
   staticSetFor,
+  targetStrip,
   ...
 } @ helpers: let
   system = "x86_64-linux";
@@ -158,6 +159,37 @@ in {
     // {
       targets = gixLinux.targets // gixDarwin.targets;
     };
+
+  rc = mkNixpkgsBinary {
+    name = "rc";
+    aliases = ["rcedit"];
+    synopsis = "Manage files in two panels and edit text with Rat Commander";
+    systems = linuxSystems;
+    packageFor = system: pkgs: let
+      staticSet = staticSetFor system pkgs;
+    in
+      staticSet.rustPlatform.buildRustPackage (final: {
+        pname = "rat-commander";
+        version = "1.10.1";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "dividebysandwich";
+          repo = "rat-commander";
+          tag = "v${final.version}";
+          hash = "sha256-DjEaYq2vuNfchR0O5oZxCVeTA/66gY090kr3vp6Kx5Y=";
+        };
+        cargoHash = "sha256-7I/6Fbofq94QK/aGBXgpGX+8Q/XGR3fi/r0zH3uPS/A=";
+        patches = [../patches/rat-commander-history.patch];
+        buildNoDefaultFeatures = true;
+        buildFeatures = ["sqlite"];
+        dontCargoUseSystemLibs = true;
+        env.RUSTFLAGS = "-C relocation-model=static";
+        doCheck = system == "x86_64-linux";
+        checkFlags = ["tests::rc" "tests::edit_flag" "tests::command_history" "tests::history_is_capped"];
+        postInstall = ''
+          ${targetStrip staticSet} -s "$out/bin/rc"
+        '';
+      });
+  };
 
   rg = mkNixpkgsBinary {
     name = "rg";

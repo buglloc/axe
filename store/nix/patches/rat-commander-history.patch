@@ -1,0 +1,50 @@
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -430,10 +430,10 @@
+     /// Number of columns in the Brief (multi-column names) view.
+     /// (Missing from an old config → the struct default, `2`.)
+     pub brief_columns: usize,
+-    /// Maximum number of command-line entries kept in the persistent history
+-    /// (`history` file next to this config). `0` disables it. (Missing from an
+-    /// old config → the struct default, `100`.)
++    /// Maximum number of commands to recall in a session. `0` disables recall.
+     pub command_history_max: usize,
++    /// Load and save commands in the `history` file next to this config.
++    pub persist_command_history: bool,
+     /// Which look the panel's 3D view draws. (Missing from an old config → the
+     /// struct default, `Cubes`.) Must stay **above** `panels`: `Config::save`
+     /// writes TOML, where a scalar key cannot follow an array of tables.
+@@ -555,6 +555,7 @@
+             strip_trailing_spaces: true,
+             brief_columns: 2,
+             command_history_max: 100,
++            persist_command_history: false,
+             space3d_style: Space3dStyle::default(),
+             space3d_activity: true,
+             details_activity: true,
+diff --git a/src/app/state/lifecycle.rs b/src/app/state/lifecycle.rs
+--- a/src/app/state/lifecycle.rs
++++ b/src/app/state/lifecycle.rs
+@@ -83,7 +83,9 @@
+         // Restore the persistent command history (capped at the configured max).
+         let mut cmd = CommandLine::new();
+         cmd.history_max = config.command_history_max;
+-        cmd.history = crate::config::load_command_history(config.command_history_max);
++        if config.persist_command_history && cmd.history_max > 0 {
++            cmd.history = crate::config::load_command_history(cmd.history_max);
++        }
+         AppState {
+             panels: [left, right],
+             active: restored_active,
+@@ -291,7 +293,9 @@
+     /// Persist the command-line history to disk (capped at the configured max),
+     /// so recent commands survive across sessions. Called on exit.
+     pub fn persist_command_history(&self) {
+-        crate::config::save_command_history(&self.cmd.history, self.config.command_history_max);
++        if self.config.persist_command_history && self.cmd.history_max > 0 {
++            crate::config::save_command_history(&self.cmd.history, self.cmd.history_max);
++        }
+     }
+ 
+     /// Periodic tick (~100 ms): advances animation and samples system stats.

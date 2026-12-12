@@ -82,6 +82,7 @@ This table comes from [`store/bootstrap.json`](../store/bootstrap.json).
 | `podman` | `containers/podman` | Manage Podman through a remote service | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `pspy` | `debugging/pspy` | Observe Linux processes without root | `aarch64-linux`, `x86_64-linux` |
 | `python`, `python3` | `runtime/python` | Static Python with HTTP, WebSocket, and HTML libraries | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
+| `rc`, `rcedit` | `files/rc` | Manage files in two panels and edit text with Rat Commander | `aarch64-linux`, `x86_64-linux` |
 | `rclone` | `storage/rclone` | Copy and synchronize files with remote storage | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `readelf` | `debugging/readelf` | Inspect ELF headers, sections, symbols, and debug information | `aarch64-linux`, `x86_64-linux` |
 | `restic` | `storage/restic` | Back up and restore files in encrypted repositories | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
@@ -248,6 +249,10 @@ Without `/proc`, `spf` emits disk-discovery diagnostics but directory navigation
 Neither package bundles external commands. Editors, file openers, shell commands, and configured `broot` verbs require their programs on `PATH`. Optional `spf` integrations use `exiftool`, `zoxide`, `bat`/`batcat`, and clipboard tools; thumbnail converters use `pdftoppm`, `gs`, or `ffmpeg`. These are not needed for basic navigation or built-in text previews.
 
 Neither tool sends telemetry or checks for updates automatically.
+
+`rc` opens Rat Commander's two file panels. `rcedit FILE` opens the same executable directly in its text editor, like `rc --edit FILE`. Run `rcedit` without a file to start a new document. The Linux build supports browsing SQLite databases but omits RAR support and audio playback.
+
+Rat Commander keeps command history in memory for the current session. By default, `rc` and `rcedit` neither read nor write the `history` file. To keep commands between sessions, set `persist_command_history = true` at the top level of `~/.config/rat-commander/config.toml` (or `$XDG_CONFIG_HOME/rat-commander/config.toml`).
 
 ## Security source updates
 
