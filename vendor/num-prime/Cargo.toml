@@ -1,0 +1,22 @@
+[package]
+name = "num-prime"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/uutils/num-prime"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bitvec = "1.0.0"
+either = "1.6.1"
+lru = "0.18.5"
+num-bigint = { version = "0.4.6", features = ["rand"], optional = true }
+num-integer = "0.1.46"
+num-modular = { version = "0.6.2", features = ["num-bigint"] }
+num-traits = "0.2.18"
+rand = "0.8.6"
+
+[features]
+default = ["big-int", "big-table"]
+big-int = ["dep:num-bigint"]
+big-table = []

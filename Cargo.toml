@@ -102,6 +102,7 @@ brush-winnow-args-adapter = { git = "https://github.com/reubeno/brush", rev = "8
 awk-rs = { path = "vendor/awk-rs" }
 diffutils = { path = "vendor/diffutils" }
 findutils = { path = "vendor/findutils" }
+num-prime = { path = "vendor/num-prime" }
 rust_tree = { path = "vendor/rust_tree" }
 sed-rs = { path = "vendor/sed-rs" }
 tar = { path = "vendor/tar" }
