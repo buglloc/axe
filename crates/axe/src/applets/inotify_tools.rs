@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::date_format::write_watch_timestamp;
@@ -903,7 +903,7 @@ fn render_format(
             Some('f') => output.extend_from_slice(filename),
             Some('e') => output.extend_from_slice(events.as_bytes()),
             Some('c') => output.extend_from_slice(cookie.to_string().as_bytes()),
-            Some('T') => write_watch_timestamp(&mut output, &Zoned::now(), time_format)?,
+            Some('T') => write_watch_timestamp(&mut output, &ZonedDateTime::now(), time_format)?,
             Some('0') => output.push(0),
             Some('n') => output.push(b'\n'),
             Some('%') => output.push(b'%'),

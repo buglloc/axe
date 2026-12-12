@@ -11,7 +11,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
@@ -184,28 +185,32 @@ pub fn quic_transport_config() -> Arc<quinn::TransportConfig> {
 
 /// Parses a PEM document that must contain exactly one certificate.
 pub fn pem_certificate(pem: &[u8], name: &str) -> io::Result<CertificateDer<'static>> {
-    let certificates = rustls_pemfile::certs(&mut &*pem)
-        .collect::<Result<Vec<_>, _>>()
+    let mut certificates = CertificateDer::pem_slice_iter(pem);
+    let certificate = certificates
+        .next()
+        .transpose()
         .map_err(|error| invalid(format!("invalid {name}: {error}")))?;
-    let [certificate] = certificates.as_slice() else {
+    let (Some(certificate), None) = (certificate, certificates.next()) else {
         return Err(invalid(format!(
             "{name} must contain exactly one certificate"
         )));
     };
-    Ok(certificate.clone())
+    Ok(certificate)
 }
 
 /// Parses a PEM document that must contain exactly one PKCS#8 private key.
 pub fn pem_private_key(pem: &[u8], name: &str) -> io::Result<PrivateKeyDer<'static>> {
-    let private_keys = rustls_pemfile::pkcs8_private_keys(&mut &*pem)
-        .collect::<Result<Vec<_>, _>>()
+    let mut private_keys = PrivatePkcs8KeyDer::pem_slice_iter(pem);
+    let private_key = private_keys
+        .next()
+        .transpose()
         .map_err(|error| invalid(format!("invalid {name}: {error}")))?;
-    let [private_key] = private_keys.as_slice() else {
+    let (Some(private_key), None) = (private_key, private_keys.next()) else {
         return Err(invalid(format!(
             "{name} must contain exactly one PKCS#8 private key"
         )));
     };
-    Ok(private_key.clone_key().into())
+    Ok(private_key.into())
 }
 
 pub fn invalid(message: impl Into<String>) -> io::Error {

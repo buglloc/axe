@@ -1,7 +1,7 @@
 use std::io::Write;
 
 #[cfg(target_os = "linux")]
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 #[cfg(target_os = "linux")]
 use jiff::fmt::strtime::BrokenDownTime;
 use jiff::tz::Offset;
@@ -35,7 +35,7 @@ fn write_auto_fraction(output: &mut Vec<u8>, nanoseconds: i32) {
 #[cfg(target_os = "linux")]
 pub(super) fn write_watch_timestamp(
     output: &mut Vec<u8>,
-    time: &Zoned,
+    time: &ZonedDateTime,
     mut format: &str,
 ) -> Result<(), String> {
     // --timefmt uses Chrono's directive grammar. Delegate matching directives to Jiff;
@@ -129,7 +129,7 @@ mod tests {
     fn watcher_composite_formats_and_fractions_keep_their_layout() {
         let time = date(2024, 7, 8)
             .at(4, 5, 6, 120_000_000)
-            .to_zoned(Offset::from_seconds(19_800).unwrap().to_time_zone())
+            .to_zoned_datetime(Offset::from_seconds(19_800).unwrap().to_time_zone())
             .unwrap();
         let mut output = Vec::new();
         write_watch_timestamp(
@@ -148,7 +148,7 @@ mod tests {
     fn watcher_offsets_keep_the_requested_precision() {
         let time = date(2024, 7, 8)
             .at(0, 0, 0, 0)
-            .to_zoned(Offset::from_seconds(-19_831).unwrap().to_time_zone())
+            .to_zoned_datetime(Offset::from_seconds(-19_831).unwrap().to_time_zone())
             .unwrap();
         let mut output = Vec::new();
         write_watch_timestamp(&mut output, &time, "%z|%:z|%::z|%:::z|%Z|%.f/%f").unwrap();
@@ -157,15 +157,18 @@ mod tests {
 
     #[test]
     fn watcher_epoch_seconds_round_down_before_the_epoch() {
-        let time = "1969-12-31T23:59:59.9Z".parse::<jiff::Timestamp>().unwrap();
+        let time = "1969-12-31T23:59:59.9Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let mut output = Vec::new();
-        write_watch_timestamp(&mut output, &time.to_zoned(jiff::tz::TimeZone::UTC), "%s").unwrap();
+        write_watch_timestamp(&mut output, &time, "%s").unwrap();
         assert_eq!(output, b"-1");
     }
 
     #[test]
     fn watcher_rejects_invalid_time_directives() {
-        let time = Zoned::UNIX_EPOCH;
+        let time = ZonedDateTime::UNIX_EPOCH;
         for format in ["%", "%K", "%_b", "%.2f"] {
             assert!(write_watch_timestamp(&mut Vec::new(), &time, format).is_err());
         }

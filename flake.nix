@@ -86,7 +86,9 @@
                 *) args+=("$arg") ;;
               esac
             done
-            exec ${pkgs.zig}/bin/zig ${command} -target ${target} "''${args[@]}"
+            # Zig instruments -O0 objects such as AWS-LC jitterentropy. rust-lld
+            # links without Zig's UBSan runtime, so trap violations in place.
+            exec ${pkgs.zig}/bin/zig ${command} -target ${target} -fsanitize-trap=undefined "''${args[@]}"
           '';
         zigCcAarch64 = zigCompiler "zig-cc-aarch64-linux-musl" "cc" "aarch64-linux-musl";
         zigCxxAarch64 = zigCompiler "zig-cxx-aarch64-linux-musl" "c++" "aarch64-linux-musl";

@@ -10,6 +10,8 @@ use axe_artifact::{
     KeyId, StoreConfig, StoreIndex, Target, TrustedKeys, decode_hex_32, verify_document,
 };
 use ed25519_dalek::VerifyingKey;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use ssh_key::{HashAlg, PrivateKey, PublicKey};
 
@@ -430,10 +432,10 @@ fn validate_additional_ca(pem: &[u8]) -> Result<(), String> {
     if pem.is_empty() {
         return Ok(());
     }
-    let certificates = rustls_pemfile::certs(&mut &*pem)
-        .collect::<Result<Vec<_>, _>>()
+    let count = CertificateDer::pem_slice_iter(pem)
+        .try_fold(0usize, |n, cert| cert.map(|_| n + 1))
         .map_err(|error| format!("invalid store/nix/assets/trusted_ca.pem: {error}"))?;
-    if certificates.is_empty() {
+    if count == 0 {
         return Err("store/nix/assets/trusted_ca.pem must contain at least one certificate".into());
     }
     Ok(())
@@ -588,8 +590,7 @@ fn read_optional_certificate(root: &Path, relative: &str) -> Result<Vec<u8>, Str
 }
 
 fn parse_certificate(pem: &str, relative: &str) -> Result<Vec<u8>, String> {
-    let mut reader = pem.as_bytes();
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid {relative}: {error}"))?;
     let [certificate] = certificates.as_slice() else {
@@ -606,8 +607,7 @@ fn read_optional_pkcs8_private_key(root: &Path, relative: &str) -> Result<Vec<u8
 }
 
 fn parse_pkcs8_private_key(pem: &str, relative: &str) -> Result<Vec<u8>, String> {
-    let mut reader = pem.as_bytes();
-    let private_keys = rustls_pemfile::pkcs8_private_keys(&mut reader)
+    let private_keys = PrivatePkcs8KeyDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("invalid {relative}: {error}"))?;
     let [private_key] = private_keys.as_slice() else {

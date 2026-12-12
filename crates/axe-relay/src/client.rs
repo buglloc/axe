@@ -75,13 +75,17 @@ impl Credentials {
         server_roots
             .add(identity.server_certificate)
             .map_err(|error| invalid(format!("load relay QUIC server trust: {error}")))?;
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(server_roots)
-            .with_client_auth_cert(
-                vec![identity.client_certificate],
-                identity.client_private_key,
-            )
-            .map_err(|error| invalid(format!("load relay QUIC client identity: {error}")))?;
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| invalid(format!("configure relay QUIC client TLS: {error}")))?
+        .with_root_certificates(server_roots)
+        .with_client_auth_cert(
+            vec![identity.client_certificate],
+            identity.client_private_key,
+        )
+        .map_err(|error| invalid(format!("load relay QUIC client identity: {error}")))?;
         tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
         let crypto = QuicClientConfig::try_from(tls)
             .map_err(|error| invalid(format!("build relay QUIC client crypto: {error}")))?;
@@ -538,17 +542,21 @@ mod tests {
         let (client_certificate, client_private_key) =
             quic_identity("axe-sshd", ExtendedKeyUsagePurpose::ClientAuth);
 
-        let mut tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![
-                    pem_certificate(client_certificate.as_bytes(), "QUIC client certificate")
-                        .expect("load QUIC client certificate"),
-                ],
-                pem_private_key(client_private_key.as_bytes(), "QUIC client private key")
-                    .expect("load QUIC client private key"),
-            )
-            .expect("build forged QUIC server identity");
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("configure QUIC server TLS")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                pem_certificate(client_certificate.as_bytes(), "QUIC client certificate")
+                    .expect("load QUIC client certificate"),
+            ],
+            pem_private_key(client_private_key.as_bytes(), "QUIC client private key")
+                .expect("load QUIC client private key"),
+        )
+        .expect("build forged QUIC server identity");
         tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
         let crypto = QuicServerConfig::try_from(tls).expect("build forged QUIC server crypto");
         let server = Endpoint::server(

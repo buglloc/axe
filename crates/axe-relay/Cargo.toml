@@ -29,7 +29,6 @@ clap.workspace = true
 hickory-resolver = { workspace = true, optional = true }
 quinn.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 socket2 = "0.6"

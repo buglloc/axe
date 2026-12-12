@@ -1,17 +1,17 @@
-use std::io::Cursor;
 use std::sync::LazyLock;
 
 use base64::Engine;
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 
 static ROOTS: LazyLock<Vec<CertificateDer<'static>>> = LazyLock::new(|| {
     let mut roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec();
     let additional = crate::embedded::INPUTS.additional_ca_pem;
     if !additional.is_empty() {
         roots.extend(
-            rustls_pemfile::certs(&mut Cursor::new(additional))
-                .collect::<Result<Vec<_>, _>>()
-                .expect("edition CA bundle was validated at build time"),
+            CertificateDer::pem_slice_iter(additional).map(|certificate| {
+                certificate.expect("edition CA bundle was validated at build time")
+            }),
         );
     }
     roots
