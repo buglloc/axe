@@ -3,6 +3,7 @@
 // For the full copyright and license information, please view the LICENSE-*
 // files that was distributed with this source code.
 
+use jiff::ZonedDateTime;
 use regex::Regex;
 use std::{ffi::OsString, io::Write};
 use unicode_width::UnicodeWidthStr;
@@ -55,20 +56,25 @@ pub fn do_write_line(
 /// Retrieves the modification time of the input file specified by file path
 /// If an error occurs, it returns the current system time
 pub fn get_modification_time(file_path: &str) -> String {
-    use chrono::{DateTime, Local};
-    use std::fs;
-    use std::time::SystemTime;
-
-    let modification_time: SystemTime = fs::metadata(file_path)
+    let time = std::fs::metadata(file_path)
         .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::now());
+        .ok()
+        .and_then(|t| ZonedDateTime::try_from(t).ok())
+        .unwrap_or_else(ZonedDateTime::now);
+    format_modification_time(&time)
+}
 
-    let modification_time: DateTime<Local> = modification_time.into();
-    let modification_time: String = modification_time
-        .format("%Y-%m-%d %H:%M:%S%.9f %z")
-        .to_string();
-
-    modification_time
+fn format_modification_time(time: &ZonedDateTime) -> String {
+    // Jiff's %z includes offset seconds, but diff headers use rounded ±HHMM.
+    let offset = time.offset().seconds();
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = ((offset.unsigned_abs() + 30) / 60).min(24 * 60 - 1);
+    format!(
+        "{} {sign}{:02}{:02}",
+        time.strftime("%F %T%.9f"),
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 pub fn format_failure_to_read_input_file(
@@ -258,43 +264,39 @@ mod tests {
 
     mod modification_time {
         use super::*;
+        use jiff::{tz::Offset, Timestamp};
+        use std::time::{Duration, UNIX_EPOCH};
 
         #[test]
         fn set_time() {
-            use chrono::{DateTime, Local};
-            use std::time::SystemTime;
-            use tempfile::NamedTempFile;
-
-            let temp = NamedTempFile::new().unwrap();
-            // set file modification time equal to current time
-            let current = SystemTime::now();
-            let _ = temp.as_file().set_modified(current);
-
-            // format current time
-            let current: DateTime<Local> = current.into();
-            let current: String = current.format("%Y-%m-%d %H:%M:%S%.9f %z").to_string();
-
-            // verify
+            let temp = tempfile::NamedTempFile::new().unwrap();
+            let modified = UNIX_EPOCH - Duration::from_millis(125);
+            temp.as_file().set_modified(modified).unwrap();
+            let text = get_modification_time(temp.path().to_str().unwrap());
+            assert!(text.contains(".875000000 "), "{text}");
             assert_eq!(
-                current,
-                get_modification_time(&temp.path().to_string_lossy())
+                Timestamp::strptime("%F %T%.9f %z", &text).unwrap(),
+                Timestamp::try_from(modified).unwrap()
+            );
+        }
+
+        #[test]
+        fn local_time_keeps_seconds_when_offset_rounds_to_minutes() {
+            let zone = Offset::from_seconds(-19_831).unwrap().to_time_zone();
+            let time = Timestamp::UNIX_EPOCH.to_zoned_datetime(zone);
+            assert_eq!(
+                format_modification_time(&time),
+                "1969-12-31 18:29:29.000000000 -0531"
             );
         }
 
         #[test]
         fn invalid_file() {
-            use chrono::{DateTime, Local};
-            use std::time::SystemTime;
-
-            let invalid_file = "target/utils/invalid-file";
-
-            // store current time before calling `get_modification_time`
-            // Because the file is invalid, it will return SystemTime::now()
-            // which will be greater than previously saved time
-            let current_time: DateTime<Local> = SystemTime::now().into();
-            let m_time: DateTime<Local> = get_modification_time(invalid_file).parse().unwrap();
-
-            assert!(m_time > current_time);
+            let before = Timestamp::now();
+            let text = get_modification_time("");
+            let after = Timestamp::now();
+            let modified = Timestamp::strptime("%F %T%.9f %z", text).unwrap();
+            assert!((before..=after).contains(&modified));
         }
     }
 }

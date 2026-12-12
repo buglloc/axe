@@ -307,7 +307,7 @@ vendor-test:
             brush-builtins|brush-core|brush-shell)
                 printf '%s' 'requires dev-dependencies but is not a workspace member; the shipped lockfile cannot test the patched Brush package'
                 ;;
-            diffutils|findutils|russh)
+            diffutils|findutils|procfs|russh)
                 printf '%s' 'requires dev-dependencies but is not a workspace member; Cargo refuses its vendored test targets under the shipped lockfile'
                 ;;
             jaq-json)

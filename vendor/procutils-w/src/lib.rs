@@ -1,5 +1,5 @@
-use chrono::{DateTime, Local};
 use clap::Parser;
+use jiff::{Timestamp, ZonedDateTime};
 use procfs::prelude::*;
 use procutils_common::{MAX_TERM_WIDTH, man::ManContent, utmp};
 use std::{
@@ -84,8 +84,9 @@ pub fn run(args: Args) -> ExitCode {
         })
         .collect();
 
+    let now = ZonedDateTime::now();
     if !args.no_header {
-        print_header(users.len());
+        print_header(users.len(), &now);
         print_column_header(&args);
     }
 
@@ -96,14 +97,14 @@ pub fn run(args: Args) -> ExitCode {
     let proc_index = ProcIndex::build();
 
     for entry in &users {
-        print_user_row(entry, &args, &proc_index);
+        print_user_row(entry, &args, &proc_index, &now);
     }
 
     ExitCode::SUCCESS
 }
 
-fn print_header(n_users: usize) {
-    let now = Local::now().format("%H:%M:%S");
+fn print_header(n_users: usize, now: &ZonedDateTime) {
+    let now = now.strftime("%T");
     let uptime_secs = procfs::Uptime::current().map(|u| u.uptime).unwrap_or(0.0);
     let load = procfs::LoadAverage::current()
         .map(|l| (l.one as f64, l.five as f64, l.fifteen as f64))
@@ -233,7 +234,7 @@ impl ProcIndex {
     }
 }
 
-fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex) {
+fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex, now: &ZonedDateTime) {
     let user_w = userlen();
     let from_w = fromlen();
 
@@ -280,7 +281,6 @@ fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex) {
     };
 
     let idle = compute_idle(tty_path.as_deref());
-    let login_at = format_login_time(entry.login_time);
     let jcpu_str = format_cpu_ticks(jcpu_ticks, idx.tps);
     let pcpu_str = match &pcpu_proc {
         Some(p) => format_cpu_ticks(p.cpu_ticks, idx.tps),
@@ -305,7 +305,7 @@ fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex) {
                 truncate(&entry.user, user_w),
                 truncate(&entry.line, 8),
                 truncate(&from, from_w),
-                login_at,
+                format_login_time(entry.login_time, now),
                 idle_str,
                 jcpu_str,
                 pcpu_str,
@@ -323,7 +323,7 @@ fn print_user_row(entry: &utmp::UtmpEntry, args: &Args, idx: &ProcIndex) {
             "{:<user_w$} {:<8}  {:<7} {:>6} {:>6} {:>6} {what}",
             truncate(&entry.user, user_w),
             truncate(&entry.line, 8),
-            login_at,
+            format_login_time(entry.login_time, now),
             idle_str,
             jcpu_str,
             pcpu_str,
@@ -340,18 +340,19 @@ fn compute_idle(tty_path: Option<&std::path::Path>) -> Option<Duration> {
     SystemTime::now().duration_since(last).ok()
 }
 
-fn format_login_time(t: SystemTime) -> String {
-    let dt: DateTime<Local> = t.into();
-    let now = Local::now();
-    let age_secs = now.signed_duration_since(dt).num_seconds().max(0);
-
-    if dt.date_naive() == now.date_naive() {
-        dt.format("%H:%M").to_string()
-    } else if age_secs < 7 * 86400 {
-        dt.format("%a%H").to_string()
+fn format_login_time(t: SystemTime, now: &ZonedDateTime) -> String {
+    let Ok(login) = Timestamp::try_from(t) else {
+        return "?".to_string();
+    };
+    let local = now.time_zone().to_datetime(login);
+    let format = if local.date() == now.date() {
+        "%H:%M"
+    } else if now.timestamp().duration_since(login).as_secs() < 7 * 86400 {
+        "%a%H"
     } else {
-        dt.format("%d%b%y").to_string()
-    }
+        "%d%b%y"
+    };
+    local.strftime(format).to_string()
 }
 
 fn format_idle(d: Option<Duration>, old_style: bool) -> String {
@@ -437,4 +438,27 @@ fn resolve_ip(host: &str) -> Option<String> {
 
 fn truncate(s: &str, max: usize) -> &str {
     if s.len() <= max { s } else { &s[..max] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_uses_local_dates_and_elapsed_weeks_across_dst() {
+        let zone = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let now = "2024-03-10T07:30:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(zone);
+        for (login, expected) in [
+            ("2024-03-10T06:30:00Z", "01:30"),
+            ("2024-03-10T04:59:00Z", "Sat23"),
+            ("2024-03-03T07:30:00.001Z", "Sun02"),
+            ("2024-03-03T07:30:00Z", "03Mar24"),
+        ] {
+            let time = SystemTime::try_from(login.parse::<Timestamp>().unwrap()).unwrap();
+            assert_eq!(format_login_time(time, &now), expected, "{login}");
+        }
+    }
 }

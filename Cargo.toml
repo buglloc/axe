@@ -106,6 +106,7 @@ num-prime = { path = "vendor/num-prime" }
 rust_tree = { path = "vendor/rust_tree" }
 sed-rs = { path = "vendor/sed-rs" }
 tar = { path = "vendor/tar" }
+procfs = { path = "vendor/procfs" }
 procutils-free = { path = "vendor/procutils-free" }
 procutils-pgrep = { path = "vendor/procutils-pgrep" }
 procutils-pmap = { path = "vendor/procutils-pmap" }

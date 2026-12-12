@@ -10,6 +10,8 @@ revision `815ed7d8de89a236e5f636749f80a5b061017521` (`.cargo_vcs_info.json`).
   buffered writer and flushes it before returning; a stdout write or flush
   failure (for example `/dev/full`) is reported and returns status 2 instead of
   panicking or being lost.
+- Use Jiff for local timestamps in unified and context headers. Retain nine
+  fractional digits and round historical UTC offsets to the nearest minute.
 - Keep a library-only standalone manifest: the upstream binary (`src/main.rs`,
   `src/diff.rs`), tests, benchmarks, CI files and their dependencies are not
   vendored. AXE resolves dependencies through the workspace `Cargo.lock`.

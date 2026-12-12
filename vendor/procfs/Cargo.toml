@@ -1,0 +1,30 @@
+# Vendored from procfs 0.18.0; see PATCHES.md for feature defaults.
+[package]
+name = "procfs"
+version = "0.18.0"
+edition = "2018"
+rust-version = "1.70"
+authors = ["Andrew Chin <achin@eminence32.net>"]
+description = "Interface to the linux procfs pseudo-filesystem"
+repository = "https://github.com/eminence/procfs"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["flate2"]
+chrono = ["dep:chrono", "procfs-core/chrono"]
+backtrace = ["dep:backtrace", "procfs-core/backtrace"]
+serde1 = ["serde", "procfs-core/serde1"]
+
+[dependencies]
+procfs-core = { version = "0.18.0", default-features = false }
+rustix = { version = "1.0.1", features = ["fs", "process", "param", "system", "thread"] }
+bitflags = { version = "2.0", default-features = false }
+chrono = { version = "0.4.20", optional = true, features = ["clock"], default-features = false }
+flate2 = { version = "1.0.3", optional = true }
+backtrace = { version = "0.3", optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+
+[dev-dependencies]
+procinfo = "0.4.2"
+failure = "0.1"
+libc = "0.2.139"

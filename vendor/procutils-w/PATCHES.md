@@ -10,6 +10,8 @@ Source: the `procutils-w` 0.2.0 crate from crates.io, upstream revision
   empty session list.
 - Match procps field widths and spacing for `USER`, `TTY`, `FROM`, `LOGIN@`,
   `IDLE`, `JCPU`, `PCPU`, and `WHAT`, truncating long tty names to eight cells.
+- Use Jiff for the local header and login times. Choose the login format by
+  local calendar date and elapsed seconds, including across daylight saving changes.
 - Keep a standalone manifest without the upstream workspace test harness and
   package metadata; AXE owns dependency resolution.
 

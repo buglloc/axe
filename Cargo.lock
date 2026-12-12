@@ -2018,9 +2018,9 @@ checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 name = "diffutils"
 version = "0.6.0"
 dependencies = [
- "chrono",
  "diff",
  "itoa",
+ "jiff 1.1.1",
  "regex",
  "same-file",
  "unicode-width 0.2.3",
@@ -5218,11 +5218,8 @@ dependencies = [
 [[package]]
 name = "procfs"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25485360a54d6861439d60facef26de713b1e126bf015ec8f98239467a2b82f7"
 dependencies = [
  "bitflags 2.13.2",
- "chrono",
  "flate2",
  "procfs-core",
  "rustix",
@@ -5235,7 +5232,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6401bf7b6af22f78b563665d15a22e9aef27775b79b149a66ca022468a4e405"
 dependencies = [
  "bitflags 2.13.2",
- "chrono",
  "hex",
 ]
 
@@ -5419,8 +5415,8 @@ dependencies = [
 name = "procutils-w"
 version = "0.2.0"
 dependencies = [
- "chrono",
  "clap",
+ "jiff 1.1.1",
  "procfs",
  "procutils-common",
 ]
