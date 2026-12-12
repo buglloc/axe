@@ -137,8 +137,7 @@ fn lookup_boot_time() -> Option<Zoned> {
     target_os = "macos",
     target_os = "freebsd"
 ))]
-#[allow(clippy::useless_conversion)]
-fn time_t_secs(secs: uucore::libc::time_t) -> i64 {
+fn time_t_secs(secs: impl Into<i64>) -> i64 {
     secs.into()
 }
 
