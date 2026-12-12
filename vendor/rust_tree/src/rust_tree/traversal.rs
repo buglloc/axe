@@ -9,14 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use crate::rust_tree::display::colorize;
+use crate::rust_tree::display::{color_spec, Colors, Kind};
 use crate::rust_tree::icons::IconManager;
 // Conditionally import the permissions formatter only on Unix
 #[cfg(unix)]
 use crate::rust_tree::display::format_permissions_unix;
-use crate::rust_tree::fromfile::{
-    build_virtual_tree, parse_file_listing, read_file_listing, FileEntry, VirtualTree,
-};
+use crate::rust_tree::fromfile::{parse_file_listing, read_file_listing, FileEntry};
 use crate::rust_tree::options::TreeOptions;
 use crate::rust_tree::utils::bytes_to_human_readable;
 
@@ -140,14 +138,15 @@ struct EntryInfo {
     mod_time: io::Result<SystemTime>,
 }
 
-// Helper function to format a single line of the tree output
-fn format_entry_line(
+fn write_entry_line(
+    writer: &mut impl Write,
+    colors: &Colors<'_>,
     entry: &fs::DirEntry,
     options: &TreeOptions,
     indent_state: &[bool],
     is_last: bool,
     icon_manager: &IconManager,
-) -> std::io::Result<String> {
+) -> std::io::Result<()> {
     let path = entry.path();
     let mut line = String::new();
     let metadata = entry.metadata()?; // Get metadata early, needed for permissions and potentially size/date/type
@@ -158,7 +157,7 @@ fn format_entry_line(
         #[cfg(unix)]
         {
             let mode = metadata.permissions().mode();
-            let perms_str = format_permissions_unix(mode, file_type.is_dir());
+            let perms_str = format_permissions_unix(mode);
             line.push_str(&perms_str);
             line.push(' '); // Add space after permissions
         }
@@ -192,72 +191,43 @@ fn format_entry_line(
     };
     line.push_str(line_prefix);
 
-    // --- Name (potentially colored) ---
-    let name_part = if options.full_path {
-        path.display().to_string()
+    writer.write_all(line.as_bytes())?;
+    if options.icons {
+        write!(writer, "{} ", icon_manager.get_icon_for_path(&path))?;
+    }
+    let name = path.file_name().unwrap_or_default().as_encoded_bytes();
+    let display = if options.full_path {
+        path.as_os_str().as_encoded_bytes()
     } else {
-        entry.file_name().to_string_lossy().to_string()
+        name
     };
-
-    // Add icon if enabled
-    let display_name = if options.icons {
-        let icon = icon_manager.get_icon_for_path(&path);
-        format!("{icon} {name_part}")
+    let code = if metadata.is_symlink() {
+        let target = Kind::target(&path);
+        colors.link_code(target, name)
     } else {
-        name_part
+        colors.code(Kind::from(&metadata), name)
     };
+    colors.write(writer, display, code)?;
 
-    let colored_name = if options.no_color || !options.color {
-        display_name
-    } else {
-        colorize(entry, &display_name)
-    };
-    line.push_str(&colored_name);
-
-    // --- Append indicator if -F/--classify is enabled ---
     if options.classify {
-        let indicator = if file_type.is_dir() {
-            "/"
-        } else if file_type.is_symlink() {
-            "@"
-        // Executable check: only on Unix, requires PermissionsExt trait
-        } else if file_type.is_file() {
-            #[cfg(unix)]
-            {
-                // Check execute bit for user, group, or others
-                if metadata.permissions().mode() & 0o111 != 0 {
-                    "*"
-                } else {
-                    "" // Not executable
-                }
-            }
-            #[cfg(not(unix))] // On non-Unix, files don't get '*' from us
-            {
-                ""
-            }
-        } else {
-            "" // Default: no indicator for other types (sockets, fifos, etc.)
-        };
-        line.push_str(indicator);
+        writer.write_all(Kind::from(&metadata).indicator())?;
     }
 
     // --- Size (optional) ---
     if !file_type.is_dir() && (options.print_size || options.human_readable) {
         let size = metadata.len();
-        let size_str = if options.human_readable {
-            format!(" [{}]", bytes_to_human_readable(size))
+        if options.human_readable {
+            write!(writer, " [{}]", bytes_to_human_readable(size))?;
         } else {
-            format!(" [{size:5}B]")
-        };
-        line.push_str(&size_str);
+            write!(writer, " [{size:5}B]")?;
+        }
     }
 
     // --- Modification Date (optional) ---
     if options.print_mod_date {
         match metadata.modified() {
             Ok(mod_time) => {
-                let date_str = format!(" [{}]", format_date(mod_time));
-                line.push_str(&date_str);
+                write!(writer, " [{}]", format_date(mod_time))?;
             }
             Err(e) => {
                 eprintln!(
@@ -269,7 +239,7 @@ fn format_entry_line(
         }
     }
 
-    Ok(line)
+    writeln!(writer)
 }
 
 fn has_pattern_filter(options: &TreeOptions) -> bool {
@@ -277,9 +247,9 @@ fn has_pattern_filter(options: &TreeOptions) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn traverse_directory<P: AsRef<Path>, W: Write>(
+fn traverse_directory<W: Write>(
     writer: &mut W,
-    root_path: P,
+    colors: &Colors<'_>,
     current_path: &Path,
     options: &TreeOptions,
     depth: usize,
@@ -436,7 +406,7 @@ pub fn traverse_directory<P: AsRef<Path>, W: Write>(
                 } else {
                     traverse_directory(
                         &mut child_buffer,
-                        root_path.as_ref(),
+                        colors,
                         &path,
                         options,
                         depth + 1,
@@ -457,14 +427,15 @@ pub fn traverse_directory<P: AsRef<Path>, W: Write>(
                 // Include if has content OR directory matched pattern (don't prune matched dirs)
                 if has_content || this_dir_matches {
                     // Directory has matching content, include it
-                    let line = format_entry_line(
+                    write_entry_line(
+                        writer,
+                        colors,
                         &entry,
                         options,
                         indent_state,
                         is_entry_last,
                         icon_manager,
                     )?;
-                    writeln!(writer, "{line}")?;
                     writer.write_all(&child_buffer)?;
                     stats.0 += 1 + child_stats.0;
                     stats.1 += child_stats.1;
@@ -472,9 +443,15 @@ pub fn traverse_directory<P: AsRef<Path>, W: Write>(
                 }
             } else {
                 // Normal mode: print directory then recurse
-                let line =
-                    format_entry_line(&entry, options, indent_state, is_entry_last, icon_manager)?;
-                writeln!(writer, "{line}")?;
+                write_entry_line(
+                    writer,
+                    colors,
+                    &entry,
+                    options,
+                    indent_state,
+                    is_entry_last,
+                    icon_manager,
+                )?;
                 stats.0 += 1;
                 found_content = true;
 
@@ -483,7 +460,7 @@ pub fn traverse_directory<P: AsRef<Path>, W: Write>(
                     next_indent_state.push(is_entry_last);
                     traverse_directory(
                         writer,
-                        root_path.as_ref(),
+                        colors,
                         &path,
                         options,
                         depth + 1,
@@ -495,9 +472,15 @@ pub fn traverse_directory<P: AsRef<Path>, W: Write>(
             }
         } else {
             // It's a file - always print (already passed filter)
-            let line =
-                format_entry_line(&entry, options, indent_state, is_entry_last, icon_manager)?;
-            writeln!(writer, "{line}")?;
+            write_entry_line(
+                writer,
+                colors,
+                &entry,
+                options,
+                indent_state,
+                is_entry_last,
+                icon_manager,
+            )?;
             stats.1 += 1;
             found_content = true;
         }
@@ -602,8 +585,7 @@ fn list_from_input_with_writer<W: Write>(
 ) -> std::io::Result<()> {
     let lines = read_file_listing(input_path)?;
     let entries = parse_file_listing(lines);
-    let virtual_tree = build_virtual_tree(entries, options);
-    display_virtual_tree_with_writer(virtual_tree, options, writer)
+    display_virtual_tree_with_writer(input_path, &entries, options, writer)
 }
 
 fn list_from_filesystem(current_path: &Path, options: &TreeOptions) -> std::io::Result<()> {
@@ -625,7 +607,18 @@ fn list_from_filesystem_with_writer<W: Write>(
             .unwrap_or(".")
             .to_string()
     };
-    writeln!(writer, "{display_path}")?;
+    let spec = color_spec(options);
+    let colors = Colors::parse(&spec);
+    let root = current_path.symlink_metadata()?;
+    colors.write(
+        &mut writer,
+        display_path.as_bytes(),
+        colors.code(Kind::from(&root), b""),
+    )?;
+    if options.classify {
+        writer.write_all(Kind::from(&root).indicator())?;
+    }
+    writeln!(writer)?;
 
     let mut stats = (0, 0); // (directories, files)
 
@@ -634,8 +627,8 @@ fn list_from_filesystem_with_writer<W: Write>(
 
     // Start the recursive traversal with empty initial indent state
     traverse_directory(
-        &mut writer,  // Pass the writer
-        current_path, // Use original path for root comparison
+        &mut writer, // Pass the writer
+        &colors,
         current_path,
         options,
         0, // Initial depth for root's contents
@@ -665,21 +658,29 @@ fn list_from_filesystem_with_writer<W: Write>(
 }
 
 fn display_virtual_tree_with_writer<W: Write>(
-    virtual_tree: VirtualTree,
+    input_path: &Path,
+    entries: &[FileEntry],
     options: &TreeOptions,
     mut writer: W,
 ) -> std::io::Result<()> {
     use std::collections::HashMap;
 
-    writeln!(writer, "{}", virtual_tree.root_name)?;
+    let spec = color_spec(options);
+    let colors = Colors::parse(&spec);
+    let kind = Kind::from(&input_path.symlink_metadata()?);
+    colors.write(
+        &mut writer,
+        input_path.as_os_str().as_encoded_bytes(),
+        colors.code(kind, b""),
+    )?;
+    if options.classify {
+        writer.write_all(kind.indicator())?;
+    }
+    writeln!(writer)?;
 
     // Build hierarchy
     let mut children: HashMap<String, Vec<&FileEntry>> = HashMap::new();
-    let mut all_entries: HashMap<String, &FileEntry> = HashMap::new();
-
-    for entry in &virtual_tree.entries {
-        all_entries.insert(entry.path.clone(), entry);
-
+    for entry in entries {
         if entry.path.is_empty() {
             continue;
         }
@@ -715,7 +716,7 @@ fn display_virtual_tree_with_writer<W: Write>(
 
     // Display tree starting from root
     if let Some(root_children) = children.get("") {
-        display_virtual_entries(
+        let visible = display_virtual_entries(
             &mut writer,
             root_children,
             &children,
@@ -724,7 +725,9 @@ fn display_virtual_tree_with_writer<W: Write>(
             &[],
             0,
             &icon_manager,
+            &colors,
         )?;
+        stats.0 += u32::from(visible);
     }
 
     // Print summary only if --noreport is not set
@@ -734,12 +737,12 @@ fn display_virtual_tree_with_writer<W: Write>(
         } else {
             "directories"
         };
-        let file_str = if stats.1 == 1 { "file" } else { "files" };
-        writeln!(
-            writer,
-            "\n{} {}, {} {}",
-            stats.0, dir_str, stats.1, file_str
-        )?;
+        write!(writer, "\n{} {}", stats.0, dir_str)?;
+        if !options.dir_only {
+            let file_str = if stats.1 == 1 { "file" } else { "files" };
+            write!(writer, ", {} {}", stats.1, file_str)?;
+        }
+        writeln!(writer)?;
     }
 
     writer.flush()?;
@@ -756,6 +759,7 @@ fn display_virtual_entries<W: Write>(
     indent_state: &[bool],
     depth: usize,
     icon_manager: &IconManager,
+    colors: &Colors<'_>,
 ) -> std::io::Result<bool> {
     // Check level limit
     if let Some(max_level) = options.level {
@@ -794,6 +798,7 @@ fn display_virtual_entries<W: Write>(
                         &new_indent_state,
                         depth + 1,
                         icon_manager,
+                        colors,
                     )?
                 } else {
                     false
@@ -820,6 +825,7 @@ fn display_virtual_entries<W: Write>(
                         indent_state,
                         is_last,
                         icon_manager,
+                        colors,
                     )?;
                     writer.write_all(&child_buffer)?;
                     stats.0 += 1 + child_stats.0;
@@ -829,7 +835,15 @@ fn display_virtual_entries<W: Write>(
             } else {
                 // Normal mode
                 stats.0 += 1;
-                display_virtual_entry(writer, entry, options, indent_state, is_last, icon_manager)?;
+                display_virtual_entry(
+                    writer,
+                    entry,
+                    options,
+                    indent_state,
+                    is_last,
+                    icon_manager,
+                    colors,
+                )?;
                 found_content = true;
 
                 if let Some(children) = all_children.get(&entry.path) {
@@ -844,6 +858,7 @@ fn display_virtual_entries<W: Write>(
                         &new_indent_state,
                         depth + 1,
                         icon_manager,
+                        colors,
                     )?;
                 }
             }
@@ -851,7 +866,15 @@ fn display_virtual_entries<W: Write>(
             // File - display if it passed filter
             if !should_skip {
                 stats.1 += 1;
-                display_virtual_entry(writer, entry, options, indent_state, is_last, icon_manager)?;
+                display_virtual_entry(
+                    writer,
+                    entry,
+                    options,
+                    indent_state,
+                    is_last,
+                    icon_manager,
+                    colors,
+                )?;
                 found_content = true;
             }
         }
@@ -867,6 +890,7 @@ fn display_virtual_entry<W: Write>(
     indent_state: &[bool],
     is_last: bool,
     icon_manager: &IconManager,
+    colors: &Colors<'_>,
 ) -> std::io::Result<()> {
     // Build prefix
     let mut prefix = String::new();
@@ -893,25 +917,7 @@ fn display_virtual_entry<W: Write>(
         &entry.path
     };
 
-    // Build display name
-    let mut display_name = if options.full_path {
-        entry.path.clone()
-    } else {
-        filename.to_string()
-    };
-
-    // Add icon if enabled
-    if options.icons {
-        let path = Path::new(&entry.path);
-        let icon = icon_manager.get_icon_for_path(path);
-        display_name = format!("{icon} {display_name}");
-    }
-
-    // Add file type indicator
-    if options.classify && entry.is_dir {
-        display_name.push('/');
-    }
-
+    writer.write_all(prefix.as_bytes())?;
     // Add size if requested
     if options.print_size || options.human_readable {
         if let Some(size) = entry.size {
@@ -920,14 +926,36 @@ fn display_virtual_entry<W: Write>(
             } else {
                 size.to_string()
             };
-            display_name = format!("[{size_str}]  {display_name}");
+            write!(writer, "[{size_str}]  ")?;
         }
     }
 
-    // Apply colorization (simplified for virtual entries)
-    let colored_name = display_name;
-
-    writeln!(writer, "{prefix}{colored_name}")?;
+    if options.icons {
+        write!(
+            writer,
+            "{} ",
+            icon_manager.get_icon_for_path(Path::new(&entry.path))
+        )?;
+    }
+    let name = if options.full_path {
+        &entry.path
+    } else {
+        filename
+    };
+    let kind = if entry.is_dir {
+        Kind::Directory(0)
+    } else {
+        Kind::File(0)
+    };
+    colors.write(
+        writer,
+        name.as_bytes(),
+        colors.code(kind, filename.as_bytes()),
+    )?;
+    if options.classify && entry.is_dir {
+        writer.write_all(b"/")?;
+    }
+    writeln!(writer)?;
     Ok(())
 }
 

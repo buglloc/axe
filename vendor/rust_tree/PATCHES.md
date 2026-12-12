@@ -7,7 +7,11 @@ Source: the `rust_tree` 1.3.0 crate from crates.io, upstream revision
   choose C/UTF-8 quoting, rather than converting names through lossy UTF-8.
 - Add GNU-compatible `-N` raw-name and question-mark control-character modes,
   including locale-specific escaping and byte-exact output.
-- Use `nu-ansi-term` for file colors and attributes.
+- Match tree 2.3.2 color selection for terminal and redirected output. Keep
+  `TREE_COLORS` and `LS_COLORS` codes and suffixes as bytes, including custom
+  delimiters and resets, for both filesystem and `--fromfile` listings.
+- Keep `-F` indicators outside color sequences. Classify link targets after
+  the arrow, show file types in `-p`, and count roots with visible entries.
 - Keep a standalone manifest without the upstream binary, integration tests,
   benchmarks, benchmark dependencies, and Windows lockfile; AXE invokes the
   library through its own applet wrapper.

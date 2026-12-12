@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, CommandFactory, FromArgMatches};
 use rust_tree::rust_tree::cli::{Cli, cli_to_options};
-use rust_tree::rust_tree::display::colorize;
+use rust_tree::rust_tree::display::{Colors, Kind, color_spec};
 use rust_tree::rust_tree::icons::IconManager;
 use rust_tree::rust_tree::options::TreeOptions;
 use rust_tree::rust_tree::traversal::list_directory;
@@ -97,7 +97,7 @@ pub fn tree(args: Vec<OsString>) -> i32 {
 }
 
 struct Entry {
-    entry: fs::DirEntry,
+    target: Option<Kind>,
     path: PathBuf,
     name: OsString,
     metadata: fs::Metadata,
@@ -106,6 +106,7 @@ struct Entry {
 
 struct Listing<'a> {
     options: &'a TreeOptions,
+    colors: Colors<'a>,
     utf8_names: bool,
     icons: IconManager,
     directories: u64,
@@ -119,31 +120,29 @@ fn list_filesystem(
     utf8_names: bool,
     writer: &mut impl Write,
 ) -> io::Result<bool> {
+    let spec = color_spec(options);
     let mut listing = Listing {
         options,
+        colors: Colors::parse(&spec),
         utf8_names,
         icons: IconManager::new(),
         directories: 0,
         files: 0,
         had_errors: false,
     };
-    match fs::metadata(path) {
-        Ok(metadata) => {
-            listing.directories = u64::from(metadata.is_dir());
-            listing.files = u64::from(!metadata.is_dir());
-            listing.write_metadata(writer, &metadata)?;
-            write_name(
-                writer,
-                escaped_name(
-                    path.as_os_str(),
-                    utf8_names,
-                    options.no_quote,
-                    options.quote_nonprintable,
-                ),
-            )?;
-            if metadata.is_dir() {
+    match fs::symlink_metadata(path) {
+        Ok(root) => {
+            let kind = Kind::from(&root);
+            let is_dir = root.is_dir() || (root.is_symlink() && path.is_dir());
+            listing.write_metadata(writer, &root)?;
+            listing.write_name(writer, path.as_os_str(), listing.colors.code(kind, b""))?;
+            if options.classify {
+                writer.write_all(kind.indicator())?;
+            }
+            if is_dir {
                 match listing.read_entries(path, 0, false) {
                     Ok(entries) => {
+                        listing.directories = u64::from(!entries.is_empty());
                         writeln!(writer)?;
                         listing.write_entries(writer, entries, &mut Vec::new(), false)?;
                     }
@@ -153,20 +152,13 @@ fn list_filesystem(
                     }
                 }
             } else {
-                writeln!(writer)?;
+                listing.files = 1;
+                writeln!(writer, "  [error opening dir]")?;
             }
         }
         Err(_) => {
             listing.had_errors = true;
-            write_name(
-                writer,
-                escaped_name(
-                    path.as_os_str(),
-                    utf8_names,
-                    options.no_quote,
-                    options.quote_nonprintable,
-                ),
-            )?;
+            listing.write_name(writer, path.as_os_str(), None)?;
             writeln!(writer, "  [error opening dir]")?;
         }
     }
@@ -196,6 +188,21 @@ fn list_filesystem(
 }
 
 impl Listing<'_> {
+    fn write_name(
+        &self,
+        writer: &mut impl Write,
+        name: &OsStr,
+        color: Option<&[u8]>,
+    ) -> io::Result<()> {
+        let escaped = escaped_name(
+            name,
+            self.utf8_names,
+            self.options.no_quote,
+            self.options.quote_nonprintable,
+        );
+        self.colors.write(writer, &escaped, color)
+    }
+
     fn read_entries(
         &self,
         path: &Path,
@@ -226,8 +233,9 @@ impl Listing<'_> {
                 continue;
             }
             let metadata = entry.metadata()?;
-            let is_directory =
-                metadata.is_dir() || (metadata.is_symlink() && entry.path().is_dir());
+            let path = entry.path();
+            let target = metadata.is_symlink().then(|| Kind::target(&path));
+            let is_directory = metadata.is_dir() || matches!(target, Some(Kind::Directory(_)));
             if (!is_directory && self.options.dir_only)
                 || (!metadata.is_dir()
                     && !matched_parent
@@ -240,8 +248,8 @@ impl Listing<'_> {
                 continue;
             }
             entries.push(Entry {
-                path: entry.path(),
-                entry,
+                path,
+                target,
                 name,
                 metadata,
                 children: None,
@@ -342,39 +350,33 @@ impl Listing<'_> {
             if self.options.icons {
                 write!(writer, "{} ", self.icons.get_icon_for_path(&entry.path))?;
             }
-            let name = escaped_name(
+            let raw = entry.name.as_encoded_bytes();
+            let kind = Kind::from(&entry.metadata);
+            let color = match entry.target {
+                Some(target) => self.colors.link_code(target, raw),
+                None => self.colors.code(kind, raw),
+            };
+            self.write_name(
+                writer,
                 if self.options.full_path {
                     entry.path.as_os_str()
                 } else {
                     &entry.name
                 },
-                self.utf8_names,
-                self.options.no_quote,
-                self.options.quote_nonprintable,
-            );
-            if self.options.color && !self.options.no_color {
-                if let Ok(text) = std::str::from_utf8(name.as_ref()) {
-                    write!(writer, "{}", colorize(&entry.entry, text))?;
-                } else {
-                    writer.write_all(name.as_ref())?;
-                }
-            } else {
-                writer.write_all(name.as_ref())?;
+                color,
+            )?;
+            if let Some(target) = entry.target {
+                write!(writer, " -> ")?;
+                let link = fs::read_link(&entry.path)?;
+                let name = link.as_os_str();
+                self.write_name(
+                    writer,
+                    name,
+                    self.colors.code(target, name.as_encoded_bytes()),
+                )?;
             }
             if self.options.classify {
-                write!(writer, "{}", classify(&entry.metadata))?;
-            }
-            if entry.metadata.is_symlink() {
-                write!(writer, " -> ")?;
-                write_name(
-                    writer,
-                    escaped_name(
-                        fs::read_link(&entry.path)?.as_os_str(),
-                        self.utf8_names,
-                        self.options.no_quote,
-                        self.options.quote_nonprintable,
-                    ),
-                )?;
+                writer.write_all(entry.target.unwrap_or(kind).indicator())?;
             }
             let children = if entry.metadata.is_dir() {
                 self.directories += 1;
@@ -392,7 +394,7 @@ impl Listing<'_> {
                     }
                 }
             } else {
-                if entry.metadata.is_symlink() && entry.path.is_dir() {
+                if matches!(entry.target, Some(Kind::Directory(_))) {
                     self.directories += 1;
                 } else {
                     self.files += 1;
@@ -425,7 +427,6 @@ impl Listing<'_> {
                 use std::os::unix::fs::PermissionsExt;
                 let permissions = rust_tree::rust_tree::display::format_permissions_unix(
                     metadata.permissions().mode(),
-                    metadata.is_dir(),
                 );
                 write!(writer, "{}", &permissions[1..permissions.len() - 1])?;
                 separated = true;
@@ -474,10 +475,6 @@ fn utf8_locale() -> bool {
     {
         false
     }
-}
-
-fn write_name(writer: &mut impl Write, name: Cow<'_, [u8]>) -> io::Result<()> {
-    writer.write_all(name.as_ref())
 }
 
 fn escaped_name(
@@ -594,30 +591,6 @@ fn human_size(mut size: u64) -> String {
         format!("{value:>3.0}{suffix}")
     } else {
         format!("{value:>3.1}{suffix}")
-    }
-}
-
-fn classify(metadata: &fs::Metadata) -> &'static str {
-    let kind = metadata.file_type();
-    if kind.is_dir() {
-        "/"
-    } else if kind.is_symlink() {
-        "@"
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-            if kind.is_socket() {
-                return "=";
-            }
-            if kind.is_fifo() {
-                return "|";
-            }
-            if kind.is_file() && metadata.permissions().mode() & 0o111 != 0 {
-                return "*";
-            }
-        }
-        ""
     }
 }
 

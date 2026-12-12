@@ -91,14 +91,14 @@ pub struct Cli {
     #[arg(
         short = 'C',
         long = "color",
-        help = "Turn colorization on always, using built-in color defaults if the LS_COLORS environment variable is not set. Helpful when piping output to other programs."
+        help = "Force colors when TERM is set, using TREE_COLORS, LS_COLORS, or built-in defaults."
     )]
     pub color: bool,
 
     #[arg(
         short = 'n',
         long = "no-color",
-        help = "Turn colorization off always (--no-color overrides --color)."
+        help = "Disable automatic colors. Explicit -C takes precedence."
     )]
     pub no_color: bool,
 

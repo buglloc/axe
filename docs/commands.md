@@ -235,6 +235,9 @@ NUL-separated pathnames.
 
 `tree -h` prints compact human-readable sizes before names, for example
 `[4.9K]  big`. It accepts clustered and repeated flags; `--help` prints help.
+With `TERM` set, `tree` reads `TREE_COLORS` before `LS_COLORS`. Use `-C` to
+force colors even in a pipe, or `-n` or a nonempty `NO_COLOR` to disable
+automatic colors. Explicit `-C` takes precedence.
 `-N` prints pathname bytes as-is; `-q` replaces non-printable characters with
 `?` in UTF-8 locales. JSON (`-J`), following directory symlinks (`-l`), and
 `--charset` are not supported.

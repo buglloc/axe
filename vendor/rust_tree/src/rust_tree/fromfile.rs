@@ -1,4 +1,3 @@
-use crate::rust_tree::options::TreeOptions;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
@@ -8,11 +7,6 @@ pub struct FileEntry {
     pub path: String,
     pub is_dir: bool,
     pub size: Option<u64>,
-}
-
-pub struct VirtualTree {
-    pub entries: Vec<FileEntry>,
-    pub root_name: String,
 }
 
 pub fn read_file_listing<P: AsRef<Path>>(input_path: P) -> io::Result<Vec<String>> {
@@ -602,13 +596,6 @@ fn parse_rar_line(line: &str) -> Option<FileEntry> {
         is_dir,
         size,
     })
-}
-
-pub fn build_virtual_tree(entries: Vec<FileEntry>, _options: &TreeOptions) -> VirtualTree {
-    VirtualTree {
-        entries,
-        root_name: ".".to_string(),
-    }
 }
 
 fn normalize_path(path: &str) -> String {
