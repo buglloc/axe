@@ -2,6 +2,41 @@
 title = "Changelog"
 +++
 
+## [v0.23.0](https://github.com/buglloc/axe/releases/tag/v0.23.0) — 2026-12-12
+
+### Highlights
+
+- Background jobs, pipelines and coprocesses now report real Unix PIDs. Asynchronous shell commands preserve shell variables, functions, file descriptor mappings and `$$` ([0070797](https://github.com/buglloc/axe/commit/007079717db506c891b6667c0a0780171abac8ee)).
+- The shell now supports `wait -n` to wait for the next eligible job, `wait -p` to record which job finished, and `disown` and `disown -h` to control how jobs are handled at logout ([f19a4ca](https://github.com/buglloc/axe/commit/f19a4ca6e96620357c9fecc7d0e25092d198aadb), [b79ca88](https://github.com/buglloc/axe/commit/b79ca885679096cc464c0e7940339729b8556d54)).
+- AXE Store now offers Rat Commander and `rcedit` on Linux amd64 and arm64. Rat Commander keeps command history in memory unless you enable `persist_command_history` ([e8a298d](https://github.com/buglloc/axe/commit/e8a298d8f583e07086bee6bada52113a49de0836)).
+- Static Linux builds now read native login records for `who`, `users` and `last` on x86-64 and AArch64 ([c65f0a4](https://github.com/buglloc/axe/commit/c65f0a43c33219cc4c23cfb6f2c0c7a2775bd9d7)).
+
+### Changes
+
+- `w` can group processes by terminal even without `utmp` records and report container uptime based on PID 1. It checks real and effective UIDs when selecting foreground jobs unless you pass `-u` ([aebe1ed](https://github.com/buglloc/axe/commit/aebe1ed73dc52da62b843406aa068dda885294e5)).
+- `jq` supports `@tsv` for flat arrays of JSON scalars, with field escaping and explicit errors for nested arrays and objects ([fb6768f](https://github.com/buglloc/axe/commit/fb6768f6a4bc7ee47b8411e88b972a7736d13dbc)).
+- `lsof -d` selects file descriptors and works with `-a` to combine descriptor, PID and path filters ([b7f3f28](https://github.com/buglloc/axe/commit/b7f3f28ded829c0e63db615b93196d710ecc051b)).
+- `pidwait -F -` reads the first pidfile line from standard input and checks the redirected descriptor when a lock is required ([f2adf4c](https://github.com/buglloc/axe/commit/f2adf4c79531270a1651c0998b86870f83f1e489)).
+- `top` honors display width in batch and interactive modes without splitting grapheme clusters. `more` accepts legacy numeric page sizes ([260ff57](https://github.com/buglloc/axe/commit/260ff571da98d67c4b540ffa719b5acf7598a3a7), [260ff57](https://github.com/buglloc/axe/commit/260ff571da98d67c4b540ffa719b5acf7598a3a7)).
+- Scripts can record and replay history entries without a history file. When writing history to disk, the shell applies its umask to new files and preserves existing file permissions ([bc08d61](https://github.com/buglloc/axe/commit/bc08d6171882dec8f72b9f8793127fe299bf5a5a), [ea74607](https://github.com/buglloc/axe/commit/ea74607b35afd5cf9de717e43832b78c73c4b3a8)).
+- `find` compares file timestamps at nanosecond precision and reads the requested reference timestamp for `-newerXY` ([11f84f1](https://github.com/buglloc/axe/commit/11f84f144a693962258b910bbee9bb1cf0e90f45)).
+- `tree` honors terminal color settings for filenames and symbolic links, with file type indicators outside color escape sequences ([6a9de55](https://github.com/buglloc/axe/commit/6a9de55d26292e4ad4c7e412b23109123b89a159)).
+
+### Fixes
+
+- The shell keeps terminal control with the foreground job and preserves background pipeline exit statuses across `bg`, `fg` and `disown` ([73e1400](https://github.com/buglloc/axe/commit/73e14009a3dbadbec58dc1d51a104de7db5adf70), [b79ca88](https://github.com/buglloc/axe/commit/b79ca885679096cc464c0e7940339729b8556d54)).
+- `read` no longer consumes input unexpectedly during readiness checks or zero-length reads. The shell also handles escapes and `IFS` splitting more consistently ([dce8fe5](https://github.com/buglloc/axe/commit/dce8fe5b5c041700eb5c9a2cb1ea51bbc94dd5ee)).
+- `cd` honors `CDPATH`, explicit `-L` and `-P` options, and readonly `PWD` and `OLDPWD` variables. A failed `popd` leaves the directory stack intact ([7365af5](https://github.com/buglloc/axe/commit/7365af5b67eb29a6c5753aedbcec7d8790f9c685)).
+- `grep` stops at the requested match limit without waiting for the input pipe to close ([15155e4](https://github.com/buglloc/axe/commit/15155e4fe3fa24d2ff50493ccb811d773c709a66)).
+- `sed` processes mixed `-e` and `-f` arguments in command-line order, emits replacement text once per `c` range and handles bracket expressions more accurately ([952fd9f](https://github.com/buglloc/axe/commit/952fd9fa12aed7cc969328989f938fed281b2f58), [7b5fe7f](https://github.com/buglloc/axe/commit/7b5fe7f9e52ae2ad49fa6dd5869ccfea43a8f88e)).
+- `hexdump -s` works on pipes and other non-seekable inputs, including when combined with `-n` ([e305782](https://github.com/buglloc/axe/commit/e3057822d5b67b0306fa62ccd96d960634ad9ba4)).
+- `last` pairs login and logout records before filtering and checks for stale sessions before reporting a user as still logged in ([6f6e8a9](https://github.com/buglloc/axe/commit/6f6e8a929702800127dcb6fbdf8b0520a0eec8c1)).
+- `dmesg` applies strict time bounds, respects explicit UTC offsets and preserves time deltas across filtered records ([dc94981](https://github.com/buglloc/axe/commit/dc949819601f85281ee8c728a40f144b0b70bc73)).
+- `fuser` writes PIDs to standard output and file labels to standard error. `lsblk` accepts combined short options and attached values ([3076dba](https://github.com/buglloc/axe/commit/3076dba24932c4c9ee92c4533956d869dd8b2519)).
+- `tar` writes portable permission bits and trailing slashes on directory names. `xz` honors compression preset `-0` ([10c998b](https://github.com/buglloc/axe/commit/10c998bd6310a24d37894e6c5124f796e9f7b74b), [8abee59](https://github.com/buglloc/axe/commit/8abee59275dc7ad64b70707b292da802956e62dd)).
+- `sshd` finishes forwarding buffered tunnel data after an SSH channel closes, with a timeout if the local consumer stops reading ([4f47044](https://github.com/buglloc/axe/commit/4f470444662571a63f7f054cf2a705f34f920746)).
+- SFTP rejects file opens before touching the file when no handles are available ([31897a8](https://github.com/buglloc/axe/commit/31897a85502e04b852c78fe072793dbbfc882179)).
+
 ## [v0.22.0](https://github.com/buglloc/axe/releases/tag/v0.22.0) — 2026-12-08
 
 ### Highlights
