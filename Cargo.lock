@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "axe"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "awk-rs",
  "axe-artifact",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "axe-artifact"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "ciborium",
  "ed25519-dalek",
@@ -489,14 +489,14 @@ dependencies = [
 
 [[package]]
 name = "axe-paths"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "axe-relay"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axum",
  "ciborium",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "axe-store"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axe-artifact",
  "base64 0.23.1",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "axe-store-client"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "axe-artifact",
  "axe-paths",
@@ -9151,7 +9151,7 @@ dependencies = [
 
 [[package]]
 name = "vzik"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "base64 0.23.1",
  "clap_builder",
