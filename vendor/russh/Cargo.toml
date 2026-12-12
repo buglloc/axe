@@ -460,6 +460,7 @@ optional = true
 
 [dependencies.russh-cryptovec]
 version = "0.66.0"
+path = "cryptovec"
 features = ["ssh-encoding"]
 
 [dependencies.russh-util]
@@ -503,11 +504,11 @@ optional = true
 version = "0.8"
 
 [dependencies.ssh-encoding]
-version = "=0.4.0-rc.2"
+version = "=0.4.1"
 features = ["bytes"]
 
 [dependencies.ssh-key]
-version = "=0.7.0-rc.13"
+version = "=0.7.0"
 features = ["ed25519"]
 
 [dependencies.subtle]

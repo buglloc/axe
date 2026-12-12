@@ -3902,20 +3902,31 @@ mod tests {
             .expect("start SFTP subsystem");
 
         let payload = (0..6 * 1024 * 1024).map(|i| i as u8).collect::<Vec<_>>();
-        let mut file = sftp.create("artifact").await.expect("create SFTP file");
+        std::fs::write(directory.join("artifact"), b"previous").expect("create existing artifact");
+        let mut file = sftp
+            .create("artifact.part")
+            .await
+            .expect("create SFTP file");
         file.write_all(&payload).await.unwrap_or_else(|error| {
             panic!(
                 "write SFTP file {}: {error}",
-                directory.join("artifact").display()
+                directory.join("artifact.part").display()
             )
         });
         file.close().await.unwrap_or_else(|error| {
             panic!(
                 "close SFTP file {}: {error}",
-                directory.join("artifact").display()
+                directory.join("artifact.part").display()
             )
         });
 
+        assert!(
+            sftp.posix_rename("artifact.part", "artifact")
+                .await
+                .expect("replace SFTP artifact"),
+            "server did not advertise posix-rename@openssh.com"
+        );
+        assert!(!directory.join("artifact.part").exists());
         assert_eq!(
             sftp.read("artifact").await.expect("read SFTP file"),
             payload

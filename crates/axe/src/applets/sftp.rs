@@ -6,11 +6,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use bytes::Bytes;
 use russh_sftp::extensions::{
     EXPAND_PATH, ExpandPathExtension, FSYNC, FsyncExtension, HARDLINK, HardlinkExtension, LIMITS,
-    LimitsExtension, STATVFS, Statvfs, StatvfsExtension,
+    LimitsExtension, POSIX_RENAME, PosixRenameExtension, STATVFS, Statvfs, StatvfsExtension,
 };
 use russh_sftp::protocol::{
-    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
-    StatusCode, Version,
+    Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle,
+    Status, StatusCode, Version,
 };
 use russh_sftp::server::{Handler, StatusReply};
 
@@ -20,15 +20,8 @@ const DIRECTORY_BATCH_SIZE: usize = 64;
 const MAX_CLIENT_PACKET_SIZE: u32 = 256 * 1024;
 const MAX_TRANSFER_SIZE: usize = 240 * 1024;
 const MAX_OPEN_HANDLES: usize = 256;
-const POSIX_RENAME: &str = "posix-rename@openssh.com";
 #[cfg(unix)]
 const FSTATVFS: &str = "fstatvfs@openssh.com";
-
-#[derive(serde::Deserialize)]
-struct RenameExtension {
-    oldpath: String,
-    newpath: String,
-}
 
 enum OpenHandle {
     File {
@@ -45,7 +38,7 @@ pub struct Filesystem {
     workdir: PathBuf,
     home_dir: PathBuf,
     next_handle: u64,
-    handles: HashMap<String, OpenHandle>,
+    handles: HashMap<SftpHandle, OpenHandle>,
 }
 
 impl Filesystem {
@@ -97,17 +90,20 @@ impl Filesystem {
         }
     }
 
-    fn insert_handle(&mut self, value: OpenHandle) -> Result<String, StatusReply> {
+    fn check_handle_limit(&self) -> Result<(), StatusReply> {
         if self.handles.len() >= MAX_OPEN_HANDLES {
             return Err(StatusCode::Failure.with_message("too many open SFTP handles"));
         }
+        Ok(())
+    }
 
+    fn insert_handle(&mut self, value: OpenHandle) -> SftpHandle {
         loop {
-            let handle = format!("{:016x}", self.next_handle);
+            let handle = SftpHandle::from(format!("{:016x}", self.next_handle));
             self.next_handle = self.next_handle.wrapping_add(1);
             if !self.handles.contains_key(&handle) {
                 self.handles.insert(handle.clone(), value);
-                return Ok(handle);
+                return handle;
             }
         }
     }
@@ -142,6 +138,7 @@ impl Handler for Filesystem {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        self.check_handle_limit()?;
         let path = self.path(&filename);
 
         let mut options = tokio::fs::OpenOptions::new();
@@ -164,12 +161,12 @@ impl Handler for Filesystem {
 
         apply_path_attrs(&path, &attrs).await.map_err(sftp_error)?;
 
-        let handle = self.insert_handle(OpenHandle::File { file, path })?;
+        let handle = self.insert_handle(OpenHandle::File { file, path });
 
         Ok(Handle { id, handle })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         let value = self.handles.remove(&handle).ok_or_else(invalid_handle)?;
 
         if let OpenHandle::File { mut file, .. } = value {
@@ -182,7 +179,7 @@ impl Handler for Filesystem {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -210,7 +207,7 @@ impl Handler for Filesystem {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -237,11 +234,11 @@ impl Handler for Filesystem {
             .map_err(sftp_error)?;
         Ok(Attrs {
             id,
-            attrs: attributes(&metadata),
+            attrs: FileAttributes::from(&metadata),
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let metadata = match self.handles.get(&handle).ok_or_else(invalid_handle)? {
             OpenHandle::File { file, .. } => file.metadata().await,
             OpenHandle::Directory { path, .. } => tokio::fs::metadata(path).await,
@@ -250,7 +247,7 @@ impl Handler for Filesystem {
 
         Ok(Attrs {
             id,
-            attrs: attributes(&metadata),
+            attrs: FileAttributes::from(&metadata),
         })
     }
 
@@ -280,7 +277,7 @@ impl Handler for Filesystem {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let OpenHandle::File { file, path } =
@@ -300,15 +297,16 @@ impl Handler for Filesystem {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        self.check_handle_limit()?;
         let path = self.path(&path);
 
         let entries = tokio::fs::read_dir(&path).await.map_err(sftp_error)?;
 
-        let handle = self.insert_handle(OpenHandle::Directory { entries, path })?;
+        let handle = self.insert_handle(OpenHandle::Directory { entries, path });
         Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let OpenHandle::Directory { entries, .. } =
             self.handles.get_mut(&handle).ok_or_else(invalid_handle)?
         else {
@@ -323,7 +321,7 @@ impl Handler for Filesystem {
             let metadata = entry.metadata().await.map_err(sftp_error)?;
             files.push(File::new(
                 entry.file_name().to_string_lossy(),
-                attributes(&metadata),
+                FileAttributes::from(&metadata),
             ));
         }
 
@@ -378,7 +376,7 @@ impl Handler for Filesystem {
 
         Ok(Attrs {
             id,
-            attrs: attributes(&metadata),
+            attrs: FileAttributes::from(&metadata),
         })
     }
 
@@ -452,11 +450,10 @@ impl Handler for Filesystem {
                 Ok(Packet::Status(ok(id)))
             }
             POSIX_RENAME => {
-                let request: RenameExtension = decode_extension(data)?;
-                tokio::fs::rename(self.path(&request.oldpath), self.path(&request.newpath))
+                let request: PosixRenameExtension = decode_extension(data)?;
+                self.rename(id, request.oldpath, request.newpath)
                     .await
-                    .map_err(sftp_error)?;
-                Ok(Packet::Status(ok(id)))
+                    .map(Packet::Status)
             }
             HARDLINK => {
                 let request: HardlinkExtension = decode_extension(data)?;
@@ -652,15 +649,6 @@ fn sftp_error(error: io::Error) -> StatusReply {
     code.with_message(error.to_string())
 }
 
-fn attributes(metadata: &std::fs::Metadata) -> FileAttributes {
-    // `From<&Metadata>` serializes the raw `st_mode`, whose type bits are what
-    // SFTP clients test with `S_ISREG`/`S_ISDIR`. Clearing russh-sftp type
-    // flags is unsafe here: `FileMode::LNK` is the two-bit mask `0xA000`, so
-    // `set_symlink(false)` also strips the regular-file bit `0x8000` and every
-    // stat of a plain file reports an unknown type, breaking downloads.
-    FileAttributes::from(metadata)
-}
-
 async fn apply_path_attrs(path: &Path, attrs: &FileAttributes) -> io::Result<()> {
     if let Some(mode) = attrs.permissions {
         #[cfg(unix)]
@@ -811,11 +799,11 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unnecessary_cast)] // POSIX counter widths differ between target ABIs.
     async fn extensions_replace_link_sync_and_stat_open_files() {
-        fn strings(values: &[&str]) -> Vec<u8> {
+        fn strings(values: &[&[u8]]) -> Vec<u8> {
             let mut bytes = Vec::new();
             for value in values {
                 bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
-                bytes.extend_from_slice(value.as_bytes());
+                bytes.extend_from_slice(value);
             }
             bytes
         }
@@ -823,7 +811,7 @@ mod tests {
         std::fs::write(scratch.0.join("source"), b"new").expect("create source");
         std::fs::write(scratch.0.join("target"), b"old").expect("create target");
         let mut filesystem = Filesystem::with_home(scratch.0.clone(), scratch.0.clone());
-        let mut malformed = strings(&["source", "target"]);
+        let mut malformed = strings(&[b"source", b"target"]);
         malformed.push(0);
         let error = filesystem
             .extended(1, POSIX_RENAME.to_owned(), malformed)
@@ -833,13 +821,13 @@ mod tests {
         assert_eq!(std::fs::read(scratch.0.join("source")).unwrap(), b"new");
         assert_eq!(std::fs::read(scratch.0.join("target")).unwrap(), b"old");
         filesystem
-            .extended(2, POSIX_RENAME.to_owned(), strings(&["source", "target"]))
+            .extended(2, POSIX_RENAME.to_owned(), strings(&[b"source", b"target"]))
             .await
             .expect("replace target");
         assert!(!scratch.0.join("source").exists());
         assert_eq!(std::fs::read(scratch.0.join("target")).unwrap(), b"new");
         filesystem
-            .extended(3, HARDLINK.to_owned(), strings(&["target", "linked"]))
+            .extended(3, HARDLINK.to_owned(), strings(&[b"target", b"linked"]))
             .await
             .expect("create hardlink");
         std::fs::write(scratch.0.join("linked"), b"shared").expect("modify linked inode");
@@ -859,14 +847,14 @@ mod tests {
             .await
             .expect("write target");
         filesystem
-            .extended(6, FSYNC.to_owned(), strings(&[&handle]))
+            .extended(6, FSYNC.to_owned(), strings(&[handle.as_bytes()]))
             .await
             .expect("sync target");
         assert_eq!(std::fs::read(scratch.0.join("linked")).unwrap(), b"synced");
         std::fs::remove_file(scratch.0.join("target")).expect("unlink open path");
         std::fs::remove_file(scratch.0.join("linked")).expect("unlink last path");
         let Packet::ExtendedReply(reply) = filesystem
-            .extended(7, FSTATVFS.to_owned(), strings(&[&handle]))
+            .extended(7, FSTATVFS.to_owned(), strings(&[handle.as_bytes()]))
             .await
             .expect("stat unlinked open file")
         else {
@@ -882,7 +870,7 @@ mod tests {
             .await
             .expect("close target");
         let error = filesystem
-            .extended(9, FSYNC.to_owned(), strings(&[&handle]))
+            .extended(9, FSYNC.to_owned(), strings(&[handle.as_bytes()]))
             .await
             .expect_err("reject closed handle");
         assert_eq!(error.status_code, StatusCode::Failure);
@@ -964,18 +952,19 @@ mod tests {
             .open(
                 MAX_OPEN_HANDLES as u32,
                 "file".to_owned(),
-                OpenFlags::READ,
+                OpenFlags::WRITE | OpenFlags::TRUNCATE,
                 FileAttributes::default(),
             )
             .await
             .expect_err("handle above limit must fail");
 
         assert_eq!(error.status_code, StatusCode::Failure);
+        assert_eq!(std::fs::read(scratch.0.join("file")).unwrap(), b"fixture");
     }
 
     #[cfg(unix)]
-    #[test]
-    fn sftp_attributes_preserve_file_type_bits() {
+    #[tokio::test]
+    async fn sftp_attributes_preserve_file_type_bits() {
         let scratch = Scratch::new();
         let file_path = scratch.0.join("file");
         std::fs::write(&file_path, b"data").expect("write file");
@@ -984,21 +973,34 @@ mod tests {
         let link_path = scratch.0.join("link");
         std::os::unix::fs::symlink("file", &link_path).expect("create symlink");
 
-        let file = attributes(&std::fs::metadata(&file_path).expect("stat file"));
+        let mut filesystem = Filesystem::with_home(scratch.0.clone(), scratch.0.clone());
+        let file = filesystem
+            .stat(1, "file".into())
+            .await
+            .expect("stat file")
+            .attrs;
         assert!(
             file.is_regular(),
             "regular file must stat as S_IFREG, got permissions {:o}",
             file.permissions.unwrap_or(0)
         );
 
-        let dir = attributes(&std::fs::metadata(&dir_path).expect("stat dir"));
+        let dir = filesystem
+            .stat(2, "dir".into())
+            .await
+            .expect("stat dir")
+            .attrs;
         assert!(
             dir.is_dir(),
             "directory must stat as S_IFDIR, got permissions {:o}",
             dir.permissions.unwrap_or(0)
         );
 
-        let link = attributes(&std::fs::symlink_metadata(&link_path).expect("lstat symlink"));
+        let link = filesystem
+            .lstat(3, "link".into())
+            .await
+            .expect("lstat symlink")
+            .attrs;
         assert!(
             link.is_symlink(),
             "symlink must lstat as S_IFLNK, got permissions {:o}",
