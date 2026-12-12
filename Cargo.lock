@@ -7895,7 +7895,6 @@ dependencies = [
  "clap",
  "jiff 0.2.46",
  "parse_datetime",
- "regex",
  "serde",
  "serde_json",
  "uucore",

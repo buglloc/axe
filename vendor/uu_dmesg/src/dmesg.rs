@@ -4,23 +4,20 @@
 // file that was distributed with this source code.
 
 use clap::{crate_version, Arg, ArgAction, Command};
-use jiff::SignedDuration;
-use regex::Regex;
 use std::{
+    cell::OnceCell,
     collections::HashSet,
     fs::File,
     fs::OpenOptions,
-    hash::Hash,
-    io::{BufRead, BufReader, ErrorKind},
+    io::{BufRead, BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 #[cfg(not(target_os = "windows"))]
 use std::{os::fd::AsRawFd, os::unix::fs::OpenOptionsExt};
 
 use uucore::{
-    error::{FromIo, UError, UIoError, UResult, USimpleError},
+    error::{FromIo, UIoError, UResult, USimpleError},
     format_usage,
 };
 
@@ -112,11 +109,13 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         }
         dmesg.level_filters = Some(level_filters);
     }
-    if let Some(since) = matches.get_one::<String>(options::SINCE) {
-        dmesg.since_filter = Some(time_formatter::time_since_boot(since)?);
-    }
-    if let Some(until) = matches.get_one::<String>(options::UNTIL) {
-        dmesg.until_filter = Some(time_formatter::time_since_boot(until)?);
+    let since = matches.get_one::<String>(options::SINCE);
+    let until = matches.get_one::<String>(options::UNTIL);
+    if since.is_some() || until.is_some() {
+        let now = jiff::Zoned::now();
+        let relative = |value: &String| time_formatter::time_since_boot(value, &now);
+        dmesg.since_filter = since.map(relative).transpose()?.flatten();
+        dmesg.until_filter = until.map(relative).transpose()?.flatten();
     }
     if let Some(kmsg_file) = matches.get_one::<PathBuf>(options::KMSG_FILE) {
         dmesg.kmsg_file = kmsg_file;
@@ -174,13 +173,15 @@ pub fn uu_app() -> Command {
         .arg(
             Arg::new(options::SINCE)
                 .long("since")
-                .help("display the lines since the specified time")
+                .allow_hyphen_values(true)
+                .help("show messages after this time (e.g. -5m or an ISO timestamp)")
                 .action(ArgAction::Set),
         )
         .arg(
             Arg::new(options::UNTIL)
                 .long("until")
-                .help("display the lines until the specified time")
+                .allow_hyphen_values(true)
+                .help("show messages before this time")
                 .action(ArgAction::Set),
         )
 }
@@ -202,8 +203,8 @@ struct Dmesg<'a> {
     time_format: TimeFormat,
     facility_filters: Option<HashSet<Facility>>,
     level_filters: Option<HashSet<Level>>,
-    since_filter: Option<SignedDuration>,
-    until_filter: Option<SignedDuration>,
+    since_filter: Option<i64>,
+    until_filter: Option<i64>,
 }
 
 impl Dmesg<'_> {
@@ -228,22 +229,39 @@ impl Dmesg<'_> {
     }
 
     fn print_json(&self) -> UResult<()> {
-        let records: UResult<Vec<Record>> = self.try_filtered_iter()?.collect();
+        let records: UResult<Vec<Record>> = self
+            .try_iter()?
+            .filter(|result| match result {
+                Ok(record) => self.accepts(record),
+                Err(_) => true,
+            })
+            .collect();
         println!("{}", json::serialize_records(&records?));
         Ok(())
     }
 
     fn print_normal(&self) -> UResult<()> {
-        let mut reltime_formatter = time_formatter::ReltimeFormatter::new();
-        let mut delta_formatter = time_formatter::DeltaFormatter::new();
-        for record in self.try_filtered_iter()? {
+        let mut reltime = time_formatter::ReltimeFormatter::default();
+        let mut previous = 0;
+        let caller_width = OnceCell::new();
+        for record in self.try_iter()? {
             let record = record?;
+            // Delta is relative to the preceding record, even if it was filtered out.
+            let prev = std::mem::replace(&mut previous, record.timestamp_us);
+            if !self.accepts(&record) {
+                continue;
+            }
+            let delta = if prev == 0 {
+                0
+            } else {
+                record.timestamp_us - prev
+            };
             match self.time_format {
                 TimeFormat::Delta => {
-                    print!("[{}] ", delta_formatter.format(record.timestamp_us))
+                    print!("[<{}>] ", time_formatter::delta(delta, false))
                 }
                 TimeFormat::Reltime => {
-                    print!("[{}] ", reltime_formatter.format(record.timestamp_us)?)
+                    print!("[{}] ", reltime.format(record.timestamp_us, delta)?)
                 }
                 TimeFormat::Ctime => {
                     print!("[{}] ", time_formatter::ctime(record.timestamp_us)?)
@@ -256,22 +274,32 @@ impl Dmesg<'_> {
                 }
                 TimeFormat::Notime => (),
             }
+            if let Some(caller) = record.caller.as_deref() {
+                let width = *caller_width.get_or_init(|| {
+                    std::fs::read_to_string("/proc/sys/kernel/pid_max")
+                        .map_or(5, |limit| limit.trim_end().len() + 1)
+                });
+                print!("[{caller:>width$}] ");
+            }
             println!("{}", record.message);
         }
         Ok(())
     }
 
-    fn try_filtered_iter(&self) -> UResult<impl Iterator<Item = UResult<Record>> + '_> {
-        Ok(self
-            .try_iter()?
-            .filter(Self::is_record_in_set(&self.facility_filters))
-            .filter(Self::is_record_in_set(&self.level_filters))
-            .filter(|record| {
-                let Ok(record) = record else { return true };
-                let elapsed = SignedDuration::from_micros(record.timestamp_us);
-                self.since_filter.is_none_or(|since| elapsed >= since)
-                    && self.until_filter.is_none_or(|until| elapsed <= until)
-            }))
+    fn accepts(&self, record: &Record) -> bool {
+        self.since_filter
+            .is_none_or(|since| record.timestamp_us > since)
+            && self
+                .until_filter
+                .is_none_or(|until| record.timestamp_us < until)
+            && self
+                .facility_filters
+                .as_ref()
+                .is_none_or(|set| set.contains(&Facility::from(record.priority_facility)))
+            && self
+                .level_filters
+                .as_ref()
+                .is_none_or(|set| set.contains(&Level::from(record.priority_facility)))
     }
 
     fn try_iter(&self) -> UResult<RecordIterator> {
@@ -296,19 +324,8 @@ impl Dmesg<'_> {
         Ok(RecordIterator {
             file_reader,
             kmsg_record_separator: self.kmsg_record_separator,
+            buf: Vec::new(),
         })
-    }
-
-    fn is_record_in_set<T>(
-        set: &Option<HashSet<T>>,
-    ) -> impl Fn(&Result<Record, Box<dyn UError>>) -> bool + '_
-    where
-        T: From<u32> + Eq + Hash,
-    {
-        move |record: &UResult<Record>| match (record, set) {
-            (Ok(record), Some(set)) => set.contains(&T::from(record.priority_facility)),
-            _ => true,
-        }
     }
 }
 
@@ -371,88 +388,62 @@ enum Level {
 struct RecordIterator {
     file_reader: BufReader<File>,
     kmsg_record_separator: u8,
+    buf: Vec<u8>,
 }
 
 impl Iterator for RecordIterator {
     type Item = UResult<Record>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.read_record_line() {
-            Err(e) => Some(Err(e)),
-            Ok(None) => None,
-            Ok(Some(line)) => match self.parse_record(&line) {
-                None => self.next(),
-                Some(record) => Some(Ok(record)),
-            },
+        loop {
+            self.buf.clear();
+            // Linux's extended printk records fit in 8 KiB. Read one extra
+            // byte to distinguish oversized file input from a full record.
+            const MAX_RECORD: usize = 8192;
+            let mut reader = self.file_reader.by_ref().take(MAX_RECORD as u64 + 1);
+            match reader.read_until(self.kmsg_record_separator, &mut self.buf) {
+                Ok(0) => return None,
+                Ok(n) if n > MAX_RECORD => {
+                    return Some(Err(USimpleError::new(1, "record too large")))
+                }
+                Ok(_) => {
+                    if let Some(record) = Record::parse(&self.buf) {
+                        return Some(Ok(record));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+                Err(e) => return Some(Err(Box::new(UIoError::from(e)))),
+            }
         }
     }
 }
-
-impl RecordIterator {
-    fn read_record_line(&mut self) -> UResult<Option<String>> {
-        let mut buf = vec![];
-        match self
-            .file_reader
-            .read_until(self.kmsg_record_separator, &mut buf)
-        {
-            /*
-             * - a read(2) from /dev/kmsg returns WouldBlock if there aren't
-             *   any new record
-             * - a read(2) from a file returns 0 if the we reached the end
-             * In these cases return Ok(None)
-             */
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(String::from_utf8_lossy(&buf).to_string())),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(Box::new(UIoError::from(e))),
-        }
-    }
-
-    fn parse_record(&self, record_line: &str) -> Option<Record> {
-        record_regex()
-            .captures_iter(record_line)
-            .map(|c| c.extract())
-            .filter_map(|(_, [pri_fac, seq, time, msg])| {
-                Record::from_str_fields(pri_fac, seq, time, msg.to_string()).ok()
-            })
-            .next()
-    }
-}
-
-fn record_regex() -> &'static Regex {
-    RECORD_REGEX.get_or_init(|| {
-        let valid_number_pattern = "0|[1-9][0-9]*";
-        let additional_fields_pattern = ",^[,;]*";
-        let record_pattern = format!(
-            "(?m)^({valid_number_pattern}),({valid_number_pattern}),({valid_number_pattern}),.(?:{additional_fields_pattern})*;(.*)$"
-        );
-        Regex::new(&record_pattern).expect("invalid regex.")
-    })
-}
-
-static RECORD_REGEX: OnceLock<Regex> = OnceLock::new();
 
 struct Record {
     priority_facility: u32,
-    _sequence: u64,
     timestamp_us: i64,
+    caller: Option<String>,
     message: String,
 }
 
 impl Record {
-    fn from_str_fields(pri_fac: &str, seq: &str, time: &str, msg: String) -> UResult<Record> {
-        let pri_fac = str::parse(pri_fac);
-        let seq = str::parse(seq);
-        let time = str::parse(time);
-        match (pri_fac, seq, time) {
-            (Ok(pri_fac), Ok(seq), Ok(time)) => Ok(Record {
-                priority_facility: pri_fac,
-                _sequence: seq,
-                timestamp_us: time,
-                message: msg,
-            }),
-            _ => Err(USimpleError::new(1, "Failed to parse record field(s)")),
-        }
+    fn parse(buf: &[u8]) -> Option<Self> {
+        let line = buf.split(|&byte| matches!(byte, b'\n' | 0)).next()?;
+        let separator = line.iter().position(|&byte| byte == b';')?;
+        let (header, message) = line.split_at(separator);
+        let mut fields = std::str::from_utf8(header).ok()?.trim_start().split(',');
+        let priority_facility = fields.next()?.parse().ok()?;
+        fields.next()?.parse::<u64>().ok()?;
+        let timestamp_us = i64::try_from(fields.next()?.parse::<u64>().ok()?).ok()?;
+        let caller = fields
+            .find_map(|field| field.strip_prefix("caller="))
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .map(str::to_owned);
+        Some(Self {
+            priority_facility,
+            timestamp_us,
+            caller,
+            message: String::from_utf8_lossy(&message[1..]).into_owned(),
+        })
     }
 }
 
@@ -475,7 +466,7 @@ impl From<u32> for Level {
 
 impl From<u32> for Facility {
     fn from(value: u32) -> Self {
-        let facility = (value >> 3) as u8;
+        let facility = value >> 3;
         match facility {
             0 => Facility::Kern,
             1 => Facility::User,
@@ -502,6 +493,23 @@ impl From<u32> for Facility {
             22 => Facility::Local6,
             23 => Facility::Local7,
             _ => Facility::Unknown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_bounds_exclude_records_exactly_at_either_endpoint() {
+        let mut filter = Dmesg::new();
+        filter.since_filter = Some(999_999);
+        filter.until_filter = Some(1_000_001);
+        for (micros, accepted) in [(999_999, false), (1_000_000, true), (1_000_001, false)] {
+            let line = format!("6,1,{micros},-;message");
+            let record = Record::parse(line.as_bytes()).unwrap();
+            assert_eq!(filter.accepts(&record), accepted);
         }
     }
 }

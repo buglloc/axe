@@ -24,6 +24,8 @@ struct Dmesg<'a> {
 struct Record<'a> {
     pri: u32,
     time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caller: Option<&'a str>,
     msg: &'a str,
 }
 
@@ -34,6 +36,7 @@ impl<'a> From<&'a Vec<crate::Record>> for Dmesg<'a> {
             let record_json = Record {
                 pri: record.priority_facility,
                 time: record.timestamp_us,
+                caller: record.caller.as_deref(),
                 msg: &record.message,
             };
             dmesg_json.dmesg.push(record_json);

@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use jiff::{SignedDuration, Zoned};
+use jiff::{SignedDuration, Span, Timestamp, Zoned};
 use std::sync::OnceLock;
 use uucore::error::{UResult, USimpleError};
 
@@ -15,7 +15,7 @@ pub fn raw(timestamp_us: i64) -> String {
 
 pub fn ctime(timestamp_us: i64) -> UResult<String> {
     Ok(message_time(timestamp_us)?
-        .strftime("%a %b %d %H:%M:%S %Y")
+        .strftime("%a %b %e %H:%M:%S %Y")
         .to_string())
 }
 
@@ -25,99 +25,66 @@ pub fn iso(timestamp_us: i64) -> UResult<String> {
         .to_string())
 }
 
+#[derive(Default)]
 pub struct ReltimeFormatter {
-    state: State,
-    prev_timestamp_us: i64,
-    previous_unix_timestamp: i64,
-}
-
-pub struct DeltaFormatter {
-    state: State,
-    prev_timestamp_us: i64,
-}
-
-pub enum State {
-    Initial,
-    AfterBoot,
-    Delta,
+    previous_minute: Option<i64>,
 }
 
 impl ReltimeFormatter {
-    pub fn new() -> Self {
-        ReltimeFormatter {
-            state: State::Initial,
-            prev_timestamp_us: 0,
-            previous_unix_timestamp: 0,
+    pub fn format(&mut self, timestamp_us: i64, delta_us: i64) -> UResult<String> {
+        let time = message_time(timestamp_us)?;
+        let minute = time.timestamp().as_second().div_euclid(60);
+        if self.previous_minute.replace(minute) == Some(minute) {
+            Ok(delta(delta_us, true))
+        } else {
+            Ok(time.strftime("%b%e %H:%M").to_string())
         }
-    }
-
-    pub fn format(&mut self, timestamp_us: i64) -> UResult<String> {
-        let date_time = message_time(timestamp_us)?;
-        let unix_timestamp = date_time.timestamp().as_microsecond();
-        let minute_changes = unix_timestamp.div_euclid(60_000_000)
-            != self.previous_unix_timestamp.div_euclid(60_000_000);
-        let format_res = match self.state {
-            State::Initial => date_time.strftime("%b%d %H:%M").to_string(),
-            _ if minute_changes => date_time.strftime("%b%d %H:%M").to_string(),
-            State::AfterBoot => Self::delta(0),
-            State::Delta => Self::delta(timestamp_us - self.prev_timestamp_us),
-        };
-        self.prev_timestamp_us = timestamp_us;
-        self.previous_unix_timestamp = unix_timestamp;
-        self.state = match self.state {
-            State::Initial if timestamp_us == 0 => State::AfterBoot,
-            _ => State::Delta,
-        };
-        Ok(format_res)
-    }
-
-    fn delta(delta_us: i64) -> String {
-        let seconds = i64::abs(delta_us / 1000000);
-        let sub_seconds = i64::abs(delta_us % 1000000);
-        let sign = if delta_us >= 0 { '+' } else { '-' };
-        let res = format!("{sign}{seconds}.{sub_seconds:0>6}");
-        format!("{res:>11}")
     }
 }
 
-impl DeltaFormatter {
-    pub fn new() -> Self {
-        DeltaFormatter {
-            state: State::Initial,
-            prev_timestamp_us: 0,
-        }
-    }
-
-    pub fn format(&mut self, timestamp_us: i64) -> String {
-        let format_res = match self.state {
-            State::Delta => Self::delta(timestamp_us - self.prev_timestamp_us),
-            _ => Self::delta(0),
-        };
-        self.prev_timestamp_us = timestamp_us;
-        self.state = match self.state {
-            State::Initial if timestamp_us == 0 => State::AfterBoot,
-            _ => State::Delta,
-        };
-        format_res
-    }
-
-    fn delta(delta_us: i64) -> String {
-        let seconds = i64::abs(delta_us / 1000000);
-        let sub_seconds = i64::abs(delta_us % 1000000);
-        let mut res = format!("{seconds}.{sub_seconds:0>6}");
-        if delta_us < 0 {
-            res.insert(0, '-');
-        }
-        format!("<{res:>12}>")
-    }
+pub fn delta(micros: i64, signed: bool) -> String {
+    let sign = if micros < 0 {
+        "-"
+    } else if signed {
+        "+"
+    } else {
+        ""
+    };
+    let magnitude = micros.unsigned_abs();
+    let seconds = magnitude / 1_000_000;
+    let fraction = magnitude % 1_000_000;
+    let width: usize = if signed { 11 } else { 12 };
+    let digits = seconds.checked_ilog10().unwrap_or(0) as usize + 1;
+    let padding = width.saturating_sub(sign.len() + digits + 7);
+    format!("{:padding$}{sign}{seconds}.{fraction:06}", "")
 }
 
-pub fn time_since_boot(s: &str) -> UResult<SignedDuration> {
-    let time = parse_datetime::parse_datetime(s)
-        .ok()
-        .and_then(|value| value.into_zoned())
+fn parse_bound(s: &str, now: Zoned) -> Option<Timestamp> {
+    let s = s.trim();
+    if s.starts_with(['+', '-']) || s.ends_with(" ago") {
+        if let Ok(span) = s.parse::<Span>() {
+            return now.checked_add(span).ok().map(|time| time.timestamp());
+        }
+    }
+    let time = parse_datetime::parse_datetime_at_date(now, s)
+        .ok()?
+        .into_zoned()?;
+    if matches!(s, "today" | "yesterday" | "tomorrow") {
+        return time.start_of_day().ok().map(|day| day.timestamp());
+    }
+    Some(time.timestamp())
+}
+
+pub fn time_since_boot(s: &str, now: &Zoned) -> UResult<Option<i64>> {
+    let bound = parse_bound(s, now.clone())
         .ok_or_else(|| USimpleError::new(1, format!("invalid time value \"{s}\"")))?;
-    Ok(time.duration_since(boot_time()?))
+    // util-linux uses a zero Unix timestamp to disable either bound.
+    if bound == Timestamp::UNIX_EPOCH {
+        return Ok(None);
+    }
+    Ok(Some(
+        bound.as_microsecond() - boot_time()?.timestamp().as_microsecond(),
+    ))
 }
 
 fn message_time(microseconds: i64) -> UResult<Zoned> {
@@ -128,7 +95,7 @@ fn message_time(microseconds: i64) -> UResult<Zoned> {
 
 static BOOT_TIME: OnceLock<Option<Zoned>> = OnceLock::new();
 
-/// The time the system booted, looked up once.
+/// Wall-clock time corresponding to kernel timestamp zero.
 fn boot_time() -> UResult<&'static Zoned> {
     BOOT_TIME
         .get_or_init(lookup_boot_time)
@@ -141,8 +108,8 @@ fn lookup_boot_time() -> Option<Zoned> {
     "2024-11-18T19:34:12.866807+07:00[+07:00]".parse().ok()
 }
 
-// The current time minus the time since boot (CLOCK_BOOTTIME, which counts
-// suspend), like util-linux. Works without a utmp boot record.
+// KMSG timestamps exclude suspend time. Subtracting CLOCK_MONOTONIC is
+// equivalent to adding the time spent suspended to the system boot time.
 #[cfg(not(feature = "fixed-boot-time"))]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn lookup_boot_time() -> Option<Zoned> {
@@ -152,12 +119,13 @@ fn lookup_boot_time() -> Option<Zoned> {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    let now = Timestamp::now();
     // SAFETY: `uptime` is a valid timespec for clock_gettime to write.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut uptime) } != 0 {
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut uptime) } != 0 {
         return None;
     }
     let uptime = SignedDuration::new(time_t_secs(uptime.tv_sec), uptime.tv_nsec as i32);
-    let boot = jiff::Timestamp::now().checked_sub(uptime).ok()?;
+    let boot = now.checked_sub(uptime).ok()?;
     Some(boot.to_zoned(jiff::tz::TimeZone::system()))
 }
 
@@ -239,16 +207,41 @@ mod tests {
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn boot_time_matches_proc_uptime() {
-        let uptime: f64 = std::fs::read_to_string("/proc/uptime")
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let since_boot = Zoned::now().duration_since(boot_time().unwrap());
-        assert!((since_boot.as_secs_f64() - uptime).abs() < 2.0);
+    fn message_time_tracks_the_kernel_monotonic_clock() {
+        let mut clock = uucore::libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let before = Timestamp::now();
+        let origin = lookup_boot_time().unwrap();
+        // SAFETY: `clock` points to writable storage for the returned time.
+        assert_eq!(
+            unsafe { uucore::libc::clock_gettime(uucore::libc::CLOCK_MONOTONIC, &mut clock) },
+            0
+        );
+        let elapsed = SignedDuration::new(time_t_secs(clock.tv_sec), clock.tv_nsec as i32);
+        let message = origin.timestamp().checked_add(elapsed).unwrap();
+        assert!(message >= before && message <= Timestamp::now());
+    }
+
+    #[test]
+    fn relative_bounds_distinguish_calendar_days_from_elapsed_hours() {
+        let now: Zoned = "2024-07-14T12:34:56+05:45[+05:45]".parse().unwrap();
+        for (input, expected) in [
+            ("today", "2024-07-14T00:00:00+05:45"),
+            ("yesterday", "2024-07-13T00:00:00+05:45"),
+            ("tomorrow", "2024-07-15T00:00:00+05:45"),
+            ("-1h30m", "2024-07-14T11:04:56+05:45"),
+            ("5m ago", "2024-07-14T12:29:56+05:45"),
+            ("-60s", "2024-07-14T12:33:56+05:45"),
+        ] {
+            assert_eq!(
+                parse_bound(input, now.clone()),
+                Some(expected.parse().unwrap()),
+                "{input}"
+            );
+        }
+        assert!(parse_bound("-60", now).is_none());
     }
 
     #[test]

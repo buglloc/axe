@@ -148,6 +148,16 @@ temporarily missing. For a rotating symlink such as `server.log` pointing to
 applets. They see only the processes, mounts, and devices that the current
 namespace exposes and the caller may read.
 
+`dmesg --since` and `--until` select messages strictly between the bounds.
+Use `-5m` for five minutes ago or `today` for local midnight. A Unix timestamp
+of zero disables that bound, as in util-linux. `dmesg` and `last` also accept
+ISO timestamps with an explicit UTC offset.
+
+`last` treats a later login on the same terminal as the end of the earlier
+session. Without a closing record, it checks the current system for evidence
+of a live login. This also applies to files read with `last -f`, so a log
+copied from another host cannot establish which users are still logged in there.
+
 The compatibility baseline is util-linux 2.41.2 for `namei`, `lslocks`, and
 `lsblk`, and psmisc 23.7 for `fuser` and `pstree`. `fuser` keeps process IDs on
 stdout and sends labels, verbose rows, and diagnostics to stderr. It supports

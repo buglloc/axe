@@ -121,6 +121,35 @@ fn hexdump_and_hd_preserve_non_utf8_operands() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dmesg_filters_kmsg_without_changing_the_inter_record_delta() {
+    let scratch = Scratch::new("dmesg");
+    let mut records = vec![0; 32_768];
+    records.extend_from_slice(b"6,1,1234567,-;hidden\n\0");
+    records.extend_from_slice(b"3,2,1567890,-,extra=1;shown\n\0");
+    fs::write(scratch.path().join("kmsg"), records).unwrap();
+    let dmesg = |args: &[&str]| run(scratch.path(), "dmesg", args, b"");
+    let output = dmesg(&[
+        "-K",
+        "kmsg",
+        "--time-format",
+        "delta",
+        "-l",
+        "err",
+        "--since",
+        "2010-01-01T00:00:00Z",
+        "--until",
+        "@0",
+    ]);
+    success(&output);
+    assert_eq!(output.stdout, b"[<    0.333323>] shown\n");
+    let empty = dmesg(&["-K", "kmsg", "--until", "@1", "-J"]);
+    success(&empty);
+    let json: serde_json::Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(json["dmesg"], serde_json::json!([]));
+}
+
 #[test]
 fn gzip_plain_passthrough_requires_force_and_stdout_but_never_list() {
     let scratch = Scratch::new("gzip-plain");
