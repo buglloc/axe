@@ -309,6 +309,22 @@ fn change_regex_address() {
     assert_eq!(run_sed("/b/c GONE", "a\nb\nc\n"), "a\nGONE\nc\n");
 }
 
+#[test]
+fn text_commands_preserve_indentation_after_backslash() {
+    for (script, want) in [
+        (r"1a\    deep", "X\n    deep\n"),
+        ("1a\\\n    deep", "X\n    deep\n"),
+        ("1a\\ ", "X\n \n"),
+        ("1i\\\t\tdeep", "\t\tdeep\nX\n"),
+        (r"1c\    deep", "    deep\n"),
+        ("1a    deep", "X\ndeep\n"),
+        ("1i \t deep", "deep\nX\n"),
+        ("1c    deep", "deep\n"),
+    ] {
+        assert_eq!(run_sed(script, "X\n"), want, "script: {script:?}");
+    }
+}
+
 // -- P command --
 
 #[test]
@@ -707,6 +723,21 @@ fn bre_dollar_literal_midpattern() {
 fn bracket_class_with_backslash() {
     // GNU: `[\]` matches a literal backslash
     assert_eq!(run_sed(r"s/[\]/X/", "a\\b\n"), "aXb\n");
+}
+
+#[test]
+fn delimiters_inside_regex_brackets_are_members() {
+    assert_eq!(run_sed("s|a[|]b|X|g", "a|b c\n"), "X c\n");
+    assert_eq!(run_sed("s/[^/ ]*/X/g", "foo bar\n"), "X X\n");
+    assert_eq!(run_sed("s/[[:digit:]/]/Q/g", "a5/bc\n"), "aQQbc\n");
+    assert_eq!(run_sed("s/[]/x]//g", "a]b x/y\n"), "ab y\n");
+    assert_eq!(run_sed("/[a/]/d", "keep\nx/y\nkeep2\n"), "keep\nkeep2\n");
+    assert_eq!(run_sed(r"\|[a|]|d", "keep\nx|y\n"), "keep\n");
+}
+
+#[test]
+fn transliteration_treats_brackets_literally() {
+    assert_eq!(run_sed("y/[/x/", "[a\n"), "xa\n");
 }
 
 #[test]

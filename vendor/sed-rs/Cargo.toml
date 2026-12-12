@@ -1,13 +1,13 @@
-# Vendored from sed-rs 2.0.0; upstream provenance is in .cargo_vcs_info.json.
+# Vendored from sed-rs 2.0.1; upstream provenance is in .cargo_vcs_info.json.
 [package]
 name = "sed-rs"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.85"
-authors = ["Pegasus Heavy Industries LLC <pegasusheavyindustries@gmail.com>"]
+authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 description = "A GNU-compatible sed implementation in Rust"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/pegasusheavy/sed-rs"
+repository = "https://github.com/quinnjr/sed-rs"
 autobins = false
 
 [lib]

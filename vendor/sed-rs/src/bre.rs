@@ -82,7 +82,17 @@ pub(crate) fn translate_pattern<S: AsRef<[u8]>>(pattern: S, extended: bool) -> V
                 i += 1;
             }
             b'[' => {
-                copy_bracket_expression(bytes, &mut i, &mut out);
+                let Some(end) = bracket_end(bytes, i) else {
+                    out.extend_from_slice(&bytes[i..]);
+                    break;
+                };
+                out.extend_from_slice(&bytes[i..end]);
+                // In sed a backslash before the closing `]` is a member.
+                if bytes[end - 1] == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(b']');
+                i = end + 1;
                 prev_atom = true;
                 at_subexpr_start = false;
             }
@@ -153,45 +163,29 @@ fn digit(byte: u8, radix: u8) -> Option<u8> {
     (value < radix).then_some(value)
 }
 
-fn copy_bracket_expression(bytes: &[u8], index: &mut usize, out: &mut Vec<u8>) {
-    out.push(b'[');
-    *index += 1;
-    if bytes.get(*index) == Some(&b'^') {
-        out.push(b'^');
-        *index += 1;
+/// Index of the closing `]`, given the index of the opening `[`.
+pub(crate) fn bracket_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'^') {
+        i += 1;
     }
-    if bytes.get(*index) == Some(&b']') {
-        out.push(b']');
-        *index += 1;
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
     }
-    while *index < bytes.len() {
-        let byte = bytes[*index];
-        if byte == b'[' && matches!(bytes.get(*index + 1), Some(b':' | b'.' | b'=')) {
-            let kind = bytes[*index + 1];
-            out.extend_from_slice(&[b'[', kind]);
-            *index += 2;
-            while *index < bytes.len()
-                && !(bytes[*index] == kind && bytes.get(*index + 1) == Some(&b']'))
-            {
-                out.push(bytes[*index]);
-                *index += 1;
-            }
-            if *index < bytes.len() {
-                out.extend_from_slice(&[kind, b']']);
-                *index += 2;
-            }
-        } else if byte == b']' {
-            out.push(b']');
-            *index += 1;
-            return;
-        } else if byte == b'\\' && bytes.get(*index + 1) == Some(&b']') {
-            out.extend_from_slice(b"\\\\");
-            *index += 1;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b']' {
+            return Some(i);
+        }
+        if byte == b'[' && matches!(bytes.get(i + 1), Some(b':' | b'.' | b'=')) {
+            // The `]` in [:name:], [.symbol.] or [=equiv=] ends only that unit.
+            let kind = bytes[i + 1];
+            i += 2;
+            i += bytes[i..].windows(2).position(|pair| pair == [kind, b']'])? + 2;
         } else {
-            out.push(byte);
-            *index += 1;
+            i += 1;
         }
     }
+    None
 }
 
 #[cfg(test)]

@@ -1,11 +1,14 @@
 # sed-rs patches
 
-Source: the `sed-rs` 2.0.0 crate from crates.io, upstream revision
-`f4ab118242245c376af68c7da1af266051b71374` (`.cargo_vcs_info.json`).
+Source: the `sed-rs` 2.0.1 crate from crates.io, upstream revision
+`e2348f9bff934e7c50f4ff18956fb41d288ab6fa` (`.cargo_vcs_info.json`).
 
 - Keep scripts, addresses, regexes, replacements, transliteration tables,
   labels, commands, and filenames byte-oriented; decode GNU escapes without
   forcing invalid input through UTF-8.
+- Share the bracket-expression scanner between delimiter parsing and Oniguruma
+  translation. Scan the script bytes before decoding GNU escapes so a delimiter
+  inside a regex class is literal without changing how `y///` reads brackets.
 - Resolve the active locale with libc so `y///` uses bytes in single-byte
   locales and characters in UTF-8 locales, matching GNU sed's locale model.
 - Keep empty-match substitution progress on character boundaries in UTF-8
@@ -23,9 +26,9 @@ Source: the `sed-rs` 2.0.0 crate from crates.io, upstream revision
 - Publish in-place replacements with source metadata while clearing
   `S_ISUID` and `S_ISGID`, preserving ordinary permission and sticky bits as GNU
   sed does after a `chown`.
-- Keep a standalone manifest without the upstream binary, integration tests,
-  benchmarks, benchmark dependencies, and release profile; AXE owns the
-  workspace lockfile.
+- Omit the upstream workspace declaration, binary, integration tests,
+  benchmarks, benchmark dependencies, and release profile from the build
+  manifest; AXE owns the workspace lockfile.
 
 Upstreamability: the byte pipeline, locale handling, address ranges, and file
 lifecycle are intended for upstream; the set-ID clearing patch is an AXE

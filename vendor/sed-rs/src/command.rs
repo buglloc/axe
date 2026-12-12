@@ -128,6 +128,11 @@ pub fn parse<S: AsRef<[u8]>>(script: S) -> Result<Vec<SedCommand>> {
     parser.parse_script()
 }
 
+enum Delimited {
+    Regex,
+    Transliteration,
+}
+
 struct Parser {
     bytes: Vec<u8>,
     pos: usize,
@@ -365,7 +370,7 @@ impl Parser {
             }
             Some(b'/') => {
                 self.advance();
-                let pattern = self.parse_regex_delimited(b'/', false)?;
+                let pattern = self.parse_delimited(b'/', Delimited::Regex)?;
                 Ok(Some(Address::Regex(pattern)))
             }
             Some(b'\\') => {
@@ -373,7 +378,7 @@ impl Parser {
                 let delim = self
                     .advance()
                     .ok_or_else(|| Error::Parse("expected delimiter after '\\'".into()))?;
-                let pattern = self.parse_regex_delimited(delim, false)?;
+                let pattern = self.parse_delimited(delim, Delimited::Regex)?;
                 Ok(Some(Address::Regex(pattern)))
             }
             _ => Ok(None),
@@ -454,48 +459,47 @@ impl Parser {
         }
     }
 
-    /// Parse content between matching delimiters, handling GNU byte escapes.
-    fn parse_regex_delimited(&mut self, delim: u8, decode_backspace: bool) -> Result<Vec<u8>> {
+    fn parse_delimited(&mut self, delim: u8, kind: Delimited) -> Result<Vec<u8>> {
+        let regex = matches!(kind, Delimited::Regex);
         let mut output = Vec::new();
-        loop {
-            match self.advance() {
-                None => {
-                    return Err(Error::Parse(format!(
-                        "unterminated regex (expected closing {:?})",
-                        String::from_utf8_lossy(&[delim])
-                    )));
+        let mut class_end = None;
+        while let Some(byte) = self.advance() {
+            let index = self.pos - 1;
+            if class_end.is_none_or(|end| index > end) {
+                if byte == delim {
+                    return Ok(output);
                 }
-                Some(byte) if byte == delim => return Ok(output),
-                Some(b'\\') => {
-                    if self.peek() == Some(delim) {
-                        if decode_backspace {
-                            output.push(delim);
-                        } else {
-                            output.push(b'\\');
-                            output.push(delim);
-                        }
-                        self.advance();
-                    } else if !decode_backspace && self.peek() == Some(b'b') {
-                        output.extend_from_slice(b"\\b");
-                        self.advance();
-                    } else {
-                        let before = self.pos;
-                        match self.decode_escape() {
-                            Some(decoded) => output.extend(decoded),
-                            None => {
-                                if decode_backspace {
-                                    output.extend_from_slice(&self.bytes[before..self.pos]);
-                                } else {
-                                    output.push(b'\\');
-                                    output.extend_from_slice(&self.bytes[before..self.pos]);
-                                }
-                            }
-                        }
+                if regex && byte == b'[' {
+                    // Find the boundary in the raw script, before decoding escapes.
+                    class_end = crate::bre::bracket_end(&self.bytes, index);
+                    if class_end.is_none() {
+                        break;
                     }
                 }
-                Some(byte) => output.push(byte),
+            }
+            if byte != b'\\' {
+                output.push(byte);
+            } else if self.consume_if(delim) {
+                if regex {
+                    output.push(b'\\');
+                }
+                output.push(delim);
+            } else {
+                let before = self.pos;
+                if let Some(decoded) = self.decode_escape() {
+                    output.extend(decoded);
+                } else {
+                    if regex {
+                        output.push(b'\\');
+                    }
+                    output.extend_from_slice(&self.bytes[before..self.pos]);
+                }
             }
         }
+        Err(Error::Parse(format!(
+            "unterminated regex (expected closing {:?})",
+            String::from_utf8_lossy(&[delim])
+        )))
     }
 
     /// Parse content between delimiters for s/// replacement strings.
@@ -534,7 +538,7 @@ impl Parser {
         let delim = self
             .advance()
             .ok_or_else(|| Error::Parse("missing delimiter for s command".into()))?;
-        let pattern = self.parse_regex_delimited(delim, false)?;
+        let pattern = self.parse_delimited(delim, Delimited::Regex)?;
         let replacement = self.parse_replacement_delimited(delim)?;
 
         let mut global = false;
@@ -582,24 +586,17 @@ impl Parser {
         let delim = self
             .advance()
             .ok_or_else(|| Error::Parse("missing delimiter for y command".into()))?;
-        let from = self.parse_regex_delimited(delim, true)?;
-        let to = self.parse_regex_delimited(delim, true)?;
+        let from = self.parse_delimited(delim, Delimited::Transliteration)?;
+        let to = self.parse_delimited(delim, Delimited::Transliteration)?;
         Ok(Command::Transliterate { from, to })
     }
 
     /// Parse text argument for a/i/c commands.
     fn parse_text_arg(&mut self) -> Vec<u8> {
-        if self.peek() == Some(b'\\') {
-            self.advance();
-        }
-        match self.peek() {
-            Some(b'\n') => {
-                self.advance();
-            }
-            Some(b' ' | b'\t') => {
-                self.advance();
-            }
-            _ => {}
+        let escaped = self.consume_if(b'\\');
+        self.consume_if(b'\n');
+        if !escaped {
+            self.skip_spaces();
         }
 
         let mut text = Vec::new();
@@ -720,6 +717,23 @@ mod tests {
     }
 
     #[test]
+    fn bracket_units_do_not_close_the_pattern() {
+        for (script, pattern) in [
+            ("s/[[.a.]/]/X/", "[[.a.]/]"),
+            ("s/[[=a=]/]/X/", "[[=a=]/]"),
+            ("s/[^]/]/X/", "[^]/]"),
+            ("s/[^^]/X/", "[^^]"),
+            ("s/, impl doc [§0-9][0-9A-Za-z./§-]*//g", ", impl doc [§0-9][0-9A-Za-z./§-]*"),
+        ] {
+            match &parse(script).unwrap()[0].command {
+                Command::Substitute(sub) => assert_eq!(sub.pattern, pattern.as_bytes()),
+                other => panic!("expected Substitute, got {other:?}"),
+            }
+        }
+        assert!(parse("s/[abc/x/").is_err());
+    }
+
+    #[test]
     fn parse_address_line() {
         let cmds = parse("3d").unwrap();
         assert!(matches!(
@@ -807,9 +821,9 @@ mod tests {
 
     #[test]
     fn byte_escapes_are_decoded_without_utf8_conversion() {
-        let commands = parse(b"s/[\\o377]/X/;y/\\xFF/X/").unwrap();
+        let commands = parse(b"s/[\\o377/]/X/;y/\\xFF/X/").unwrap();
         match &commands[0].command {
-            Command::Substitute(sub) => assert_eq!(sub.pattern, b"[\xff]"),
+            Command::Substitute(sub) => assert_eq!(sub.pattern, b"[\xff/]"),
             _ => panic!("expected substitution"),
         }
         match &commands[1].command {
