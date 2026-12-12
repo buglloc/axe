@@ -43,12 +43,12 @@ fn run(scratch: &Scratch, applet: &str, args: &[&str]) -> std::process::Output {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn write_wtmp<const N: usize>(path: &Path, entries: [(i16, &[u8; 5], &[u8], i32); N]) {
+fn write_wtmp<const N: usize>(path: &Path, entries: [(i16, &[u8], &[u8], i32); N]) {
     // The x86-64 Linux wtmp format uses 384-byte records and 32-bit timestamps.
     let mut records = [[0_u8; 384]; N];
     for (record, (kind, tty, user, timestamp)) in records.iter_mut().zip(entries) {
         record[..2].copy_from_slice(&kind.to_ne_bytes());
-        record[8..13].copy_from_slice(tty);
+        record[8..8 + tty.len()].copy_from_slice(tty);
         record[44..44 + user.len()].copy_from_slice(user);
         record[340..344].copy_from_slice(&timestamp.to_ne_bytes());
     }
@@ -80,9 +80,114 @@ fn last_reads_wtmp_in_reverse_order_and_pairs_logout_with_login() {
     let latest = lines.next().expect("newest login");
     let previous = lines.next().expect("previous login");
     assert!(latest.starts_with("bob      pts/2"), "{stdout}");
-    assert!(latest.ends_with("still logged in"), "{stdout}");
+    assert!(latest.ends_with("    gone - no logout"), "{stdout}");
     assert!(previous.starts_with("alice    pts/1"), "{stdout}");
-    assert!(previous.ends_with("(00:02)"), "{stdout}");
+    assert!(previous.ends_with("  (00:02)"), "{stdout}");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_pairs_only_in_range_events_before_filtering_users() {
+    let scratch = Scratch::new("last-reuse");
+    let wtmp = scratch.path().join("wtmp");
+    write_wtmp(
+        &wtmp,
+        [
+            (7, b"pts/1", b"alice", 1_700_000_000),
+            (7, b"pts/1", b"bob", 1_700_000_060),
+            (8, b"pts/1", b"", 1_700_000_180),
+            (8, b"pts/1", b"", 1_700_000_360),
+        ],
+    );
+    let last = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_axe"))
+            .env_clear()
+            .env("HOME", scratch.path())
+            .env("AXE_STORE_MODE", "off")
+            .env("TZ", "UTC")
+            .args(["last", "-R", "-f"])
+            .arg(&wtmp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        last(&["--time-format=notime", "alice"]),
+        "alice    pts/1           (00:01)\n"
+    );
+    assert_eq!(
+        last(&["--time-format=notime", "bob"]),
+        "bob      pts/1           (00:02)\n"
+    );
+    assert_eq!(
+        last(&["--until", "2023-11-14 22:14:20"]),
+        "bob      pts/1        Tue Nov 14 22:14    gone - no logout\n\
+         alice    pts/1        Tue Nov 14 22:13 - 22:14  (00:01)\n\
+         \nwtmp begins Tue Nov 14 22:13:20 2023\n"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_stops_terminal_matching_at_shutdown_and_reboot() {
+    let scratch = Scratch::new("last-boot");
+    let wtmp = scratch.path().join("wtmp");
+    write_wtmp(
+        &wtmp,
+        [
+            (2, b"~", b"reboot", 1_700_000_000),
+            (7, b"pts/1", b"alice", 1_700_000_060),
+            (1, b"~", b"shutdown", 1_700_000_180),
+            (2, b"~", b"reboot", 1_700_000_240),
+            (7, b"pts/1", b"bob", 1_700_000_360),
+            (2, b"~", b"reboot", 1_700_000_600),
+            (8, b"pts/1", b"", 1_700_000_660),
+        ],
+    );
+    let output = run(&scratch, "last", &["-xR", "-f", wtmp.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    for ending in [
+        "still running",
+        "- crash  (00:04)",
+        "still running",
+        "  (00:01)",
+        "- down   (00:02)",
+        "  (00:03)",
+    ] {
+        assert!(lines.next().unwrap().ends_with(ending), "{stdout}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn last_checks_boot_and_account_before_accepting_display_sessions() {
+    let scratch = Scratch::new("last-active");
+    let wtmp = scratch.path().join("wtmp");
+    write_wtmp(
+        &wtmp,
+        [
+            (7, b":0", b"root", 1),
+            (7, b":1", b"root", i32::MAX - 2),
+            (7, b":2", b"no-such-axe-account", i32::MAX - 1),
+            (7, b"../etc/passwd", b"root", i32::MAX),
+        ],
+    );
+    let output = run(&scratch, "last", &["-R", "-f", wtmp.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    for ending in [
+        "gone - no logout",
+        "gone - no logout",
+        "still logged in",
+        "gone - no logout",
+    ] {
+        assert!(lines.next().unwrap().ends_with(ending), "{stdout}");
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -115,7 +220,7 @@ fn last_distinguishes_the_two_local_hours_at_the_end_of_dst() {
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        text.contains("2024-11-03T01:30:00-04:00 - 2024-11-03T01:30:00-05:00 (01:00)"),
+        text.contains("2024-11-03T01:30:00-04:00 - 2024-11-03T01:30:00-05:00  (01:00)"),
         "{text}"
     );
     let later = last(&["--since", "2024-11-03T01:30:00-05:00"]);
