@@ -83,8 +83,16 @@ impl ChildProcess {
 
     /// Waits for the process to exit.
     pub async fn wait(&mut self) -> Result<ProcessWaitResult, error::Error> {
+        // A worker is itself a job: its own terminal signals must still stop or
+        // interrupt it after `wait` returns. Tokio retains listeners process-wide.
+        #[cfg(all(unix, feature = "serde"))]
+        let listen_to_terminal = !crate::native_worker::in_worker();
+        #[cfg(not(all(unix, feature = "serde")))]
+        let listen_to_terminal = true;
         #[allow(unused_mut, reason = "only mutated on some platforms")]
-        let mut sigtstp = sys::signal::tstp_signal_listener()?;
+        let mut sigtstp = listen_to_terminal
+            .then(sys::signal::tstp_signal_listener)
+            .transpose()?;
         #[allow(unused_mut, reason = "only mutated on some platforms")]
         let mut sigchld = sys::signal::chld_signal_listener()?;
 
@@ -105,7 +113,7 @@ impl ChildProcess {
                 // Only this child's stop counts: another wait may be under way at the same time
                 // (e.g., a background job's), for a child of its own, and the terminal's stop
                 // may reach the shell without stopping this child.
-                _ = sigtstp.recv() => {
+                _ = futures::future::OptionFuture::from(sigtstp.as_mut().map(|signal| signal.recv())), if listen_to_terminal => {
                     if self.poll_for_stop()? {
                         break Ok(ProcessWaitResult::Stopped);
                     }
@@ -115,7 +123,7 @@ impl ChildProcess {
                         break Ok(ProcessWaitResult::Stopped);
                     }
                 },
-                _ = sys::signal::await_ctrl_c() => {
+                _ = sys::signal::await_ctrl_c(), if listen_to_terminal => {
                     // SIGINT got thrown. Handle it and continue looping. The child should
                     // have received it as well, and either handled it or ended up getting
                     // terminated (in which case we'll see the child exit).
@@ -148,6 +156,11 @@ pub enum ProcessWaitResult {
     /// The process stopped and has not yet completed.
     Stopped,
 }
+#[cfg(all(unix, feature = "serde"))]
+pub(crate) struct WorkerLaunch {
+    pub(crate) monitored: bool,
+    pub(crate) ignored: Vec<i32>,
+}
 
 /// A process for the shell to launch: a program the shell has already resolved
 /// (builtins, functions, and the like never get this far), with everything it
@@ -173,8 +186,7 @@ pub struct LaunchRequest {
     pub resource_limits: Vec<(rlimit::Resource, u64, u64)>,
     /// The process's file descriptors. A standard stream (0, 1, or 2) that isn't
     /// among them is closed; a launcher that can't start a process with one closed
-    /// gives it the null device, as the default launcher does, never one of the
-    /// shell's own. The shell's own standard streams
+    /// gives it the null device, never one of the shell's own. The shell's own standard streams
     /// ([`OpenFile::Stdin`](crate::openfiles::OpenFile::Stdin), and so on) are
     /// shared with the process, under whichever descriptors hold them.
     pub open_files: OpenFiles,
@@ -183,6 +195,8 @@ pub struct LaunchRequest {
     /// Whether to kill the process if the shell drops the [`ChildProcess`] for it
     /// before it exits.
     pub kill_on_drop: bool,
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) worker: Option<WorkerLaunch>,
     /// Optional path-free Linux executable, with its checked path fallback.
     #[cfg(target_os = "linux")]
     pub executable_descriptor: Option<sys::descriptor_exec::DescriptorExecutable>,

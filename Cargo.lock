@@ -938,6 +938,7 @@ dependencies = [
  "cached",
  "cfg-if",
  "check_elevation",
+ "ciborium",
  "color-print",
  "command-fds",
  "fancy-regex 0.20.2",
@@ -953,6 +954,8 @@ dependencies = [
  "rand 0.10.3",
  "rlimit",
  "rpds",
+ "serde",
+ "signal-hook-registry",
  "strum",
  "strum_macros",
  "tempfile",
@@ -1082,6 +1085,7 @@ dependencies = [
  "getrandom 0.4.3",
  "indenter",
  "peg",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
  "utf8-chars",
@@ -5840,6 +5844,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e025feb26210bc196b908e72deb063b1b4000754304341cbc168a1e72c857ebc"
 dependencies = [
  "archery",
+ "serde",
  "smallvec",
 ]
 

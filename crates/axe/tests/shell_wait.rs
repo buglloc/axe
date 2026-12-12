@@ -82,12 +82,12 @@ fn wait_next_selects_a_finishing_operand_without_consuming_the_others() {
 }
 
 #[test]
-fn wait_next_preserves_shell_job_references_and_unsets_the_variable_without_a_match() {
+fn wait_next_selects_process_jobs_and_unsets_the_variable_without_a_match() {
     let output = run_shell(
-        "shell-local",
+        "process-job",
         r#"
         (exit 19) & ref=$!
-        case "$ref" in %*) ;; *) exit 99 ;; esac
+        case "$ref" in *[!0-9]*|'') exit 99 ;; esac
 
         done=stale
         wait -n -p done %999999 2>missing

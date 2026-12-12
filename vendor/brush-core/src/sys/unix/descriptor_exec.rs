@@ -66,6 +66,29 @@ impl DescriptorExecutable {
             .map(|fallback| fallback.path.as_path())
     }
 
+    pub(crate) fn avoiding_fd_conflicts(
+        mut self,
+        files: &crate::openfiles::OpenFiles,
+    ) -> io::Result<Self> {
+        if files.try_fd(self.descriptor.as_raw_fd()).is_some() {
+            let mut min = 3;
+            loop {
+                let raw = nix::fcntl::fcntl(
+                    &*self.descriptor,
+                    nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(min),
+                )?;
+                // SAFETY: F_DUPFD_CLOEXEC returned a new descriptor owned by this process.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                if files.try_fd(raw).is_none() {
+                    self.descriptor = Arc::new(fd);
+                    break;
+                }
+                min = raw.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// Adds descriptor execution as the final pre-exec action.
     ///
     /// The command must contain a complete explicit environment: inherited

@@ -58,9 +58,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for TrapCommand {
                 match signal.parse() {
                     Ok(signal) => match handler {
                         Some(handler) => {
-                            Self::register_handler(&mut context, [signal], handler);
+                            Self::register_handler(&mut context, [signal], handler)?;
                         }
-                        None => Self::remove_all_handlers(&mut context, signal),
+                        None => context.shell.traps_mut().remove_handlers(signal)?,
                     },
                     Err(e) => {
                         writeln!(context.stderr(), "{}: {e}", context.command_name)?;
@@ -97,18 +97,12 @@ impl TrapCommand {
         Ok(())
     }
 
-    fn remove_all_handlers(
-        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
-        signal: TrapSignal,
-    ) {
-        context.shell.traps_mut().remove_handlers(signal);
-    }
-
     fn register_handler<I>(
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         signals: I,
         handler: &str,
-    ) where
+    ) -> Result<(), brush_core::Error>
+    where
         I: IntoIterator<Item = TrapSignal>,
     {
         // Our new source context is relative to the current position.
@@ -121,7 +115,8 @@ impl TrapCommand {
                 signal,
                 handler.to_owned(),
                 source_info.clone(),
-            );
+            )?;
         }
+        Ok(())
     }
 }

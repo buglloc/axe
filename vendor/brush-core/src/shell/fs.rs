@@ -1,13 +1,14 @@
 //! Filesystem interaction in the shell.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use normalize_path::NormalizePath as _;
 
 use crate::{
-    ExecutionParameters, ShellFd,
+    ExecutionParameters, ExecutionResult, ShellFd,
     env::{EnvironmentLookup, EnvironmentScope},
     error, openfiles, pathcache, pathsearch,
     sys::users,
@@ -16,6 +17,11 @@ use crate::{
 
 static EMPTY_PATH_CACHE: LazyLock<pathcache::PathCache> =
     LazyLock::new(pathcache::PathCache::default);
+
+enum OpenFileTarget<'a> {
+    Open(std::io::Result<openfiles::OpenFile>),
+    Path(Cow<'a, Path>),
+}
 
 fn require_directory(path: &Path) -> Result<(), error::Error> {
     if std::fs::metadata(path)?.is_dir() {
@@ -339,47 +345,91 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         path: impl AsRef<Path>,
         params: &ExecutionParameters,
     ) -> Result<openfiles::OpenFile, std::io::Error> {
-        self.open_file_with(path.as_ref(), params, |path| options.open(path))
+        match self.resolve_open_file(path.as_ref(), params) {
+            OpenFileTarget::Open(file) => file,
+            OpenFileTarget::Path(path) => options.open(path).map(Into::into),
+        }
     }
 
-    pub(crate) fn open_redirect(
-        &self,
+    pub(crate) async fn open_redirect(
+        &mut self,
         mode: crate::sys::fs::RedirectMode,
         path: &Path,
         params: &ExecutionParameters,
-    ) -> Result<openfiles::OpenFile, std::io::Error> {
-        self.open_file_with(path, params, |path| {
-            #[cfg(unix)]
+    ) -> Result<ControlFlow<ExecutionResult, openfiles::OpenFile>, error::Error> {
+        let redirect_error = |path: &Path, err: std::io::Error| {
+            error::ErrorKind::RedirectionFailure(path.to_string_lossy().into_owned(), err.to_string())
+        };
+        let path = match self.resolve_open_file(path, params) {
+            OpenFileTarget::Open(file) => {
+                return Ok(ControlFlow::Continue(
+                    file.map_err(|err| redirect_error(path, err))?,
+                ));
+            }
+            OpenFileTarget::Path(path) => path,
+        };
+        let redirect_error = |err| redirect_error(&path, err);
+
+        #[cfg(unix)]
+        {
+            use crate::sys::fs::{InterruptibleRedirect, PathExt as _, RedirectMode};
+
+            let mask = self.configured_umask();
+            if let Some(signal) = self.traps().process_signal_fd()
+                && !matches!(mode, RedirectMode::WriteNew)
+                && path.exists_and_is_fifo()
             {
-                let mask = self.configured_umask();
-                if params.awaits_background_pid() {
-                    return crate::sys::fs::open_background_redirect(path, mode, mask, || {
-                        params.release_background_launcher();
-                    });
+                if let Some(result) = self.dispatch_pending_signals(params).await? {
+                    return Ok(ControlFlow::Break(result));
                 }
-                if let Some(mask) = mask {
-                    return crate::sys::fs::open_with_umask(path, mode, mask, 0o666);
+                params.release_background_launcher();
+                let mut pending =
+                    InterruptibleRedirect::start(&path, mode, mask, signal).map_err(redirect_error)?;
+                loop {
+                    let opened = pending.wait().await;
+                    if let Some(result) = self.dispatch_pending_signals(params).await? {
+                        return Ok(ControlFlow::Break(result));
+                    }
+                    if let Some(file) = opened.map_err(redirect_error)? {
+                        return Ok(ControlFlow::Continue(file.into()));
+                    }
                 }
             }
-            mode.open(path)
-        })
+            if params.awaits_background_pid() {
+                let file = crate::sys::fs::open_background_redirect(&path, mode, mask, || {
+                    params.release_background_launcher();
+                })
+                .map_err(redirect_error)?;
+                return Ok(ControlFlow::Continue(file.into()));
+            }
+            if let Some(mask) = mask {
+                let file = crate::sys::fs::open_with_umask(&path, mode, mask, 0o666)
+                    .map_err(redirect_error)?;
+                return Ok(ControlFlow::Continue(file.into()));
+            }
+        }
+        let file = mode.open(&path).map_err(redirect_error)?;
+        Ok(ControlFlow::Continue(file.into()))
     }
 
-    fn open_file_with(
+    fn resolve_open_file<'a>(
         &self,
-        path: &Path,
+        path: &'a Path,
         params: &ExecutionParameters,
-        open: impl FnOnce(&Path) -> std::io::Result<std::fs::File>,
-    ) -> Result<openfiles::OpenFile, std::io::Error> {
+    ) -> OpenFileTarget<'a> {
         // Give platform-specific code a chance to handle special files
         // (e.g. /dev/null on Windows, which needs to open NUL instead).
         // This is checked before absolute_path so that paths like /dev/null
         // are intercepted on platforms where they aren't valid native paths.
         if let Some(result) = crate::sys::fs::try_open_special_file(path) {
-            return result.map(openfiles::OpenFile::from);
+            return OpenFileTarget::Open(result.map(openfiles::OpenFile::from));
         }
 
-        let path_to_open = self.absolute_path(path);
+        let path_to_open = if path.as_os_str().is_empty() || path.is_absolute() {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(self.working_dir().join(path))
+        };
 
         // See if this is a reference to a file descriptor. These paths should
         // reflect the shell's current execution fds, which can differ from the
@@ -387,10 +437,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         if let Some(fd_num) = shell_fd_path_to_fd(&path_to_open)
             && let Some(open_file) = params.try_fd(self, fd_num)
         {
-            return Ok(open_file);
+            return OpenFileTarget::Open(Ok(open_file));
         }
 
-        open(&path_to_open).map(Into::into)
+        OpenFileTarget::Path(path_to_open)
     }
 
     /// Replaces the shell's currently configured open files with the given set.

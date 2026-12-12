@@ -90,6 +90,7 @@ xxhash-rust = { version = "0.8", features = ["xxh64"] }
 zstd = { workspace = true, features = ["zstdmt"] }
 
 [target.'cfg(unix)'.dependencies]
+brush-shell = { version = "=0.5.0", default-features = false, features = ["axe-background-worker"] }
 nix = { version = "0.32", features = ["fs", "signal", "term"] }
 signal-hook.workspace = true
 libc.workspace = true

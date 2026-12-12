@@ -70,6 +70,11 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
     cmd.current_dir(command.working_dir);
     cmd.env_clear();
     cmd.envs(command.env);
+    #[cfg(all(unix, feature = "serde"))]
+    if let Some(worker) = command.worker {
+        cmd.envs(std::env::vars_os());
+        commands::prepare_background_worker(&mut cmd, worker);
+    }
     #[cfg(unix)]
     if let Some(sigpipe_handler) = crate::sys::sigpipe::child_sigpipe_handler() {
         use std::os::unix::process::CommandExt as _;
@@ -88,10 +93,16 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
         }
     }
 
-    // A closed standard stream gets the null device.
-    // TODO(redirection): close it instead, as bash does (e.g., with a `pre_exec`
-    // on Unix), so that the process fails to use it.
     let mut open_files = command.open_files;
+    #[cfg(all(unix, feature = "serde"))]
+    if crate::native_worker::enabled() {
+        commands::close_missing_standard_fds(&mut cmd, &open_files);
+    }
+    #[cfg(target_os = "linux")]
+    let executable = command
+        .executable_descriptor
+        .map(|exe| exe.avoiding_fd_conflicts(&open_files))
+        .transpose()?;
     cmd.stdin(take_stdio(&mut open_files, OpenFiles::STDIN_FD)?);
     cmd.stdout(take_stdio(&mut open_files, OpenFiles::STDOUT_FD)?);
     cmd.stderr(take_stdio(&mut open_files, OpenFiles::STDERR_FD)?);
@@ -134,7 +145,7 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(executable) = command.executable_descriptor {
+    if let Some(executable) = executable {
         executable.prepare_command(&mut cmd, std::ffi::OsStr::new(&command.argv0))?;
     }
 

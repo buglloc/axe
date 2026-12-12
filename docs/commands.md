@@ -32,19 +32,20 @@ executable is usable, the command exits with status 126. Signature, digest,
 schema, TLS, integrity, and configuration failures also exit with status
 126, without falling back to `PATH`. An unresolved command exits with status 127.
 
-For an asynchronous command, `$!` holds the child PID. If the shell runs an
-asynchronous list in its own process, `$!` instead holds a `%N` job
-specification that `wait` accepts. That job ends with the shell.
-Unlike a Bash background PID, `%N` identifies a job inside AXE, not a process
-that another program can signal.
-`wait -n -p finished` waits for one job, stores its PID or job specification
+On Unix, asynchronous shell work runs in a child process and `$!` is its PID,
+including for functions, builtins, compound commands, and pipelines. The child
+inherits the shell's non-exported variables and open file descriptors. `$$`
+retains the parent shell PID while `BASHPID` identifies the child shell process.
+Use `wait "$!"` to collect its status. A pipeline publishes the PID of its
+last stage; `coproc NAME` publishes the same PID in `NAME_PID` and `$!`.
+Job specifications such as `%1` remain valid operands for `fg`, `kill`, and
+`wait`. `wait -n -p finished` waits for one job, stores its PID
 in `finished`, and returns its status. With no eligible jobs it returns 127
 and leaves `finished` unset.
 
 `disown` removes a job from the shell's table without stopping it. For a
 native process that must stay listed, `disown -h` instead exempts it from
 the SIGHUP sent when an interactive login shell exits with `huponexit` set.
-Neither option makes a shell-local task outlive the shell process.
 
 A pipeline stage or background list running in a subshell returns only its exit status to the parent. `exit`, `return`, `break`, and expansion or builtin errors end that subshell alone; `errexit` and `pipefail` still determine how the parent handles a failing status. With `lastpipe` enabled, control flow in a final stage running in the parent applies to the parent.
 

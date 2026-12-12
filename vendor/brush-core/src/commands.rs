@@ -3,12 +3,13 @@
 use std::{
     borrow::Cow,
     fmt::{Display, Write as _},
+    ops::ControlFlow,
     path::{Path, PathBuf},
 };
 
-use brush_parser::ast;
 #[cfg(target_os = "linux")]
 pub use crate::sys::descriptor_exec::DescriptorExecutable;
+use brush_parser::ast;
 
 use crate::{
     ErrorKind, ExecutionControlFlow, ExecutionExitCode, ExecutionParameters, ExecutionResult,
@@ -277,6 +278,8 @@ pub fn compose_launch_request<S: AsRef<str>, SE: extensions::ShellExtensions>(
         open_files: context.iter_fds().into(),
         process_group: processes::ProcessGroup::Inherit,
         kill_on_drop: context.shell.options().kill_external_commands_on_drop,
+        #[cfg(all(unix, feature = "serde"))]
+        worker: None,
         #[cfg(target_os = "linux")]
         executable_descriptor: None,
     }
@@ -506,10 +509,13 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     }
 
     async fn execute_via_builtin(
-        self,
+        mut self,
         builtin: builtins::Registration<SE>,
     ) -> Result<ExecutionSpawnResult, error::Error> {
         let spawns_process = builtin.spawns_process();
+        if !spawns_process {
+            self.params.worker_tail_exec = false;
+        }
         match self.shell {
             ShellForCommand::OwnedShell { target, .. } if !spawns_process => {
                 Ok(Self::execute_via_builtin_in_owned_shell(
@@ -576,8 +582,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
-        let result = execute_builtin_command(&builtin, cmd_context, self.process_group_id, self.args)
-            .await;
+        let result =
+            execute_builtin_command(&builtin, cmd_context, self.process_group_id, self.args).await;
 
         // Update $_ after command execution.
         shell.update_last_arg_variable(last_arg);
@@ -586,9 +592,10 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     }
 
     async fn execute_via_function(
-        self,
+        mut self,
         func_registration: functions::Registration,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        self.params.worker_tail_exec = false;
         match self.shell {
             ShellForCommand::OwnedShell { target, .. } => {
                 Ok(Self::execute_via_function_in_owned_shell(
@@ -781,6 +788,11 @@ pub(crate) fn execute_external_command(
         request.args.join(" ")
     );
 
+    if context.params.worker_tail_exec {
+        let err = context.shell.process_launcher().exec(request);
+        return Err(spawn_error(context, err));
+    }
+
     match context.shell.process_launcher().spawn(request) {
         Ok(child) => Ok(ExecutionSpawnResult::StartedProcess(child)),
         Err(spawn_err) => {
@@ -843,7 +855,11 @@ pub(crate) async fn invoke_shell_function(
     // Apply any redirects specified at function definition-time.
     if let Some(redirects) = redirects {
         for redirect in &redirects.0 {
-            interp::setup_redirect(context.shell, &mut context.params, redirect).await?;
+            if let ControlFlow::Break(result) =
+                interp::setup_redirect(context.shell, &mut context.params, redirect).await?
+            {
+                return Ok(result.into());
+            }
         }
     }
 
@@ -944,7 +960,11 @@ async fn run_substitution_command(
     // If we failed to parse, then we'll fall below and handle it there.
     if let Ok(program) = &parse_result {
         if let Some(redir) = try_unwrap_bare_input_redir_program(program) {
-            interp::setup_redirect(&mut shell, &mut params, redir).await?;
+            if let ControlFlow::Break(result) =
+                interp::setup_redirect(&mut shell, &mut params, redir).await?
+            {
+                return Ok(result);
+            }
             std::io::copy(&mut params.stdin(&shell), &mut params.stdout(&shell))?;
             return Ok(ExecutionResult::new(0));
         }

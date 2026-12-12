@@ -17,7 +17,8 @@ pub struct PathCache {
 
 impl PathCache {
     pub(crate) fn is_current(&self, path_revision: u64, cwd: &std::path::Path) -> bool {
-        self.path_revision == path_revision && self.relative_cwd.as_deref().is_none_or(|old| old == cwd)
+        self.path_revision == path_revision
+            && self.relative_cwd.as_deref().is_none_or(|old| old == cwd)
     }
 
     pub(crate) fn update_context(&mut self, path_revision: u64, relative_cwd: Option<PathBuf>) {
@@ -69,5 +70,56 @@ impl PathCache {
     /// * `name` - The name to remove.
     pub fn unset<S: AsRef<str>>(&mut self, name: S) -> bool {
         self.cache.remove(name.as_ref()).is_some()
+    }
+}
+
+#[cfg(all(unix, feature = "serde"))]
+pub(crate) mod worker_serde {
+    use std::{borrow::Cow, collections::HashMap, ffi::OsString, path::PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::PathCache;
+
+    #[derive(Serialize, Deserialize)]
+    struct Snapshot<M, P> {
+        cache: M,
+        path_revision: u64,
+        relative_cwd: Option<P>,
+    }
+
+    struct Entries<'a>(&'a HashMap<String, PathBuf>);
+
+    impl Serialize for Entries<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.collect_map(self.0.iter().map(|(name, path)| (name, path.as_os_str())))
+        }
+    }
+
+    pub(crate) fn serialize<S: Serializer>(
+        data: &PathCache,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Snapshot {
+            cache: Entries(&data.cache),
+            path_revision: data.path_revision,
+            relative_cwd: data.relative_cwd.as_deref().map(std::path::Path::as_os_str),
+        }
+        .serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, 'a, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Cow<'a, PathCache>, D::Error> {
+        let data = Snapshot::<HashMap<String, OsString>, OsString>::deserialize(deserializer)?;
+        Ok(Cow::Owned(PathCache {
+            cache: data
+                .cache
+                .into_iter()
+                .map(|(name, path)| (name, path.into()))
+                .collect(),
+            path_revision: data.path_revision,
+            relative_cwd: data.relative_cwd.map(PathBuf::from),
+        }))
     }
 }

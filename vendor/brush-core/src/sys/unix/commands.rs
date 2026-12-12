@@ -123,3 +123,122 @@ fn pre_exec_lead_session() -> Result<(), std::io::Error> {
 
     Ok(())
 }
+
+#[cfg(feature = "serde")]
+pub(crate) fn close_missing_standard_fds(
+    cmd: &mut std::process::Command,
+    files: &openfiles::OpenFiles,
+) {
+    let closed = [0, 1, 2].map(|fd| files.try_fd(fd).is_none());
+    if closed.contains(&true) {
+        // SAFETY: std has installed /dev/null in each missing standard slot.
+        // Marking it close-on-exec leaves the descriptor usable on exec failure.
+        unsafe {
+            cmd.pre_exec(move || {
+                for (fd, missing) in (0..3).zip(closed) {
+                    if missing && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+pub(crate) fn worker_payload_file() -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::memfd::{MFdFlags, memfd_create};
+        match memfd_create(c"brush-worker", MFdFlags::MFD_CLOEXEC) {
+            Ok(fd) => return Ok(fd.into()),
+            Err(nix::errno::Errno::ENOSYS | nix::errno::Errno::EPERM) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    tempfile::tempfile()
+}
+
+#[cfg(feature = "serde")]
+pub(crate) fn prepare_background_worker(
+    cmd: &mut std::process::Command,
+    worker: crate::processes::WorkerLaunch,
+) {
+    // SAFETY: sysconf takes a numeric selector, without pointers.
+    let max_fd = i32::try_from(unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }).unwrap_or(i32::MAX);
+    // SAFETY: the child performs only fcntl, signal and signal-mask operations on
+    // private process state. All iteration is over immutable, preallocated data.
+    unsafe {
+        cmd.pre_exec(move || {
+            cloexec_inherited(max_fd)?;
+            let interrupt = if worker.monitored {
+                libc::SIG_DFL
+            } else {
+                libc::SIG_IGN
+            };
+            for (sig, disposition) in [
+                (libc::SIGINT, interrupt),
+                (libc::SIGQUIT, interrupt),
+                (libc::SIGTSTP, libc::SIG_DFL),
+                (libc::SIGTTIN, libc::SIG_DFL),
+                (libc::SIGTTOU, libc::SIG_DFL),
+            ] {
+                set_disposition(sig, disposition)?;
+            }
+            for &sig in &worker.ignored {
+                set_disposition(sig, libc::SIG_IGN)?;
+            }
+            let mut unblock = nix::sys::signal::SigSet::empty();
+            for signal in [
+                nix::sys::signal::Signal::SIGTSTP,
+                nix::sys::signal::Signal::SIGTTIN,
+                nix::sys::signal::Signal::SIGTTOU,
+            ] {
+                unblock.add(signal);
+            }
+            nix::sys::signal::pthread_sigmask(
+                nix::sys::signal::SigmaskHow::SIG_UNBLOCK,
+                Some(&unblock),
+                None,
+            )?;
+            Ok(())
+        });
+    }
+}
+
+#[cfg(feature = "serde")]
+fn set_disposition(signal: i32, disposition: libc::sighandler_t) -> std::io::Result<()> {
+    // SAFETY: disposition is one of SIG_DFL or SIG_IGN.
+    if unsafe { libc::signal(signal, disposition) } == libc::SIG_ERR {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+fn cloexec_inherited(max_fd: i32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: only changes descriptor flags in the child. Explicit mappings run afterwards.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    for fd in 3..max_fd {
+        // SAFETY: F_SETFD takes an integer and EBADF just denotes a hole.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EBADF) {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}

@@ -83,7 +83,7 @@ async fn cancelled_trap_handler_is_left() -> Result<()> {
         TrapSignal::Debug,
         format!("/bin/false; {BLOCK}"),
         brush_core::SourceInfo::default(),
-    );
+    )?;
     shell.set_last_exit_status(7);
 
     run_and_cancel(&mut shell, "true").await;

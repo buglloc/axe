@@ -3,6 +3,57 @@
 use crate::{ExecutionParameters, ExecutionResult, ProcessGroupPolicy, error, traps::TrapSignal};
 
 impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
+    /// Runs coalesced worker signal actions outside the signal handler, in this
+    /// shell's execution context. Blocking builtins use the same checkpoint.
+    #[cfg(unix)]
+    pub async fn dispatch_pending_signals(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        Ok(self.dispatch_pending_signals_with_number(params).await?.0)
+    }
+
+    /// Also returns the signal number from the same observation as the action:
+    /// POSIX `read` reports 128 + that number even if the trap returned normally.
+    #[cfg(unix)]
+    pub async fn dispatch_pending_signals_with_number(
+        &mut self,
+        params: &ExecutionParameters,
+    ) -> Result<(Option<ExecutionResult>, Option<u8>), error::Error> {
+        if self.traps.process_signal_fd().is_none() {
+            return Ok((None, None));
+        }
+        let mut pending = crate::sys::signal::take_pending();
+        let mut first = None;
+        loop {
+            pending |= std::mem::take(&mut self.traps.deferred);
+            let mut deferred = 0;
+            while pending != 0 {
+                let number = pending.trailing_zeros() as u8;
+                let bit = 1u64 << number;
+                pending &= !bit;
+                let signal = TrapSignal::try_from(i32::from(number))?;
+                if self.call_stack().is_trap_signal_active(signal) {
+                    deferred |= bit;
+                    continue;
+                }
+                first.get_or_insert(number);
+                let result = self.invoke_trap_handler(signal, params).await?;
+                if !result.is_normal_flow() {
+                    self.traps.deferred |= deferred | pending;
+                    return Ok((Some(result), first));
+                }
+            }
+            // A nested checkpoint may have deferred another delivery of the
+            // signal whose handler we just left. Don't wake a read inside that
+            // handler for a signal it cannot run until it returns.
+            pending = std::mem::replace(&mut self.traps.deferred, deferred);
+            if pending & !deferred == 0 {
+                return Ok((None, first));
+            }
+        }
+    }
+
     /// Runs any exit steps for the shell.
     ///
     /// Runs the `EXIT` trap, then handles job hangup for an interactive login shell.

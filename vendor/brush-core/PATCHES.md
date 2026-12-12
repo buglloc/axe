@@ -14,15 +14,12 @@ source at that revision.
 - Process-global child SIGPIPE policy (`sys::sigpipe`). Upstream's launcher
   leaves std's unconditional `SIG_DFL` reset in the child; AXE restores
   `SIG_IGN` for shells that inherited an ignored disposition.
-- Deterministic `$!`: an asynchronous list waits until its first pipeline has
-  spawned and records that process ID on the job (`JobManager` last
-  background PID/job ID, `Job::with_representative_pid`). A list without an
-  operating-system process exposes `%N`. Upstream reads the current job's
-  representative PID, which is always empty for the internal task that
-  runs an asynchronous list.
-- A PID-backed background pipeline reports its process group to the parent
-  job. The parent observes stops; the pipeline worker retains the processes
-  until exit, including across `bg` and `fg`.
+- On Unix, AXE runs asynchronous shell code in a child copy of the executable.
+  The worker inherits the parsed command, shell state and effective descriptors;
+  `$!` is a native PID and `%N` remains a job reference. Signal traps installed
+  by the worker run in its own execution context.
+- The parent owns background pipeline job control, including terminal handoff
+  for `fg` and the status of the last stage for `wait`.
 - Job detachment updates current and previous job selection. Interactive
   login shells honor `huponexit` without sending SIGHUP to jobs marked by
   `disown -h`.
@@ -50,6 +47,6 @@ No upstream issue or PR is recorded.
 AXE consumer regressions are in `crates/axe/tests/smoke.rs`
 (`unresolved_current_identity_uses_numeric_fallbacks`,
 `shell_tracks_bundled_background_process_lifecycle`,
-`shell_exposes_internal_background_jobs_as_waitable_job_specs`,
+`shell_exposes_compound_background_jobs_as_waitable_process_ids`,
 `unlinked_binary_launches_embedded_shell`) and
 `crates/axe/tests/sigpipe_compat.rs`.

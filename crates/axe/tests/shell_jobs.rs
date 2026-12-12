@@ -229,12 +229,86 @@ fn redirected_background_pipeline_reports_pid_for_external_kill() {
 }
 
 #[test]
+fn background_function_uses_a_real_child_pid_and_inherits_shell_state() {
+    let output = run_shell(
+        "background-function-pid",
+        r#"
+        private_value=not-exported
+        exec 9>function.out
+        worker() {
+            trap 'exit 42' TERM
+            printf '%s|%s|%s\n' "$$" "$BASHPID" "$private_value" >&9
+            printf 'ready\n' >ready
+            while :; do read -r ignored <hold; done
+        }
+
+        parent=$$
+        mkfifo ready hold || exit
+        worker &
+        pid=$!
+        read -r signal <ready
+        IFS='|' read -r child_shell child_bash private <function.out
+        test "$pid" = "$child_bash" || exit 99
+        test "$parent" = "$child_shell" || exit 98
+        test "$private" = "$private_value" || exit 97
+        /bin/sh -c 'kill -TERM "$1"' sh "$pid" || exit
+        wait "$pid"
+        status=$?
+        /bin/sh -c 'kill -0 "$1"' sh "$pid" 2>/dev/null
+        dead=$?
+        printf 'pid=%s status=%s dead=%s\n' "$pid" "$status" "$dead"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let line = String::from_utf8_lossy(&output.stdout);
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 3, "{output:?}");
+    assert!(
+        fields[0]
+            .strip_prefix("pid=")
+            .unwrap()
+            .parse::<u32>()
+            .is_ok()
+    );
+    assert_eq!(&fields[1..], ["status=42", "dead=1"]);
+}
+
+#[test]
+fn background_compound_uses_a_signalable_process_pid() {
+    let output = run_shell(
+        "background-compound-pid",
+        r#"
+        mkfifo ready hold || exit
+        parent=$$
+        (
+            printf '%s|%s\n' "$$" "$BASHPID" >compound.out
+            printf 'ready\n' >ready
+            read -r ignored <hold
+        ) >compound.stdout &
+        pid=$!
+        read -r signal <ready
+        IFS='|' read -r child_shell child_bash <compound.out
+        test "$pid" = "$child_bash" || exit 99
+        test "$parent" = "$child_shell" || exit 98
+        /bin/sh -c 'kill -TERM "$1"' sh "$pid" || exit
+        wait "$pid"
+        printf 'wait=%s\n' "$?"
+        "#,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(output.stdout, b"wait=143\n");
+}
+
+#[test]
 fn coprocess_pid_is_the_waitable_background_identifier() {
     let output = run_shell(
         "coproc-wait-status",
         r#"
-        coproc WORK { exit 7; }
-        test -n "$WORK_PID" && test "$WORK_PID" = "$!" || exit 99
+        coproc WORK { printf '%s\n' "$BASHPID"; exit 7; }
+        read -r actual <&"${WORK[0]}" || exit 98
+        test "$WORK_PID" = "$actual" && test "$WORK_PID" = "$!" || exit 99
         wait "$WORK_PID"
         printf '%s\n' "$?"
         "#,

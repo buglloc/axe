@@ -72,6 +72,7 @@ basic = ["brush-interactive/basic"]
 minimal = ["brush-interactive/minimal"]
 reedline = ["brush-interactive/reedline"]
 vt = ["brush-interactive/vt"]
+axe-background-worker = ["brush-core/serde"]
 experimental = [
     "experimental-builtins",
     "experimental-bundled-coreutils",

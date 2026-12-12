@@ -98,6 +98,25 @@ impl ShellEnvironment {
         self.path_revision
     }
 
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn restore_dynamic_values(&mut self, baseline: &Self) -> std::io::Result<()> {
+        for (_, vars) in &mut self.scopes {
+            for (name, var) in &mut vars.variables {
+                if matches!(var.value(), ShellValue::Dynamic { .. }) {
+                    let value = baseline.get(name).map(|(_, template)| template.value());
+                    let Some(value @ ShellValue::Dynamic { .. }) = value else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("no worker callback for dynamic variable {name}"),
+                        ));
+                    };
+                    var.restore_dynamic_value(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns how many scopes deep the environment is.
     pub(crate) const fn scope_depth(&self) -> usize {
         self.scopes.len()

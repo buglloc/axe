@@ -303,12 +303,13 @@ For portable agent automation:
 - use bounded output and bounded waits;
 - never assume unavailable administration or networking commands exist on the host.
 
-After `COMMAND &`, inspect `$!` as an opaque background reference. A decimal
-value is a real child PID; `%N` is a shell job spec, not a PID. Pass either to
-`wait`. The Brush `kill` builtin accepts both forms, but external PID-oriented
-commands do not understand `%N`. For `errexit`, first-wait status handling, and
-the validated non-interactive parsing/expansion baseline, read
-[`references/shell-compatibility.md`](references/shell-compatibility.md).
+On Unix, asynchronous functions, builtins, compound commands, and pipelines
+have a real child PID in `$!`; use `wait "$!"` to collect and reap it. The
+child inherits non-exported variables and open file descriptors. Within it,
+`$$` remains the parent shell PID and `BASHPID` is the child's PID. Use `%1`
+to select a job in shell builtins, or `$!` to address the process from another
+program. For signal handling, `errexit`, and first-wait status handling,
+read [`references/shell-compatibility.md`](references/shell-compatibility.md).
 
 ## Failure handling
 

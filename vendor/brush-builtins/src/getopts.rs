@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io::Write};
 
-use brush_core::{ExecutionResult, builtins, env, variables};
+use brush_core::{ExecutionResult, builtins, builtins::GetOptsState, env, variables};
 
 /// Parse command options.
 #[derive(winnow_args::Args)]
@@ -19,15 +19,6 @@ pub(crate) struct GetOptsCommand {
     args: Vec<String>,
 }
 
-/// Where `getopts` is in the arguments, between invocations; kept in the
-/// shell, so it follows subshell rules as `OPTIND` does.
-#[derive(Clone, Debug, Default)]
-struct GetOptsState {
-    /// How far into the current argument's bundled options it is, if partway.
-    next_char_index: Option<usize>,
-    /// The `OPTIND` it last set, to notice the script resetting it.
-    last_optind: Option<i32>,
-}
 const DEFAULT_NEXT_CHAR_INDEX: usize = 1;
 
 /// The result of processing one option from the argument list.

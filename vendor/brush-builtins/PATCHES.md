@@ -42,6 +42,6 @@ is recorded.
 
 AXE consumer regressions are in `crates/axe/tests/smoke.rs`
 (`shell_tracks_bundled_background_process_lifecycle`,
-`shell_exposes_internal_background_jobs_as_waitable_job_specs`).
+`shell_exposes_compound_background_jobs_as_waitable_process_ids`).
 Stateful builtin regressions are in `crates/axe/tests/shell_stateful_builtins.rs`.
 Job detachment regressions are in `crates/axe/tests/shell_disown.rs`.

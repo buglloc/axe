@@ -1555,8 +1555,8 @@ fn shell_tracks_bundled_background_process_lifecycle() {
 }
 
 #[test]
-fn shell_exposes_internal_background_jobs_as_waitable_job_specs() {
-    let scratch = Scratch::new("internal-background-job");
+fn shell_exposes_compound_background_jobs_as_waitable_process_ids() {
+    let scratch = Scratch::new("background-process-id");
     let output = Command::new(env!("CARGO_BIN_EXE_axe"))
         .current_dir(scratch.path())
         .env_clear()
@@ -1569,14 +1569,21 @@ fn shell_exposes_internal_background_jobs_as_waitable_job_specs() {
             "(exit 7) & ref=$!; printf 'ref=%s\\n' \"$ref\"; wait \"$ref\"; printf 'wait=%s\\n' \"$?\"",
         ])
         .output()
-        .expect("run internal background job scenario");
+        .expect("run background compound scenario");
 
     assert!(
         output.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"ref=%1\nwait=7\n");
+    let stdout = String::from_utf8(output.stdout).expect("background process output is UTF-8");
+    let mut lines = stdout.lines();
+    let pid = lines
+        .next()
+        .and_then(|line| line.strip_prefix("ref="))
+        .expect("background PID output");
+    assert!(pid.parse::<u32>().is_ok(), "invalid background PID: {pid}");
+    assert_eq!(lines.collect::<Vec<_>>(), ["wait=7"]);
 }
 
 #[test]

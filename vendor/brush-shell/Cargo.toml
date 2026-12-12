@@ -41,6 +41,7 @@ repository = "https://github.com/reubeno/brush"
 pkg-url = "{ repo }/releases/download/{ name }-v{ version }/brush-{ target }{ archive-suffix }"
 
 [features]
+axe-background-worker = ["brush-core/serde"]
 basic = ["brush-interactive/basic"]
 default = [
     "basic",

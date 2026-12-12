@@ -90,49 +90,77 @@ pub fn poll_for_input(file: &OpenFile, timeout: Duration) -> std::io::Result<boo
         Some(Instant::now() + timeout)
     };
 
-    poll_fd_for_input(fd, deadline)
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    Ok(poll_until_ready(&mut fds, deadline)? && input_ready(&fds[0]))
 }
 
-/// Polls a file descriptor for input readability with a deadline.
-///
-/// Returns `Ok(true)` if data is available, `Ok(false)` if deadline passed.
-///
-/// # Arguments
-///
-/// * `fd` - File descriptor to poll
-/// * `deadline` - Optional deadline; `None` indicates no deadline.
-fn poll_fd_for_input(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> std::io::Result<bool> {
-    let mut poll_fds = [PollFd::new(fd, PollFlags::POLLIN)];
-    let mut first_iteration = true;
+/// An event that can wake a worker's input read.
+pub enum InputPoll {
+    /// Input is ready to read or has no native descriptor.
+    Ready,
+    /// The worker's signal pipe is readable.
+    Signal,
+    /// No input was ready before the deadline.
+    TimedOut,
+}
 
+/// Polls for input and gives pending signals priority over consuming more bytes.
+pub fn poll_for_input_or_signal(
+    input: Option<BorrowedFd<'_>>,
+    signal: BorrowedFd<'_>,
+    deadline: Option<Instant>,
+) -> std::io::Result<InputPoll> {
+    let signal = PollFd::new(signal, PollFlags::POLLIN);
+    let Some(input) = input else {
+        let mut fds = [signal];
+        // A stream without a descriptor must be read directly.
+        return Ok(if poll_until_ready(&mut fds, Some(Instant::now()))? {
+            InputPoll::Signal
+        } else {
+            InputPoll::Ready
+        });
+    };
+
+    let mut fds = [signal, PollFd::new(input, PollFlags::POLLIN)];
+    if !poll_until_ready(&mut fds, deadline)? {
+        return Ok(InputPoll::TimedOut);
+    }
+    if input_ready(&fds[0]) {
+        return Ok(InputPoll::Signal);
+    }
+    if input_ready(&fds[1]) {
+        return Ok(InputPoll::Ready);
+    }
+    Err(std::io::Error::from_raw_os_error(
+        nix::errno::Errno::EBADF as i32,
+    ))
+}
+
+fn input_ready(fd: &PollFd<'_>) -> bool {
+    // On hangup/error, read to get the corresponding EOF/error.
+    fd.revents().is_some_and(|events| {
+        events.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+    })
+}
+
+fn poll_until_ready(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> std::io::Result<bool> {
     loop {
         // Calculate remaining time on each iteration to handle EINTR correctly.
         let timeout_ms = match deadline {
             Some(d) => {
                 let remaining = d.saturating_duration_since(Instant::now());
-                // On first iteration, always do at least one poll even with zero timeout.
-                // This allows `-t 0` to check if input is immediately available.
-                if remaining.is_zero() && !first_iteration {
-                    return Ok(false); // Deadline passed after initial poll.
-                }
-                i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX)
+                // poll accepts integral milliseconds; don't expire a deadline early.
+                let rounded_ms = remaining.as_nanos().div_ceil(1_000_000);
+                i32::try_from(rounded_ms).unwrap_or(i32::MAX)
             }
             None => -1, // Block indefinitely.
         };
-        first_iteration = false;
         let poll_timeout = PollTimeout::try_from(timeout_ms).unwrap_or(PollTimeout::MAX);
 
-        match poll(&mut poll_fds, poll_timeout) {
-            Ok(0) => return Ok(false), // Timeout
-            Ok(_) => {
-                let revents = poll_fds[0].revents().unwrap_or(PollFlags::empty());
-                // POLLIN means data available. POLLHUP/POLLERR without POLLIN means
-                // EOF/error - return true so caller reads and gets the proper result.
-                return Ok(
-                    revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
-                );
-            }
-            Err(nix::errno::Errno::EINTR) => (), // Retry on signal with recalculated timeout.
+        match poll(fds, poll_timeout) {
+            Ok(0) if deadline.is_some_and(|d| Instant::now() >= d) => return Ok(false),
+            Ok(0) | Err(nix::errno::Errno::EINTR) => (),
+            Ok(_) => return Ok(true),
             Err(e) => return Err(std::io::Error::from_raw_os_error(e as i32)),
         }
     }

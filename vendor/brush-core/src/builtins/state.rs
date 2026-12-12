@@ -41,6 +41,16 @@ impl Clone for Box<dyn AnyState> {
     }
 }
 
+/// Cursor for `getopts` between calls, carried with the shell's `OPTIND`.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct GetOptsState {
+    /// The position within a bundled set of options, when partway through.
+    pub next_char_index: Option<usize>,
+    /// The last `OPTIND` set by `getopts`, used to detect changes by the caller.
+    pub last_optind: Option<i32>,
+}
+
 /// Every builtin's state, keyed by the state's type alone: the type is the
 /// state's identity, whatever name the builtin that uses it was invoked under.
 /// So one type registered under several names (`declare` and `typeset`) keeps

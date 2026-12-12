@@ -22,6 +22,7 @@ mod state;
 pub use args::{Invocation, ParseArgs, UsageError};
 pub use registry::Registry;
 pub(crate) use state::BuiltinStates;
+pub use state::GetOptsState;
 
 /// Type of help content, typically associated with a built-in command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -18,6 +18,10 @@ use std::{path::Path, sync::Arc};
 use tokio::sync::Mutex;
 use winnow_args::Args as _;
 
+#[cfg(all(unix, feature = "axe-background-worker"))]
+#[doc(hidden)]
+pub use brush_core::native_worker;
+
 static TRACE_EVENT_CONFIG: LazyLock<Arc<tokio::sync::Mutex<Option<events::TraceEventConfig>>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(None)));
 
@@ -260,6 +264,40 @@ pub fn run_with_default_args(default_prompt: Option<&str>, default_args: &[&str]
     };
 
     std::process::exit(i32::from(exit_code));
+}
+
+#[cfg(all(unix, feature = "axe-background-worker"))]
+#[doc(hidden)]
+pub fn run_background_worker(
+    payload: std::fs::File,
+    files: brush_core::openfiles::OpenFiles,
+) -> Result<u8, brush_interactive::ShellError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async move {
+        *TRACE_EVENT_CONFIG.lock().await = Some(events::TraceEventConfig::init(&[], &[]));
+        let args = CommandLineArgs {
+            command: Some(String::new()),
+            do_not_inherit_env: true,
+            ..CommandLineArgs::default_values()
+        };
+        let mut shell = instantiate_shell(&args, &[]).await?;
+        *shell.open_files_mut() = files;
+        match shell
+            .run_background_state(std::io::BufReader::new(payload))
+            .await
+        {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                let mut stderr = shell.stderr();
+                let _ = shell.display_error(&mut stderr, &error);
+                Ok(1)
+            }
+        }
+    });
+    runtime.shutdown_background();
+    result
 }
 
 /// Installs a panic handler that restores the terminal before writing the

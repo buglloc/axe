@@ -77,6 +77,11 @@ impl ShellVariable {
         &self.value
     }
 
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn restore_dynamic_value(&mut self, value: &ShellValue) {
+        self.value = value.clone();
+    }
+
     /// Returns whether or not the variable is exported to child processes.
     pub const fn is_exported(&self) -> bool {
         self.exported

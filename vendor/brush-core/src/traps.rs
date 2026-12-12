@@ -173,14 +173,61 @@ pub struct TrapHandler {
 }
 
 /// Configuration for trap handlers in the shell.
-#[derive(Clone, Default)]
+#[derive(Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TrapHandlerConfig {
     /// Registered handlers for traps; maps signal type to command.
     handlers: HashMap<TrapSignal, TrapHandler>,
+    #[cfg(unix)]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    process: Option<sys::signal::ProcessTraps>,
+    #[cfg(unix)]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) deferred: u64,
+}
+
+impl Clone for TrapHandlerConfig {
+    fn clone(&self) -> Self {
+        Self {
+            handlers: self.handlers.clone(),
+            // An in-process shell clone does not own the process's dispositions.
+            #[cfg(unix)]
+            process: None,
+            #[cfg(unix)]
+            deferred: 0,
+        }
+    }
 }
 
 impl TrapHandlerConfig {
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn enable_process_signals(&mut self) -> std::io::Result<()> {
+        let mut process = sys::signal::ProcessTraps::default();
+        for (&signal, handler) in &self.handlers {
+            if let TrapSignal::Signal(signal) = signal {
+                process.set(signal, Some(&handler.command))?;
+            }
+        }
+        self.process = Some(process);
+        Ok(())
+    }
+
+    /// Descriptor that wakes a blocking builtin when this worker has a caught signal.
+    #[cfg(unix)]
+    pub fn process_signal_fd(&self) -> Option<std::os::fd::BorrowedFd<'static>> {
+        self.process
+            .as_ref()
+            .and_then(sys::signal::ProcessTraps::reader)
+    }
+
+    /// First pending signal, without consuming it or running its action.
+    #[cfg(unix)]
+    pub fn pending_signal_number(&self) -> Option<u8> {
+        self.process
+            .as_ref()
+            .and_then(|_| sys::signal::pending_number())
+    }
+
     /// Iterates over the registered handlers for trap signals.
     pub fn iter_handlers(&self) -> impl Iterator<Item = (TrapSignal, &TrapHandler)> {
         self.handlers
@@ -214,7 +261,11 @@ impl TrapHandlerConfig {
         signal_type: TrapSignal,
         command: String,
         source_info: crate::SourceInfo,
-    ) {
+    ) -> Result<(), error::Error> {
+        #[cfg(unix)]
+        if let (Some(process), TrapSignal::Signal(signal)) = (&mut self.process, signal_type) {
+            process.set(signal, Some(&command))?;
+        }
         let _ = self.handlers.insert(
             signal_type,
             TrapHandler {
@@ -222,6 +273,7 @@ impl TrapHandlerConfig {
                 source_info,
             },
         );
+        Ok(())
     }
 
     /// Removes handlers for a trap signal.
@@ -229,7 +281,12 @@ impl TrapHandlerConfig {
     /// # Arguments
     ///
     /// * `signal_type` - The type of signal to remove handlers for.
-    pub fn remove_handlers(&mut self, signal_type: TrapSignal) {
+    pub fn remove_handlers(&mut self, signal_type: TrapSignal) -> Result<(), error::Error> {
+        #[cfg(unix)]
+        if let (Some(process), TrapSignal::Signal(signal)) = (&mut self.process, signal_type) {
+            process.set(signal, None)?;
+        }
         self.handlers.remove(&signal_type);
+        Ok(())
     }
 }

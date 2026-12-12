@@ -10,6 +10,7 @@ pub mod input;
 pub(crate) use crate::sys::os_pipes as pipes;
 pub(crate) mod network;
 pub mod poll;
+pub(crate) mod process_traps;
 use crate::error;
 pub use crate::sys::tokio_process as process;
 mod redirect;

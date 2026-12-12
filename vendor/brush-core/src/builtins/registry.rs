@@ -66,6 +66,23 @@ impl<SE: extensions::ShellExtensions> Registry<SE> {
             .or_insert(registration);
     }
 
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn enabled_states(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.registrations
+            .iter()
+            .map(|(name, registration)| (name.as_str(), registration.is_enabled()))
+    }
+
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn restore_enabled_states(&mut self, states: &HashMap<String, bool>) {
+        self.registrations.retain(|name, registration| {
+            states.get(name).is_some_and(|&enabled| {
+                registration.set_enabled(enabled);
+                true
+            })
+        });
+    }
+
     /// Returns the registered builtins with their names, enabled or not, in
     /// order of name (by byte value, so `.`, `:` and `[` come before letters).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Registration<SE>)> {

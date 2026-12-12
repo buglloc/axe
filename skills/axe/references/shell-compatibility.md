@@ -11,38 +11,25 @@ runtime, not GNU Bash.
 
 ## Background references
 
-Treat `$!` as an opaque reference:
+For Unix asynchronous shell commands, `$!` is the PID of a real child process,
+including functions, builtins, compound commands, and pipelines. The child
+inherits non-exported shell variables and open file descriptors. Within the
+child, `$$` remains the parent shell PID and `BASHPID` is the child shell PID.
+Use `wait "$!"` to collect the child status and reap it. A trapped signal can
+run the child's trap and determine its exit status.
 
-- a decimal value is the PID of a real direct child;
-- `%N` is a Brush job spec used when an asynchronous list has no safe OS PID;
-- `wait "$ref"` accepts both forms;
-- the Brush `kill` builtin accepts a decimal PID or `%N`, including numeric
-  signal options such as `-0` and `-9`;
-- never pass `%N` to `ps`, a directly dispatched or host `kill`, or another
-  PID-only interface;
-- an in-process `%N` job ends with its AXE shell, while an external child may
-  outlive the shell.
-
-Capture the first wait result. Completed jobs can remain visible as `Done`, and
-a repeated `wait` on `%N` may not preserve the original failure status.
-
-When `errexit` is active, disable it before launching the background job and
-leave it disabled through the first wait. An in-process job inherits `errexit`;
-if it fails, the parent AXE shell can exit before reaching a guarded `wait`.
-Wrapping only `wait` in `if` is therefore insufficient:
+`%1`, `%+`, and `%-` select jobs in shell builtins. For `coproc NAME`,
+`NAME_PID` and `$!` identify the same process. Capture the first wait result
+if the status matters. Under `errexit`, guard the `wait`, not the launch:
 
 ```sh
-set +e
 COMMAND &
-ref=$!
-wait "$ref"
-status=$?
-set -e
+pid=$!
+if wait "$pid"; then status=0; else status=$?; fi
 ```
 
-Perform explicit cleanup after capturing `status`. To wait for one of several
-jobs, use `wait -n -p finished` (optionally followed by job references). It
-returns the job's exit status and sets `finished` to its PID or `%N`; if no job
+To wait for one of several jobs, use `wait -n -p finished` (optionally followed
+by job references). It returns the job's exit status and sets `finished` to its PID; if no job
 is eligible it returns 127 and leaves `finished` unset. Use plain `jobs` for
 the job listing; `jobs -l` is not implemented.
 

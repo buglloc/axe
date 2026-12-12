@@ -45,6 +45,8 @@ mod readline;
 mod resources;
 mod state;
 mod traps;
+#[cfg(all(unix, feature = "serde"))]
+mod worker;
 
 pub use builder::{CreateOptions, ShellBuilder, ShellBuilderState};
 pub use initscripts::{ProfileLoadBehavior, RcLoadBehavior};
@@ -115,6 +117,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
     /// The status of each of the commands in the last pipeline.
     last_pipeline_statuses: Vec<u8>,
+
+    // The value of $$ remains that of the original shell across re-exec.
+    #[cfg_attr(feature = "serde", serde(default))]
+    inherited_shell_pid: Option<u32>,
 
     /// Clone depth from the original ancestor shell.
     depth: usize,
@@ -189,6 +195,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
+            inherited_shell_pid: self.inherited_shell_pid,
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -423,6 +430,10 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 
     pub(crate) const fn last_exit_status_change_count(&self) -> usize {
         self.last_exit_status_change_count
+    }
+
+    pub(crate) fn shell_pid(&self) -> u32 {
+        self.inherited_shell_pid.unwrap_or_else(std::process::id)
     }
 
     pub(crate) const fn command_number(&self) -> usize {

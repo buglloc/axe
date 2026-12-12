@@ -44,6 +44,7 @@ serde = [
     "brush-parser/serde",
     "rpds/serde",
     "jiff/serde",
+    "dep:ciborium",
 ]
 
 [lib]
@@ -185,6 +186,10 @@ features = [
     "sync",
 ]
 
+[target."cfg(unix)".dependencies.ciborium]
+version = "0.2.2"
+optional = true
+
 [target."cfg(unix)".dependencies.command-fds]
 version = "0.3.2"
 
@@ -207,6 +212,9 @@ features = [
 
 [target."cfg(unix)".dependencies.rlimit]
 version = "0.11.0"
+
+[target."cfg(unix)".dependencies.signal-hook-registry]
+version = "1.4"
 
 [target."cfg(unix)".dependencies.terminal_size]
 version = "0.4.4"

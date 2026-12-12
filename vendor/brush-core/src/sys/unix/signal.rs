@@ -2,6 +2,8 @@
 
 use crate::{error, sys, traps};
 
+pub use super::process_traps::wait_for_trap;
+pub(crate) use super::process_traps::{ProcessTraps, pending_number, take_pending};
 pub(crate) use nix::sys::signal::Signal;
 
 pub(crate) fn continue_process(pid: sys::process::ProcessId) -> Result<(), error::Error> {

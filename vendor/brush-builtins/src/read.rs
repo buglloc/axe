@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use brush_core::{ErrorKind, ExecutionContext, builtins, env, error, expansion, variables};
 
 use brush_core::sys::poll::InputReadiness;
+#[cfg(unix)]
+use brush_core::sys::poll::{InputPoll, poll_for_input_or_signal};
 use std::io::{Read, Write};
 use utf8_chars::BufReadCharsExt;
 
@@ -134,10 +136,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
             );
         }
 
-        let (line, result) = match self
-            .read_line(input_stream, context.stderr(), timeout)
-            .await?
-        {
+        let (line, result) = match self.read_line(input_stream, &mut context, timeout).await? {
+            #[cfg(unix)]
+            ReadResult::Unassigned(result) => return Ok(result),
             ReadResult::Line(line) => (line, brush_core::ExecutionResult::success()),
             ReadResult::Eof(line) => (line, brush_core::ExecutionResult::general_error()),
             ReadResult::Interrupted => (
@@ -326,6 +327,8 @@ enum ReadResult {
     Eof(ReadLine),
     Interrupted,
     TimedOut(ReadLine),
+    #[cfg(unix)]
+    Unassigned(brush_core::ExecutionResult),
 }
 
 struct InputReader {
@@ -355,6 +358,9 @@ enum InputEvent {
     CtrlC,
     /// Ctrl+D was pressed.
     CtrlD,
+    /// The current worker's signal pipe is readable.
+    #[cfg(unix)]
+    Signal,
     /// No input is available yet, but more may come (e.g., an empty in-memory pipe on
     /// wasm whose writer, another task, hasn't finished).
     WouldBlock,
@@ -366,16 +372,25 @@ impl InputReader {
         input: brush_core::openfiles::OpenFile,
         timeout: Option<Duration>,
         term_mode: Option<brush_core::terminal::AutoModeGuard>,
+        #[cfg(unix)] signal_fd: Option<std::os::fd::BorrowedFd<'static>>,
     ) -> Self {
+        #[cfg(unix)]
+        let should_poll = timeout.is_some() || signal_fd.is_some();
+        #[cfg(not(unix))]
+        let should_poll = timeout.is_some();
         Self {
             input: std::io::BufReader::with_capacity(
                 1,
                 PolledInput {
-                    nonblocking: timeout.is_some() && brush_core::sys::poll::is_nonblocking(&input),
+                    nonblocking: should_poll && brush_core::sys::poll::is_nonblocking(&input),
                     input,
                     // A deadline too far off to represent is no deadline at all.
                     deadline: timeout.and_then(|t| Instant::now().checked_add(t)),
                     unread: VecDeque::new(),
+                    #[cfg(unix)]
+                    signal_fd,
+                    #[cfg(unix)]
+                    signal_pending: false,
                 },
             ),
             pending: VecDeque::new(),
@@ -395,9 +410,13 @@ impl InputReader {
                 Ok(Some(ch)) => break ch,
                 Ok(None) => return Ok(InputEvent::Eof),
                 Err(e) if e.as_io_error().kind() == std::io::ErrorKind::WouldBlock => {
-                    // Nothing more to read yet, but more may come: give back the start of
-                    // any sequence it consumed, to decode once the rest arrives.
-                    self.input.get_mut().unread.extend(e.as_bytes());
+                    // Retry an incomplete UTF-8 sequence verbatim once its tail arrives.
+                    let input = self.input.get_mut();
+                    input.unread.extend(e.as_bytes());
+                    #[cfg(unix)]
+                    if std::mem::take(&mut input.signal_pending) {
+                        return Ok(InputEvent::Signal);
+                    }
                     return Ok(InputEvent::WouldBlock);
                 }
                 Err(e) => {
@@ -424,6 +443,27 @@ impl InputReader {
             _ => InputEvent::Char(ch),
         })
     }
+
+    async fn wait_input(&mut self) -> Result<Option<InputEvent>, brush_core::Error> {
+        let input = self.input.get_ref();
+        let ready = self.readiness.wait(&input.input, input.deadline);
+        #[cfg(unix)]
+        let ready = if let Some(fd) = input.signal_fd {
+            tokio::select! {
+                biased;
+                signal = brush_core::sys::signal::wait_for_trap(fd) => {
+                    signal?;
+                    return Ok(Some(InputEvent::Signal));
+                }
+                ready = ready => ready?,
+            }
+        } else {
+            ready.await?
+        };
+        #[cfg(not(unix))]
+        let ready = ready.await?;
+        Ok((!ready).then_some(InputEvent::Timeout))
+    }
 }
 
 /// Reads the input file one byte at a time, enforcing the deadline on every byte.
@@ -440,12 +480,20 @@ struct PolledInput {
     nonblocking: bool,
     /// Bytes given back after a read that would have blocked, to read again first.
     unread: VecDeque<u8>,
+    #[cfg(unix)]
+    signal_fd: Option<std::os::fd::BorrowedFd<'static>>,
+    #[cfg(unix)]
+    signal_pending: bool,
 }
 
 impl Read for PolledInput {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if !self.unread.is_empty() {
             return self.unread.read(buf);
+        }
+        #[cfg(unix)]
+        if let Some(signal_fd) = self.signal_fd {
+            return self.read_with_signals(buf, signal_fd);
         }
         if let Some(deadline) = self.deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -457,6 +505,46 @@ impl Read for PolledInput {
             }
         }
         self.input.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl PolledInput {
+    fn read_with_signals(
+        &mut self,
+        buf: &mut [u8],
+        signal_fd: std::os::fd::BorrowedFd<'_>,
+    ) -> std::io::Result<usize> {
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+
+        loop {
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(TimedOut.into());
+            }
+            let deadline = if self.nonblocking {
+                Some(Instant::now())
+            } else {
+                self.deadline
+            };
+            let fd = self.input.try_borrow_as_fd().ok();
+            match poll_for_input_or_signal(fd, signal_fd, deadline)? {
+                InputPoll::Ready => (),
+                InputPoll::Signal => {
+                    // Interrupted would be swallowed by the UTF-8 decoder.
+                    self.signal_pending = true;
+                    return Err(WouldBlock.into());
+                }
+                InputPoll::TimedOut if self.nonblocking => return Err(WouldBlock.into()),
+                InputPoll::TimedOut => return Err(TimedOut.into()),
+            }
+            match self.input.read(buf) {
+                Err(e) if e.kind() == Interrupted => (),
+                result => return result,
+            }
+        }
     }
 }
 
@@ -482,6 +570,7 @@ struct LineReaderConfig {
 async fn read_line_with_reader(
     reader: &mut InputReader,
     config: &LineReaderConfig,
+    #[cfg(unix)] mut context: Option<&mut ExecutionContext<'_, impl brush_core::ShellExtensions>>,
 ) -> Result<ReadResult, brush_core::Error> {
     let mut line = ReadLine::default();
     if config.char_limit == Some(0) {
@@ -493,14 +582,13 @@ async fn read_line_with_reader(
     let mut pending_backslash = false;
 
     loop {
-        let mut event = reader.read_event()?;
-        if matches!(event, InputEvent::WouldBlock) {
-            let input = reader.input.get_ref();
-            if reader.readiness.wait(&input.input, input.deadline).await? {
-                continue;
-            }
-            event = InputEvent::Timeout;
-        }
+        let event = match reader.read_event()? {
+            InputEvent::WouldBlock => match reader.wait_input().await? {
+                Some(event) => event,
+                None => continue,
+            },
+            event => event,
+        };
 
         match event {
             InputEvent::Eof => {
@@ -518,6 +606,28 @@ async fn read_line_with_reader(
 
             InputEvent::CtrlC => {
                 return Ok(ReadResult::Interrupted);
+            }
+
+            #[cfg(unix)]
+            InputEvent::Signal => {
+                let Some(context) = context.as_deref_mut() else {
+                    unreachable!("only a process worker can receive a signal event");
+                };
+                let posix = context.shell.options().posix_mode;
+                let (result, signal) = context
+                    .shell
+                    .dispatch_pending_signals_with_number(&context.params)
+                    .await?;
+                if let Some(result) = result {
+                    return Ok(ReadResult::Unassigned(result));
+                }
+                if posix && let Some(signal) = signal {
+                    // POSIX bash interrupts read without assigning the partially read value.
+                    return Ok(ReadResult::Unassigned(brush_core::ExecutionResult::new(
+                        128 + signal,
+                    )));
+                }
+                reader.input.get_mut().signal_fd = context.shell.traps().process_signal_fd();
             }
 
             InputEvent::WouldBlock => unreachable!("handled before processing the input event"),
@@ -587,7 +697,7 @@ impl ReadCommand {
     async fn read_line(
         &self,
         input_file: brush_core::openfiles::OpenFile,
-        mut stderr_file: impl std::io::Write,
+        context: &mut ExecutionContext<'_, impl brush_core::ShellExtensions>,
         timeout: Option<Duration>,
     ) -> Result<ReadResult, brush_core::Error> {
         let term_mode = self.setup_terminal_settings(&input_file)?;
@@ -595,6 +705,7 @@ impl ReadCommand {
         // Display prompt on stderr, but only if input is from a terminal (per bash behavior).
         if let Some(prompt) = &self.prompt {
             if input_file.is_terminal() {
+                let mut stderr_file = context.stderr();
                 write!(stderr_file, "{prompt}")?;
                 stderr_file.flush()?;
             }
@@ -618,7 +729,13 @@ impl ReadCommand {
             .or(self.return_after_n_chars);
 
         // Create the input reader.
-        let mut reader = InputReader::new(input_file, timeout, term_mode);
+        let mut reader = InputReader::new(
+            input_file,
+            timeout,
+            term_mode,
+            #[cfg(unix)]
+            context.shell.traps().process_signal_fd(),
+        );
 
         // Configure and perform the read.
         let config = LineReaderConfig {
@@ -627,7 +744,13 @@ impl ReadCommand {
             process_escapes: !self.raw_mode,
         };
 
-        read_line_with_reader(&mut reader, &config).await
+        read_line_with_reader(
+            &mut reader,
+            &config,
+            #[cfg(unix)]
+            Some(context),
+        )
+        .await
     }
 
     fn setup_terminal_settings(
@@ -682,7 +805,7 @@ mod tests {
         let (rx, mut tx) = std::io::pipe().unwrap();
         tx.write_all(b"\xc3").unwrap();
 
-        let mut reader = InputReader::new(rx.into(), Some(Duration::from_millis(100)), None);
+        let mut reader = InputReader::new(rx.into(), Some(Duration::from_millis(100)), None, None);
         let config = LineReaderConfig {
             delimiter: Some(DEFAULT_DELIMITER),
             char_limit: None,
@@ -691,7 +814,9 @@ mod tests {
 
         // Holding `tx` means the continuation byte never arrives, so the deadline has to
         // be enforced on it and not just on the byte that started the sequence.
-        let result = read_line_with_reader(&mut reader, &config).await.unwrap();
+        let result = read_line_with_reader(&mut reader, &config, None::<&mut ExecutionContext<'_>>)
+            .await
+            .unwrap();
         drop(tx);
 
         assert!(matches!(result, ReadResult::TimedOut(line) if line.text == "\u{c3}"));
@@ -711,14 +836,27 @@ mod tests {
             None,
             Some(b"\xa9d\nrest".as_slice()),
         ]);
-        let mut reader = InputReader::new(file, None, None);
+        let mut reader = InputReader::new(
+            file,
+            None,
+            None,
+            #[cfg(unix)]
+            None,
+        );
         let config = LineReaderConfig {
             delimiter: Some(DEFAULT_DELIMITER),
             char_limit: None,
             process_escapes: false,
         };
 
-        let result = read_line_with_reader(&mut reader, &config).await.unwrap();
+        let result = read_line_with_reader(
+            &mut reader,
+            &config,
+            #[cfg(unix)]
+            None::<&mut ExecutionContext<'_>>,
+        )
+        .await
+        .unwrap();
         assert!(matches!(result, ReadResult::Line(line) if line.text == "abc\u{e9}d"));
     }
 }

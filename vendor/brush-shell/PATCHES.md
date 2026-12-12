@@ -19,6 +19,8 @@ source at that revision.
 - `entry::run_with_default_args` prepends host startup options independently
   of script operands. Shell mode rejects non-UTF-8 arguments with status 2;
   applet dispatch receives the original OS strings.
+- Native Unix background workers restore the parent shell's state and descriptors
+  without loading startup files, starting the interactive editor or writing history.
 - A named script that cannot be opened reports the I/O error and exits 127
   for a missing file, 126 for other open failures.
 - Tokio runtime per input backend: Minimal and Vt use a current-thread runtime

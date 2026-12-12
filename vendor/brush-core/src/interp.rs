@@ -3,6 +3,7 @@ use itertools::Itertools;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{Seek as _, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -50,11 +51,22 @@ pub struct ExecutionParameters {
     /// suppressed in this execution context. Defaults to `false`.
     pub suppress_errexit: bool,
     pub(crate) background: bool,
+    pub(crate) worker_tail_exec: bool,
+    native_worker: bool,
     /// One-shot notification used to publish an asynchronously spawned process ID.
     background_pid_sender: Option<LaunchReporter>,
 }
 
 impl ExecutionParameters {
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) fn prepare_worker_command(&mut self, list: &ast::AndOrList) {
+        self.native_worker = true;
+        self.worker_tail_exec = list.additional.is_empty()
+            && list.first.timed.is_none()
+            && !list.first.bang
+            && matches!(list.first.seq.as_slice(), [ast::Command::Simple(_)]);
+    }
+
     fn report_background_process(&self, process: Option<BackgroundProcess>) -> bool {
         if let Some(sender) = &self.background_pid_sender
             && let Ok(mut sender) = sender.lock()
@@ -296,6 +308,13 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
+                #[cfg(all(unix, feature = "serde"))]
+                if crate::native_worker::enabled() {
+                    crate::native_worker::launch_job(ao_list, shell, params)?;
+                } else {
+                    spawn_async_ao_list_in_task(ao_list, shell, params).await;
+                }
+                #[cfg(not(all(unix, feature = "serde")))]
                 spawn_async_ao_list_in_task(ao_list, shell, params).await;
                 if shell.options().interactive
                     && !shell.is_subshell()
@@ -499,12 +518,18 @@ impl Execute for ast::Pipeline {
         .await?;
 
         // Invert the exit code if requested.
-        if self.bang {
+        if self.bang && result.is_normal_flow() {
             result.exit_code = ExecutionExitCode::from(if result.is_success() { 1 } else { 0 });
         }
 
         // Update exit status.
         shell.set_last_exit_status(result.exit_code.into());
+        #[cfg(unix)]
+        if shell.traps().pending_signal_number().is_some()
+            && let Some(control) = shell.dispatch_pending_signals(&params).await?
+        {
+            return Ok(control);
+        }
 
         // Fire the ERR trap if the pipeline failed in a non-conditional context.
         // We reuse `suppress_errexit` here because bash suppresses the ERR trap in
@@ -689,14 +714,15 @@ async fn wait_for_pipeline_processes_and_update_status(
     shell.last_pipeline_statuses_mut().clear();
 
     while let Some(child) = process_spawn_results.pop_front() {
-        let wait_result =
-            if parent_owns_stops && let ExecutionSpawnResult::StartedProcess(mut process) = child {
-                ExecutionWaitResult::Completed(process.wait_for_exit().await?)
-            } else if !stopped_children.is_empty() {
-                child.poll().await?
-            } else {
-                child.wait().await?
-            };
+        let wait_result = if (parent_owns_stops || params.native_worker)
+            && let ExecutionSpawnResult::StartedProcess(mut process) = child
+        {
+            ExecutionWaitResult::Completed(process.wait_for_exit().await?)
+        } else if !stopped_children.is_empty() {
+            child.poll().await?
+        } else {
+            child.wait().await?
+        };
 
         match wait_result {
             ExecutionWaitResult::Completed(current_result) => {
@@ -776,7 +802,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
                             setup_redirect(&mut pipeline_context.shell, &mut params, redirect)
                                 .await;
                         pipeline_context.shell.publish_process_substitutions();
-                        setup?;
+                        if let ControlFlow::Break(result) = setup? {
+                            return Ok(result.into());
+                        }
                     }
                 }
 
@@ -881,12 +909,12 @@ impl Execute for ast::CoprocessCommand {
         // Clone before installing the parent endpoints so the coprocess can't
         // keep its own input open after the parent closes the write end.
         let mut child_shell = shell.clone();
+        #[cfg(all(unix, feature = "serde"))]
+        child_shell.jobs_mut().restore_background_cursor(
+            shell.jobs().last_background_pid(),
+            shell.jobs().last_background_job_id(),
+        );
         child_shell.options_mut().interactive = false;
-
-        // Allocate new fds in the (parent) shell for the read end of the coprocess's stdout
-        // and the write end of the coprocess's stdin.
-        let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
-        let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
@@ -899,14 +927,21 @@ impl Execute for ast::CoprocessCommand {
             .open_files
             .set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
-        let join_handle = spawn_coprocess(child_shell, self.body.clone(), child_params).await;
+        let task = spawn_coprocess(child_shell, self.body.clone(), child_params).await?;
+        let pid = match &task {
+            jobs::JobTask::External(child) => child.pid(),
+            jobs::JobTask::Internal(_) => None,
+        };
+        let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
+        let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
 
         let job = shell.jobs_mut().add_as_current_background(jobs::Job::new(
-            [jobs::JobTask::Internal(join_handle)],
+            [task],
             format!("coproc {name}"),
             jobs::JobState::Running,
         ));
-        let job_spec = format!("%{}", job.id);
+        let reference = pid.map_or_else(|| format!("%{}", job.id), |pid| pid.to_string());
+        shell.jobs_mut().set_background_pid(pid);
 
         // Fill out the fd variable.
         let arr_value = ShellValue::from(vec![stdout_fd.to_string(), stdin_fd.to_string()]);
@@ -914,35 +949,57 @@ impl Execute for ast::CoprocessCommand {
             .env_mut()
             .set_global(name.clone(), ShellVariable::new(arr_value))?;
 
-        // A coprocess task has a waitable job spec rather than its own PID.
         let pid_name = format!("{name}_PID");
         shell
             .env_mut()
-            .set_global(pid_name, ShellVariable::new(job_spec))?;
+            .set_global(pid_name, ShellVariable::new(reference))?;
 
         Ok(ExecutionResult::success())
     }
 }
 
-fn spawn_coprocess<SE: extensions::ShellExtensions>(
+async fn spawn_coprocess<SE: extensions::ShellExtensions>(
     mut shell: Shell<SE>,
     body: Box<ast::Command>,
     params: ExecutionParameters,
-) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
-    let spawner = shell.task_spawner().clone();
-    spawner.spawn_blocking(async move {
-        let stderr = params.try_stderr(&shell);
-        let context = PipelineExecutionContext {
-            shell: commands::ShellForCommand::ParentShell(&mut shell),
-            process_group_id: None,
+) -> Result<jobs::JobTask, error::Error> {
+    #[cfg(all(unix, feature = "serde"))]
+    if crate::native_worker::enabled() {
+        let list = ast::AndOrList {
+            first: ast::Pipeline {
+                timed: None,
+                bang: false,
+                seq: vec![*body],
+            },
+            additional: Vec::new(),
         };
-        let result = async {
-            let child = body.execute_in_pipeline(context, params).await?;
-            Ok(child.wait().await?.into())
-        }
+        let group = if shell.options().enable_job_control {
+            crate::processes::ProcessGroup::New {
+                take_foreground: false,
+            }
+        } else {
+            crate::processes::ProcessGroup::Inherit
+        };
+        return crate::native_worker::spawn(&shell, &params, &list, group)
+            .map(jobs::JobTask::External);
+    }
+    let spawner = shell.task_spawner().clone();
+    let task = spawner
+        .spawn_blocking(async move {
+            let stderr = params.try_stderr(&shell);
+            let context = PipelineExecutionContext {
+                shell: commands::ShellForCommand::ParentShell(&mut shell),
+                process_group_id: None,
+            };
+            let result = async {
+                let child = body.execute_in_pipeline(context, params).await?;
+                Ok(child.wait().await?.into())
+            }
+            .await;
+            Ok(shell.end_subshell(result, || stderr))
+        })
         .await;
-        Ok(shell.end_subshell(result, || stderr))
-    })
+    Ok(jobs::JobTask::Internal(task))
 }
 
 #[async_trait::async_trait]
@@ -1301,6 +1358,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
         mut context: PipelineExecutionContext<'_, SE>,
         mut params: ExecutionParameters,
     ) -> Result<ExecutionSpawnResult, error::Error> {
+        let tail_exec = std::mem::take(&mut params.worker_tail_exec);
         let prefix_iter = self.prefix.as_ref().map(|s| s.0.iter()).unwrap_or_default();
         let suffix_iter = self.suffix.as_ref().map(|s| s.0.iter()).unwrap_or_default();
         let cmd_name_items = self
@@ -1321,9 +1379,13 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
                     let setup = setup_redirect(&mut context.shell, &mut params, redirect).await;
                     context.shell.publish_process_substitutions();
-                    if let Err(e) = setup {
-                        writeln!(params.stderr(&context.shell), "error: {e}")?;
-                        return Ok(ExecutionResult::general_error().into());
+                    match setup {
+                        Ok(ControlFlow::Continue(())) => (),
+                        Ok(ControlFlow::Break(result)) => return Ok(result.into()),
+                        Err(e) => {
+                            writeln!(params.stderr(&context.shell), "error: {e}")?;
+                            return Ok(ExecutionResult::general_error().into());
+                        }
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
@@ -1457,7 +1519,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 process_group_id: context.process_group_id,
             };
 
-            match execute_command(context, params, cmd_name, &assignments, args).await {
+            match execute_command(context, params, cmd_name, &assignments, args, tail_exec).await {
                 Ok(result) => Ok(result),
                 // In a shell of its own, as an expansion error in a prefix
                 // assignment is, an error ends the stage alone.
@@ -1517,6 +1579,7 @@ async fn execute_command(
     cmd_name: String,
     assignments: &[&ast::Assignment],
     args: Vec<CommandArg>,
+    tail_exec: bool,
 ) -> Result<ExecutionSpawnResult, error::Error> {
     // Run the command in a new ephemeral environment scope, for its variable assignments.
     let mut scoped;
@@ -1556,12 +1619,17 @@ async fn execute_command(
             .await;
     }
 
+    let tail_exec = tail_exec
+        && !shell.jobs().has_process_substitutions()
+        && !shell.traps().handles(crate::traps::TrapSignal::Exit)
+        && !shell.traps().handles(crate::traps::TrapSignal::Err);
     // Construct the command struct.
     let mut cmd = commands::SimpleCommand::new(shell, params, cmd_name, args);
     cmd.process_group_id = context.process_group_id;
 
     // Run through any pre-execution hooks as best effort.
     let _ = commands::on_preexecute(&mut cmd).await;
+    cmd.params.worker_tail_exec = tail_exec;
 
     // Execute
     // TODO(jobs): do we need to move self back to foreground on error here?
@@ -1802,7 +1870,10 @@ async fn apply_assignment(
         && assignment.append
         && array_index.is_none()
         && matches!(new_value, ShellValueLiteral::Scalar(_))
-        && shell.env().get_using_policy(variable_name, lookup).is_none()
+        && shell
+            .env()
+            .get_using_policy(variable_name, lookup)
+            .is_none()
     {
         EnvironmentLookup::Anywhere
     } else {
@@ -1890,7 +1961,7 @@ pub(crate) async fn setup_redirect(
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &'_ mut ExecutionParameters,
     redirect: &ast::IoRedirect,
-) -> Result<(), error::Error> {
+) -> Result<ControlFlow<ExecutionResult>, error::Error> {
     match redirect {
         ast::IoRedirect::OutputAndError(f, append) => {
             let mut expanded_fields =
@@ -1900,7 +1971,8 @@ pub(crate) async fn setup_redirect(
             }
 
             let expanded_file_path = expanded_fields.remove(0);
-            setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)?;
+            return setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)
+                .await;
         }
 
         ast::IoRedirect::File(specified_fd_num, kind, target) => {
@@ -1945,16 +2017,15 @@ pub(crate) async fn setup_redirect(
 
                     let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
 
-                    let opened_file = shell
+                    match shell
                         .open_redirect(mode, &expanded_file_path, params)
-                        .map_err(|err| {
-                            error::ErrorKind::RedirectionFailure(
-                                expanded_file_path.to_string_lossy().to_string(),
-                                err.to_string(),
-                            )
-                        })?;
-
-                    params.open_files.set_fd(fd_num, opened_file);
+                        .await?
+                    {
+                        ControlFlow::Continue(file) => {
+                            params.open_files.set_fd(fd_num, file);
+                        }
+                        ControlFlow::Break(result) => return Ok(ControlFlow::Break(result)),
+                    }
                 }
 
                 ast::IoFileRedirectTarget::Fd(fd) => {
@@ -2023,9 +2094,8 @@ pub(crate) async fn setup_redirect(
                     } else if fd_num == 1 && !dash {
                         // Special case for compatibility: redirect stdout and stderr to the file
                         // given by `expanded`.
-                        setup_redirect_output_and_error_to(
-                            shell, params, &expanded, false, /* append? */
-                        )?;
+                        return setup_redirect_output_and_error_to(shell, params, &expanded, false)
+                            .await;
                     } else {
                         return Err(error::ErrorKind::InvalidRedirection.into());
                     }
@@ -2086,7 +2156,7 @@ pub(crate) async fn setup_redirect(
         }
     }
 
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 /// Sets up redirection of both stdout and stderr to the same file, given by `file_path`.
@@ -2097,12 +2167,12 @@ pub(crate) async fn setup_redirect(
 /// * `params` - The execution parameters to modify.
 /// * `file_path` - The path to the file to redirect output and error to.
 /// * `append` - Whether to append. If `false`, the file will be truncated.
-fn setup_redirect_output_and_error_to(
-    shell: &Shell<impl extensions::ShellExtensions>,
+async fn setup_redirect_output_and_error_to(
+    shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &mut ExecutionParameters,
     file_path: &str,
     append: bool,
-) -> Result<(), error::Error> {
+) -> Result<ControlFlow<ExecutionResult>, error::Error> {
     let abs_file_path: PathBuf = shell.absolute_path(Path::new(file_path));
 
     use crate::sys::fs::RedirectMode;
@@ -2112,21 +2182,17 @@ fn setup_redirect_output_and_error_to(
         RedirectMode::Write
     };
 
-    let stdout_file = shell
-        .open_redirect(mode, &abs_file_path, params)
-        .map_err(|err| {
-            error::ErrorKind::RedirectionFailure(
-                abs_file_path.to_string_lossy().to_string(),
-                err.to_string(),
-            )
-        })?;
+    let stdout_file = match shell.open_redirect(mode, &abs_file_path, params).await? {
+        ControlFlow::Continue(file) => file,
+        ControlFlow::Break(result) => return Ok(ControlFlow::Break(result)),
+    };
 
     let stderr_file = stdout_file.clone();
 
     params.open_files.set_fd(OpenFiles::STDOUT_FD, stdout_file);
     params.open_files.set_fd(OpenFiles::STDERR_FD, stderr_file);
 
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> ShellFd {

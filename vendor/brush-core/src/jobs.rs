@@ -151,6 +151,16 @@ impl JobManager {
         self.last_background_job_id
     }
 
+    #[cfg(all(unix, feature = "serde"))]
+    pub(crate) const fn restore_background_cursor(
+        &mut self,
+        pid: Option<sys::process::ProcessId>,
+        job_id: Option<usize>,
+    ) {
+        self.last_background_pid = pid;
+        self.last_background_job_id = job_id;
+    }
+
     /// Resolves a process ID to its managed job.
     pub fn resolve_process_id(&mut self, pid: sys::process::ProcessId) -> Option<&mut Job> {
         self.jobs
@@ -288,6 +298,10 @@ impl JobManager {
         }
     }
 
+    pub(crate) fn has_process_substitutions(&self) -> bool {
+        !self.process_substitutions.is_empty()
+    }
+
     pub(crate) fn add_process_substitution(
         &mut self,
         file: &OpenFile,
@@ -327,7 +341,8 @@ impl JobManager {
         self.reap_process_substitutions();
         for index in (0..self.process_substitutions.len()).rev() {
             if self.process_substitutions[index].endpoint.strong_count() == 0 {
-                self.process_substitutions.remove(index).task.await?;
+                (&mut self.process_substitutions[index].task).await?;
+                self.process_substitutions.remove(index);
             }
         }
 

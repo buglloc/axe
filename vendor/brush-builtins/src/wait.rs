@@ -35,7 +35,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
 
     async fn execute(
         self,
-        mut context: brush_core::ExecutionContext<'_, SE>,
+        context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<ExecutionResult, Self::Error> {
         if self.wait_for_terminate {
             return error::unimp("wait -f");
@@ -62,6 +62,25 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
             }
         }
 
+        #[cfg(unix)]
+        if let Some(fd) = context.shell.traps().process_signal_fd() {
+            return tokio::select! {
+                biased;
+                signal = brush_core::sys::signal::wait_for_trap(fd) => {
+                    Ok(ExecutionResult::new(128 + signal?))
+                }
+                result = self.wait(context) => result,
+            };
+        }
+        self.wait(context).await
+    }
+}
+
+impl WaitCommand {
+    async fn wait(
+        &self,
+        mut context: brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+    ) -> Result<ExecutionResult, brush_core::Error> {
         if self.wait_for_first_or_next {
             let ids = if self.ids.is_empty() {
                 None

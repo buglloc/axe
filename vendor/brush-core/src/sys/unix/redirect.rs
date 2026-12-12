@@ -2,16 +2,18 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, IoSliceMut};
 use std::mem::{self, MaybeUninit};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl, open};
+use nix::sys::signal::{Signal, kill};
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
 use nix::sys::stat::{Mode, umask};
-use nix::unistd::{ForkResult, fork};
+use nix::unistd::{ForkResult, Pid, fork};
+use tokio::io::{Interest, unix::AsyncFd};
 
 use crate::sys::fs::RedirectMode;
 
@@ -80,6 +82,73 @@ fn try_open_regular_input(path: &Path) -> Option<io::Result<File>> {
     }
 }
 
+pub(crate) struct InterruptibleRedirect {
+    receiver: AsyncFd<UnixStream>,
+    signal: AsyncFd<OwnedFd>,
+    child: RedirectChild,
+}
+
+impl InterruptibleRedirect {
+    pub(crate) fn start(
+        path: &Path,
+        mode: RedirectMode,
+        mask: Option<libc::mode_t>,
+        signal: BorrowedFd<'_>,
+    ) -> io::Result<Self> {
+        let signal = signal.try_clone_to_owned()?;
+        // SAFETY: AsyncFd owns the duplicate; no other code closes or replaces it.
+        let signal = unsafe { AsyncFd::register(signal) }?;
+        let (receiver, child) = fork_open(
+            path,
+            redirect_flags(mode),
+            mask,
+            Mode::from_bits_truncate(0o666),
+        )?;
+        receiver.set_nonblocking(true)?;
+        // SAFETY: AsyncFd owns the socket; no other code closes or replaces it.
+        let receiver = unsafe { AsyncFd::register(receiver) }?;
+        Ok(Self {
+            receiver,
+            signal,
+            child,
+        })
+    }
+
+    // None means the shell must dispatch pending signals before resuming the same open.
+    pub(crate) async fn wait(&mut self) -> io::Result<Option<File>> {
+        let file = tokio::select! {
+            biased;
+            ready = self.signal.readable() => {
+                ready?.clear_ready();
+                return Ok(None);
+            }
+            file = self.receiver.async_io(Interest::READABLE, receive_file) => file?,
+        };
+        self.child.reap()?;
+        file.map(|file| Some(File::from(file)))
+    }
+}
+
+struct RedirectChild(Option<Pid>);
+
+impl RedirectChild {
+    fn reap(&mut self) -> io::Result<()> {
+        if let Some(child) = self.0.take() {
+            super::resource::reap_child(child)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RedirectChild {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            let _ = kill(child, Signal::SIGKILL);
+            let _ = super::resource::reap_child(child);
+        }
+    }
+}
+
 fn open_redirect(
     path: &Path,
     mode: RedirectMode,
@@ -87,8 +156,19 @@ fn open_redirect(
     extra_flags: OFlag,
     permissions: libc::mode_t,
 ) -> io::Result<File> {
-    let flags = OFlag::O_CLOEXEC
-        | extra_flags
+    let flags = redirect_flags(mode) | extra_flags;
+    let permissions = Mode::from_bits_truncate(permissions);
+    let Some(mask) = mask.filter(|_| flags.contains(OFlag::O_CREAT)) else {
+        return Ok(File::from(open(path, flags, permissions)?));
+    };
+    let (receiver, mut child) = fork_open(path, flags, Some(mask), permissions)?;
+    let result = receive_file(&receiver);
+    child.reap()?;
+    result?.map(File::from)
+}
+
+fn redirect_flags(mode: RedirectMode) -> OFlag {
+    OFlag::O_CLOEXEC
         | match mode {
             RedirectMode::Read => OFlag::O_RDONLY,
             RedirectMode::Write => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC,
@@ -96,11 +176,15 @@ fn open_redirect(
             RedirectMode::WriteWithoutTruncate => OFlag::O_CREAT | OFlag::O_WRONLY,
             RedirectMode::Append => OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_APPEND,
             RedirectMode::ReadWrite => OFlag::O_CREAT | OFlag::O_RDWR,
-        };
-    let permissions = Mode::from_bits_truncate(permissions);
-    let Some(mask) = mask.filter(|_| flags.contains(OFlag::O_CREAT)) else {
-        return Ok(File::from(open(path, flags, permissions)?));
-    };
+        }
+}
+
+fn fork_open(
+    path: &Path,
+    flags: OFlag,
+    mask: Option<libc::mode_t>,
+    permissions: Mode,
+) -> io::Result<(UnixStream, RedirectChild)> {
     let path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let (receiver, sender) = UnixStream::pair()?;
     let sender_fd = sender.as_raw_fd();
@@ -113,14 +197,13 @@ fn open_redirect(
 
     // Opening under a separate process's mask preserves atomic creation and
     // filesystem ACLs without changing any other shell's file creation.
+    // The parent can also use this handoff to wait on a FIFO and signals together.
     // SAFETY: the child only calls async-signal-safe operations and _exit.
     match unsafe { fork()? } {
         ForkResult::Child => open_in_child(sender_fd, &path, flags, mask, permissions, max_fd),
         ForkResult::Parent { child } => {
             drop(sender);
-            let result = receive_file(&receiver);
-            super::resource::reap_child(child)?;
-            result.map(File::from)
+            Ok((receiver, RedirectChild(Some(child))))
         }
     }
 }
@@ -129,7 +212,7 @@ fn open_in_child(
     socket: RawFd,
     path: &CStr,
     flags: OFlag,
-    mask: libc::mode_t,
+    mask: Option<libc::mode_t>,
     permissions: Mode,
     max_fd: RawFd,
 ) -> ! {
@@ -139,7 +222,9 @@ fn open_in_child(
     let socket = unsafe { libc::dup2(socket, 0) };
     if socket >= 0 {
         close_inherited_descriptors(max_fd);
-        umask(Mode::from_bits_truncate(mask));
+        if let Some(mask) = mask {
+            umask(Mode::from_bits_truncate(mask));
+        }
         let result = loop {
             match open(path, flags, permissions) {
                 Err(Errno::EINTR) => (),
@@ -206,7 +291,8 @@ fn send_file(socket: RawFd, result: Result<OwnedFd, Errno>) -> bool {
     }
 }
 
-fn receive_file(receiver: &UnixStream) -> io::Result<OwnedFd> {
+// Keep the helper's errno distinct from a nonblocking socket's WouldBlock.
+fn receive_file(receiver: &UnixStream) -> io::Result<io::Result<OwnedFd>> {
     let mut status = [0];
     let mut control = nix::cmsg_space!(RawFd);
     let mut payload = [IoSliceMut::new(&mut status)];
@@ -252,10 +338,10 @@ fn receive_file(receiver: &UnixStream) -> io::Result<OwnedFd> {
         if flags.is_empty() {
             fcntl(&fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
         }
-        Ok(fd)
+        Ok(Ok(fd))
     } else if status[0] == 0 {
         Err(io::ErrorKind::UnexpectedEof.into())
     } else {
-        Err(io::Error::from_raw_os_error(i32::from(status[0])))
+        Ok(Err(io::Error::from_raw_os_error(i32::from(status[0]))))
     }
 }

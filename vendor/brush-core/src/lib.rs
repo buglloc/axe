@@ -29,6 +29,8 @@ mod ioutils;
 pub mod jobs;
 mod keywords;
 pub mod namedoptions;
+#[cfg(all(unix, feature = "serde"))]
+pub mod native_worker;
 pub mod openfiles;
 pub mod options;
 pub mod pathcache;
