@@ -95,7 +95,6 @@ mod tests {
     fn test_group_matcher() {
         use crate::find::matchers::{group::GroupMatcher, tests::get_dir_entry_for, Matcher};
         use crate::find::tests::FakeDependencies;
-        use chrono::Local;
         use nix::unistd::{Gid, Group};
         use std::fs::File;
         use std::os::unix::fs::MetadataExt;
@@ -121,14 +120,7 @@ mod tests {
             "group should match"
         );
 
-        // Testing a non-existent group name
-        let time_string = Local::now().format("%Y%m%d%H%M%S").to_string();
-        let matcher = GroupMatcher::from_group_name(time_string.as_str());
-        assert!(
-            matcher.is_none(),
-            "group name {} should not exist",
-            time_string
-        );
+        assert!(GroupMatcher::from_group_name("findutils:no-such-group").is_none());
 
         // Testing group id
         let matcher = GroupMatcher::from_gid(file_gid);

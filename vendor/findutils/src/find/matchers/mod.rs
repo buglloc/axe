@@ -409,8 +409,8 @@ fn convert_arg_to_comparable_value_and_suffix(
     )))
 }
 
-/// Parses a `-newerXt` date in `date -d` syntax, in local time, to Unix milliseconds.
-fn parse_date_str_to_timestamps(date_str: &str) -> Option<i64> {
+/// Parses a `-newerXt` date in `date -d` syntax to signed Unix nanoseconds.
+fn parse_date_str_to_timestamps(date_str: &str) -> Option<i128> {
     // An empty string is the start of today, like GNU find.
     let date_str = if date_str.is_empty() {
         "00:00"
@@ -420,7 +420,7 @@ fn parse_date_str_to_timestamps(date_str: &str) -> Option<i64> {
     let zoned = parse_datetime::parse_datetime(date_str)
         .ok()?
         .into_zoned()?;
-    Some(zoned.timestamp().as_millisecond())
+    Some(zoned.timestamp().as_nanosecond())
 }
 
 /// This function implements the function of matching substrings of
@@ -1236,7 +1236,6 @@ fn build_matcher_tree(
                 if y_option == "t" {
                     let time = arg_text(args[i + 1])?;
                     let newer_time_type = NewerOptionType::from_str(x_option.as_str());
-                    // Convert args to unix timestamps. (expressed in numeric types)
                     let Some(comparable_time) = parse_date_str_to_timestamps(time) else {
                         return Err(From::from(format!(
                             "I cannot figure out how to interpret ‘{}’ as a date or time",
@@ -1248,7 +1247,10 @@ fn build_matcher_tree(
                 } else {
                     let file_path = args[i + 1];
                     i += 1;
-                    Some(NewerOptionMatcher::new(&x_option, &y_option, file_path)?.into_box())
+                    Some(
+                        NewerOptionMatcher::new(&x_option, &y_option, file_path, config.follow)?
+                            .into_box(),
+                    )
                 }
             }
         };
@@ -2087,13 +2089,15 @@ mod tests {
 
     #[test]
     fn parse_date_str_to_timestamps_test() {
-        use chrono::{Local, TimeZone};
+        use jiff::{civil::date, tz::TimeZone, ZonedDateTime};
         // Dates without a zone are local time, as in GNU find.
         let local = |y, m, d, h, min, sec| {
-            Local
-                .with_ymd_and_hms(y, m, d, h, min, sec)
+            date(y, m, d)
+                .at(h, min, sec, 0)
+                .to_zoned_datetime(TimeZone::system())
                 .unwrap()
-                .timestamp_millis()
+                .timestamp()
+                .as_nanosecond()
         };
 
         assert_eq!(
@@ -2106,17 +2110,10 @@ mod tests {
         );
 
         // An empty string is the start of today.
-        let today = Local::now().date_naive();
+        let today = ZonedDateTime::now().start_of_day().unwrap();
         assert_eq!(
             parse_date_str_to_timestamps(""),
-            Some(
-                today
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(Local)
-                    .unwrap()
-                    .timestamp_millis()
-            )
+            Some(today.timestamp().as_nanosecond())
         );
 
         // A year of non-ASCII decimal digits must be rejected, not panic.
@@ -2140,17 +2137,21 @@ mod tests {
         // Other `date -d` forms.
         assert_eq!(
             parse_date_str_to_timestamps("@1735689600"),
-            Some(1_735_689_600_000)
+            Some(1_735_689_600_000_000_000)
         );
         assert_eq!(
             parse_date_str_to_timestamps("2025-01-01 10:00 +0000"),
-            Some(1_735_725_600_000)
+            Some(1_735_725_600_000_000_000)
         );
         assert_eq!(
             parse_date_str_to_timestamps("1 Jan 2025"),
             Some(local(2025, 1, 1, 0, 0, 0))
         );
         assert!(parse_date_str_to_timestamps("yesterday").is_some());
+        assert_eq!(
+            parse_date_str_to_timestamps("@-0.123456789"),
+            Some(-123_456_789)
+        );
     }
 
     #[test]

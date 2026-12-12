@@ -3,13 +3,34 @@
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
 
-use chrono::DateTime;
+use jiff::ZonedDateTime;
 use std::{
+    fmt,
     fs::File,
     io::{stderr, Write},
+    time::SystemTime,
 };
 
 use super::{Matcher, MatcherIO, StdoutErrors, WalkEntry};
+
+struct LastModified(SystemTime, SystemTime);
+
+impl fmt::Display for LastModified {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(modified, now) = *self;
+        let Ok(local) = ZonedDateTime::try_from(modified) else {
+            let seconds = super::time::unix_nanos(modified).div_euclid(1_000_000_000);
+            return write!(f, "{seconds}");
+        };
+        // GNU find allows an hour of clock skew for future timestamps.
+        let recent = match now.duration_since(modified) {
+            Ok(age) => age.as_secs() <= 180 * 24 * 60 * 60,
+            Err(skew) => skew.duration().as_secs() <= 60 * 60,
+        };
+        let format = if recent { "%b %e %H:%M" } else { "%b %e  %Y" };
+        local.strftime(format).fmt(f)
+    }
+}
 
 #[cfg(windows)]
 fn format_permissions(file_attributes: u32) -> String {
@@ -81,11 +102,7 @@ impl Ls {
         let group =
             uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
         let size = metadata.size();
-        let last_modified = {
-            let system_time = metadata.modified().unwrap();
-            let local: DateTime<chrono::Local> = system_time.into();
-            local.format("%b %e %H:%M")
-        };
+        let last_modified = LastModified(metadata.modified().unwrap(), matcher_io.now());
         let mut path = file_info.path().to_string_lossy().into_owned();
         if file_info.file_type().is_symlink() {
             if let Ok(target) = std::fs::read_link(file_info.path()) {
@@ -162,11 +179,7 @@ impl Ls {
         let hard_links = 0;
         let user = 0;
         let group = 0;
-        let last_modified = {
-            let system_time = metadata.modified().unwrap();
-            let local: DateTime<chrono::Local> = system_time.into();
-            local.format("%b %e %H:%M")
-        };
+        let last_modified = LastModified(metadata.modified().unwrap(), matcher_io.now());
         let path = file_info.path().to_string_lossy();
 
         match writeln!(
@@ -218,5 +231,39 @@ impl Matcher for Ls {
 
     fn has_side_effects(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::matchers::tests::get_dir_entry_for;
+    use crate::find::tests::FakeDependencies;
+    use jiff::{civil::date, tz::TimeZone};
+    use std::time::Duration;
+
+    #[test]
+    fn ls_uses_the_year_for_old_and_future_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let modified = date(2024, 1, 2)
+            .at(9, 30, 0, 0)
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap();
+        let modified = SystemTime::try_from(modified).unwrap();
+        File::create(dir.path().join("time"))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let entry = get_dir_entry_for(&dir.path().to_string_lossy(), "time");
+        for (now, expected) in [
+            (modified, "Jan  2 09:30"),
+            (modified + Duration::from_secs(181 * 86400), "Jan  2  2024"),
+            (modified - Duration::from_secs(3601), "Jan  2  2024"),
+        ] {
+            let mut deps = FakeDependencies::new();
+            deps.set_time(now);
+            Ls::new(None).matches(&entry, &mut deps.new_matcher_io());
+            assert!(deps.get_output_as_string().contains(expected));
+        }
     }
 }

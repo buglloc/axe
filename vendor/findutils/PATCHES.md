@@ -16,6 +16,9 @@ provenance, not a local AXE edit. Archive SHA-256:
 - Run `-regex` and `-iregex` through Oniguruma's ASCII byte encoding.
 - Keep `-printf`/`-fprintf` pathname directives byte-oriented before upstream's
   precision, flag, padding, and output-error handling.
+- Use Jiff for local timestamps in `-ls`, `-printf`, and `-daystart`. Keep
+  GNU find's fixed-width fractions and signed epoch seconds. Compare `-newerXY`
+  against the requested reference field or a nanosecond-precision date.
 - Activate the requested C/locale byte collation and ctype state around find's
   matching work so raw-byte glob/regex behavior follows GNU find in the C
   locale without changing process-global locale state.

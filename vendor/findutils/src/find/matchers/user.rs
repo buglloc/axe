@@ -93,7 +93,6 @@ mod tests {
     fn test_user_matcher() {
         use crate::find::matchers::{tests::get_dir_entry_for, user::UserMatcher, Matcher};
         use crate::find::tests::FakeDependencies;
-        use chrono::Local;
         use nix::unistd::{Uid, User};
         use std::fs::File;
         use std::os::unix::fs::MetadataExt;
@@ -118,14 +117,7 @@ mod tests {
             "user should be the same"
         );
 
-        // Testing a non-existent group name
-        let time_string = Local::now().format("%Y%m%d%H%M%S").to_string();
-        let matcher = UserMatcher::from_user_name(time_string.as_str());
-        assert!(
-            matcher.is_none(),
-            "user {} should not be the same",
-            time_string
-        );
+        assert!(UserMatcher::from_user_name("findutils:no-such-user").is_none());
 
         // Testing user id
         let matcher = UserMatcher::from_uid(file_uid);

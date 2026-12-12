@@ -5,12 +5,12 @@
 // https://opensource.org/licenses/MIT.
 
 use std::error::Error;
-use std::fs::{self, Metadata};
+use std::fs::Metadata;
 use std::io::{stderr, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, Timelike};
+use jiff::ZonedDateTime;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -18,21 +18,24 @@ use std::os::unix::fs::MetadataExt;
 use super::{ComparableValue, Follow, Matcher, MatcherIO, WalkEntry};
 
 const SECONDS_PER_DAY: i64 = 60 * 60 * 24;
+const NANOS_PER_DAY: i128 = SECONDS_PER_DAY as i128 * 1_000_000_000;
 
-fn get_time(matcher_io: &mut MatcherIO, today_start: bool) -> SystemTime {
-    if today_start {
-        // the time at 00:00:00 of today
-        let duration_since_unix_epoch = matcher_io.now().duration_since(UNIX_EPOCH).unwrap();
-        let seconds_since_unix_epoch = duration_since_unix_epoch.as_secs();
-        let utc_time = DateTime::from_timestamp(seconds_since_unix_epoch as i64, 0).unwrap();
-        let local_time = utc_time.with_timezone(&Local);
-        let seconds_since_last_midnight = local_time.num_seconds_from_midnight();
-        let local_midnight_seconds = local_time.timestamp() - seconds_since_last_midnight as i64;
-
-        UNIX_EPOCH + Duration::from_secs(local_midnight_seconds as u64)
-    } else {
-        matcher_io.now()
+pub(super) fn unix_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
     }
+}
+
+fn age_nanos(now: SystemTime, file: SystemTime, today_start: bool) -> Result<i128, jiff::Error> {
+    let end = if today_start {
+        // Resolve midnight in its own offset, which may differ from today's current offset.
+        let midnight = ZonedDateTime::try_from(now)?.start_of_day()?;
+        midnight.timestamp().as_nanosecond() + NANOS_PER_DAY
+    } else {
+        unix_nanos(now)
+    };
+    Ok(end - unix_nanos(file))
 }
 
 /// This matcher checks whether a file is newer than the file the matcher is initialized with.
@@ -116,12 +119,10 @@ impl NewerOptionType {
     }
 }
 
-/// This matcher checks whether the file is newer than the file time of any combination of
-/// two comparison types from the target file's `NewerOptionType`.
+/// `-newerXY` compares field X of the candidate with field Y of the reference.
 pub struct NewerOptionMatcher {
     x_option: NewerOptionType,
-    y_option: NewerOptionType,
-    given_modification_time: SystemTime,
+    reference: SystemTime,
 }
 
 impl NewerOptionMatcher {
@@ -129,29 +130,19 @@ impl NewerOptionMatcher {
         x_option: &str,
         y_option: &str,
         path_to_file: impl AsRef<Path>,
+        follow: Follow,
     ) -> Result<Self, Box<dyn Error>> {
-        let metadata = fs::metadata(path_to_file)?;
+        let metadata = follow.root_metadata(path_to_file)?;
         let x_option = NewerOptionType::from_str(x_option);
         let y_option = NewerOptionType::from_str(y_option);
         Ok(Self {
             x_option,
-            y_option,
-            given_modification_time: metadata.modified()?,
+            reference: y_option.get_file_time(&metadata)?,
         })
     }
 
     fn matches_impl(&self, file_info: &WalkEntry) -> Result<bool, Box<dyn Error>> {
-        let x_option_time = self.x_option.get_file_time(file_info.metadata()?)?;
-        let y_option_time = self.y_option.get_file_time(file_info.metadata()?)?;
-
-        Ok(self
-            .given_modification_time
-            .duration_since(x_option_time)
-            .is_err()
-            && self
-                .given_modification_time
-                .duration_since(y_option_time)
-                .is_err())
+        Ok(self.x_option.get_file_time(file_info.metadata()?)? > self.reference)
     }
 }
 
@@ -161,9 +152,8 @@ impl Matcher for NewerOptionMatcher {
             Err(e) => {
                 writeln!(
                     &mut stderr(),
-                    "Error getting {:?} and {:?} time for {}: {}",
+                    "Error getting {:?} time for {}: {}",
                     self.x_option,
-                    self.y_option,
                     file_info.path().to_string_lossy(),
                     e
                 )
@@ -175,33 +165,23 @@ impl Matcher for NewerOptionMatcher {
     }
 }
 
-/// This matcher checks whether files's accessed|creation|modification time is
-/// newer than the given times.
+/// `-newerXt` compares the candidate's field X with a parsed timestamp.
 pub struct NewerTimeMatcher {
-    time: i64,
+    reference_nanos: i128,
     newer_time_type: NewerOptionType,
 }
 
 impl NewerTimeMatcher {
-    pub fn new(newer_time_type: NewerOptionType, time: i64) -> Self {
+    pub fn new(newer_time_type: NewerOptionType, reference_nanos: i128) -> Self {
         Self {
-            time,
+            reference_nanos,
             newer_time_type,
         }
     }
 
     fn matches_impl(&self, file_info: &WalkEntry) -> Result<bool, Box<dyn Error>> {
         let this_time = self.newer_time_type.get_file_time(file_info.metadata()?)?;
-        // `self.time` is in milliseconds and negative before 1970
-        let offset = Duration::from_millis(self.time.unsigned_abs());
-        let reference = if self.time >= 0 {
-            UNIX_EPOCH.checked_add(offset)
-        } else {
-            UNIX_EPOCH.checked_sub(offset)
-        };
-        // Strictly newer, like GNU find. A reference outside what the platform
-        // can store (e.g. before 1601 on Windows) is older or newer than any file.
-        Ok(reference.map_or(self.time < 0, |reference| this_time > reference))
+        Ok(unix_nanos(this_time) > self.reference_nanos)
     }
 }
 
@@ -233,14 +213,14 @@ pub trait ChangeTime {
 #[cfg(unix)]
 impl ChangeTime for Metadata {
     fn changed(&self) -> std::io::Result<SystemTime> {
-        let ctime_sec = self.ctime();
-        let ctime_nsec = self.ctime_nsec() as u32;
-        let ctime = if ctime_sec >= 0 {
-            UNIX_EPOCH + std::time::Duration::new(ctime_sec as u64, ctime_nsec)
+        let seconds = self.ctime();
+        let whole = Duration::from_secs(seconds.unsigned_abs());
+        let base = if seconds < 0 {
+            UNIX_EPOCH - whole
         } else {
-            UNIX_EPOCH - std::time::Duration::new(-ctime_sec as u64, ctime_nsec)
+            UNIX_EPOCH + whole
         };
-        Ok(ctime)
+        Ok(base + Duration::from_nanos(self.ctime_nsec() as u64))
     }
 }
 
@@ -280,8 +260,7 @@ pub struct FileTimeMatcher {
 
 impl Matcher for FileTimeMatcher {
     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-        let start_time = get_time(matcher_io, self.today_start);
-        match self.matches_impl(file_info, start_time) {
+        match self.matches_impl(file_info, matcher_io.now()) {
             Err(e) => {
                 writeln!(
                     &mut stderr(),
@@ -299,41 +278,12 @@ impl Matcher for FileTimeMatcher {
 }
 
 impl FileTimeMatcher {
-    /// Implementation of matches that returns a result, allowing use to use try!
-    /// to deal with the errors.
-    fn matches_impl(
-        &self,
-        file_info: &WalkEntry,
-        start_time: SystemTime,
-    ) -> Result<bool, Box<dyn Error>> {
+    /// `-daystart` includes the first instant of today in day zero.
+    fn matches_impl(&self, file_info: &WalkEntry, now: SystemTime) -> Result<bool, Box<dyn Error>> {
         let this_time = self.file_time_type.get_file_time(file_info.metadata()?)?;
-        let mut is_negative = false;
-        // durations can't be negative. So duration_since returns a duration
-        // wrapped in an error if now < this_time.
-        let age = match start_time.duration_since(this_time) {
-            Ok(duration) => duration,
-            Err(e) => {
-                is_negative = true;
-                e.duration()
-            }
-        };
-        let age_in_seconds: i64 = age.as_secs() as i64 * if is_negative { -1 } else { 1 };
-
-        // rust division truncates towards zero (see
-        // https://github.com/rust-lang/rust/blob/master/src/libcore/ops.rs#L580 )
-        // so a simple age_in_seconds / SECONDS_PER_DAY gives the wrong answer
-        // for negative ages: a file whose age is 1 second in the future needs to
-        // count as -1 day old, not 0.
-        // If today_start is true, we should count it as 0 days old.
-        // because today is 00:00:00, so we need to subtract 1 day.
-        let negative_offset = if is_negative && !self.today_start {
-            -1
-        } else {
-            0
-        };
-
-        let age_in_days = age_in_seconds / SECONDS_PER_DAY + negative_offset;
-        Ok(self.days.imatches(age_in_days))
+        let age = age_nanos(now, this_time, self.today_start)?;
+        let days = (age - i128::from(self.today_start)).div_euclid(NANOS_PER_DAY);
+        Ok(self.days.imatches(days as i64))
     }
 
     pub fn new(file_time_type: FileTimeType, days: ComparableValue, today_start: bool) -> Self {
@@ -353,8 +303,7 @@ pub struct FileAgeRangeMatcher {
 
 impl Matcher for FileAgeRangeMatcher {
     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
-        let start_time = get_time(matcher_io, self.today_start);
-        match self.matches_impl(file_info, start_time) {
+        match self.matches_impl(file_info, matcher_io.now()) {
             Err(e) => {
                 writeln!(
                     &mut stderr(),
@@ -372,23 +321,15 @@ impl Matcher for FileAgeRangeMatcher {
 }
 
 impl FileAgeRangeMatcher {
-    fn matches_impl(
-        &self,
-        file_info: &WalkEntry,
-        start_time: SystemTime,
-    ) -> Result<bool, Box<dyn Error>> {
+    fn matches_impl(&self, file_info: &WalkEntry, now: SystemTime) -> Result<bool, Box<dyn Error>> {
         let this_time = self.file_time_type.get_file_time(file_info.metadata()?)?;
-        let mut is_negative = false;
-        let age = match start_time.duration_since(this_time) {
-            Ok(duration) => duration,
-            Err(e) => {
-                is_negative = true;
-                e.duration()
-            }
-        };
-        let age_in_seconds: i64 = age.as_secs() as i64 * if is_negative { -1 } else { 1 };
-        let age_in_minutes = age_in_seconds / 60 + if is_negative { -1 } else { 0 };
-        Ok(self.minutes.imatches(age_in_minutes))
+        const MINUTE: i128 = 60 * 1_000_000_000;
+        let age = age_nanos(now, this_time, self.today_start)?;
+        Ok(match self.minutes {
+            ComparableValue::LessThan(n) => age < i128::from(n) * MINUTE,
+            ComparableValue::MoreThan(n) => age > i128::from(n) * MINUTE,
+            ComparableValue::EqualTo(n) => -(-age).div_euclid(MINUTE) == i128::from(n),
+        })
     }
 
     pub fn new(file_time_type: FileTimeType, minutes: ComparableValue, today_start: bool) -> Self {
@@ -402,7 +343,7 @@ impl FileAgeRangeMatcher {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveTime;
+    use jiff::{civil::date, tz::TimeZone};
     use std::fs;
     use std::fs::{File, OpenOptions};
     use std::io::Read;
@@ -620,12 +561,36 @@ mod tests {
     }
 
     #[test]
-    fn get_local_midnight() {
-        let deps = FakeDependencies::new();
-        let midnight = get_time(&mut deps.new_matcher_io(), true);
-
-        let midnight = DateTime::<Local>::from(midnight);
-        assert_eq!(midnight.time(), NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+    fn daystart_uses_the_local_midnight_offset() {
+        let dir = Builder::new().tempdir().unwrap();
+        let file = File::create(dir.path().join("time")).unwrap();
+        let mut deps = FakeDependencies::new();
+        let today = FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(0), true);
+        let yesterday =
+            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(1), true);
+        let minutes =
+            FileAgeRangeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(1410), true);
+        // The US spring and autumn transitions change the offset between midnight and noon.
+        for day in [date(2024, 3, 10), date(2024, 11, 3), date(1969, 12, 31)] {
+            let local = |hour| {
+                let zoned = day
+                    .at(hour, 0, 0, 0)
+                    .to_zoned_datetime(TimeZone::system())
+                    .unwrap();
+                SystemTime::try_from(zoned).unwrap()
+            };
+            deps.set_time(local(12));
+            let midnight = local(0);
+            let half_hour = Duration::from_secs(30 * 60);
+            file.set_modified(midnight - half_hour).unwrap();
+            let entry = get_dir_entry_for(&dir.path().to_string_lossy(), "time");
+            assert!(yesterday.matches(&entry, &mut deps.new_matcher_io()));
+            assert!(!today.matches(&entry, &mut deps.new_matcher_io()));
+            file.set_modified(midnight + half_hour).unwrap();
+            let entry = get_dir_entry_for(&dir.path().to_string_lossy(), "time");
+            assert!(today.matches(&entry, &mut deps.new_matcher_io()));
+            assert!(minutes.matches(&entry, &mut deps.new_matcher_io()));
+        }
     }
 
     #[test]
@@ -736,7 +701,8 @@ mod tests {
                 // this file should already exist
                 let old_file = get_dir_entry_for("test_data", "simple");
                 let deps = FakeDependencies::new();
-                let matcher = NewerOptionMatcher::new(x_option, y_option, old_file.path());
+                let matcher =
+                    NewerOptionMatcher::new(x_option, y_option, old_file.path(), Follow::Never);
 
                 assert!(
                     matcher
@@ -749,16 +715,38 @@ mod tests {
     }
 
     #[test]
+    fn newer_xy_uses_the_reference_y_field() {
+        let dir = Builder::new().tempdir().unwrap();
+        let reference = dir.path().join("reference");
+        let atime = UNIX_EPOCH + Duration::from_secs(10_000);
+        let mtime = atime + Duration::from_secs(120);
+        File::create(&reference)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(atime)
+                    .set_modified(mtime),
+            )
+            .unwrap();
+        File::create(dir.path().join("candidate"))
+            .unwrap()
+            .set_modified(atime + Duration::from_secs(60))
+            .unwrap();
+        let entry = get_dir_entry_for(&dir.path().to_string_lossy(), "candidate");
+        let deps = FakeDependencies::new();
+        for (field, expected) in [("a", true), ("m", false)] {
+            let matcher = NewerOptionMatcher::new("m", field, &reference, Follow::Never).unwrap();
+            assert_eq!(
+                matcher.matches(&entry, &mut deps.new_matcher_io()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn newer_time_matcher() {
         let deps = FakeDependencies::new();
-        let time = deps
-            .new_matcher_io()
-            .now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            .try_into()
-            .unwrap();
+        let time = unix_nanos(deps.new_matcher_io().now());
 
         let created_matcher = NewerTimeMatcher::new(NewerOptionType::Birthed, time);
 
@@ -835,26 +823,26 @@ mod tests {
         let path = temp_dir.path().join("foo");
         let file = File::create(&path).expect("create temp file");
         let deps = FakeDependencies::new();
-        let newer = |file_time: SystemTime, millis: i64| {
+        let newer = |file_time: SystemTime, nanos: i128| {
             file.set_modified(file_time).unwrap();
             let file_info = get_dir_entry_for(&temp_dir.path().to_string_lossy(), "foo");
-            NewerTimeMatcher::new(NewerOptionType::Modified, millis)
+            NewerTimeMatcher::new(NewerOptionType::Modified, nanos)
                 .matches(&file_info, &mut deps.new_matcher_io())
         };
 
         // A file with the reference time itself is not newer.
         let t = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        assert!(!newer(t, 1_000_000_000_000));
-        assert!(newer(t, 999_999_999_999));
+        assert!(!newer(t, 1_000_000_000_000_000_000));
+        assert!(newer(t, 999_999_999_999_999_999));
 
         // Times before 1970 keep their sign.
         let t = UNIX_EPOCH - Duration::from_secs(300_000_000);
-        assert!(!newer(t, -200_000_000_000));
-        assert!(newer(t, -400_000_000_000));
+        assert!(!newer(t, -299_999_999_999_999_999));
+        assert!(newer(t, -300_000_000_000_000_001));
 
         // References far outside any file time don't panic.
-        assert!(newer(t, i64::MIN));
-        assert!(!newer(t, i64::MAX));
+        assert!(newer(t, i128::MIN));
+        assert!(!newer(t, i128::MAX));
     }
 
     #[test]
@@ -878,7 +866,7 @@ mod tests {
             FileTimeType::Modified,
         ] {
             let more_matcher =
-                FileAgeRangeMatcher::new(*time_type, ComparableValue::MoreThan(1), true);
+                FileAgeRangeMatcher::new(*time_type, ComparableValue::MoreThan(1), false);
             assert!(
                 !more_matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
                 "{}",
@@ -906,7 +894,7 @@ mod tests {
             FileTimeType::Modified,
         ] {
             let less_matcher =
-                FileAgeRangeMatcher::new(*time_type, ComparableValue::LessThan(1), true);
+                FileAgeRangeMatcher::new(*time_type, ComparableValue::LessThan(1), false);
             assert!(
                 less_matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
                 "{}",
@@ -924,7 +912,7 @@ mod tests {
         // catch file error
         let _ = fs::remove_file(&*new_file.path().to_string_lossy());
         let matcher =
-            FileAgeRangeMatcher::new(FileTimeType::Modified, ComparableValue::MoreThan(1), true);
+            FileAgeRangeMatcher::new(FileTimeType::Modified, ComparableValue::MoreThan(1), false);
         assert!(
             !matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
             "The correct situation is that the file reading here cannot be successful."

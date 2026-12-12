@@ -11,8 +11,9 @@ use std::io::{stderr, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{format::StrftimeItems, DateTime, Local};
+use jiff::{fmt::strtime, ZonedDateTime};
 
+use super::time::unix_nanos;
 use super::{FileType, Matcher, MatcherIO, StdoutErrors, WalkEntry, WalkError};
 
 #[cfg(unix)]
@@ -41,39 +42,30 @@ struct Flags {
 enum TimeFormat {
     /// Follow ctime(3).
     Ctime,
-    /// Seconds since the epoch, as a float w/ nanosecond part.
+    /// Whole Unix seconds, rounded toward negative infinity.
+    EpochSeconds,
+    /// Unix seconds and the nonnegative fractional field of a timespec.
     SinceEpoch,
     /// Follow strftime-compatible syntax
     Strftime(String),
 }
 
 impl TimeFormat {
-    fn apply(&self, time: SystemTime) -> Result<Cow<'static, str>, Box<dyn Error>> {
-        let formatted = match self {
-            Self::SinceEpoch => {
-                let duration = time.duration_since(SystemTime::UNIX_EPOCH)?;
-                format!("{}.{:09}0", duration.as_secs(), duration.subsec_nanos())
+    fn apply(&self, time: SystemTime) -> Result<String, Box<dyn Error>> {
+        let format = match self {
+            Self::SinceEpoch | Self::EpochSeconds => {
+                let nanos = unix_nanos(time);
+                let seconds = nanos.div_euclid(1_000_000_000);
+                return Ok(if *self == Self::SinceEpoch {
+                    format!("{seconds}.{:09}0", nanos.rem_euclid(1_000_000_000))
+                } else {
+                    seconds.to_string()
+                });
             }
-            Self::Ctime => {
-                const CTIME_FORMAT: &str = "%a %b %e %H:%M:%S.%f0 %Y";
-
-                DateTime::<Local>::from(time)
-                    .format(CTIME_FORMAT)
-                    .to_string()
-            }
-            Self::Strftime(format) => {
-                // Handle a special case
-                // GNU prints a fixed-width fraction: dot, nine nanosecond
-                // digits, plus a trailing literal zero. chrono's `%.f` would
-                // drop the fraction (and the dot) entirely when it is zero.
-                let custom_format = format.replace("%+", "%Y-%m-%d+%H:%M:%S.%f0");
-                DateTime::<Local>::from(time)
-                    .format(&custom_format)
-                    .to_string()
-            }
+            Self::Ctime => "%a %b %e %T.%9f0 %Y",
+            Self::Strftime(format) => format.as_str(),
         };
-
-        Ok(formatted.into())
+        Ok(strtime::format(format, &ZonedDateTime::try_from(time)?)?)
     }
 }
 
@@ -268,22 +260,25 @@ impl FormatStringParser<'_> {
     }
 
     fn parse_time_specifier(&mut self, first: char) -> Result<TimeFormat, Box<dyn Error>> {
-        match self.advance_one()? {
-            '@' => Ok(TimeFormat::SinceEpoch),
-            'S' => Ok(TimeFormat::Strftime("%S.%f0".to_string())),
-            c => {
-                // We can't store the parsed items inside TimeFormat, because the items
-                // take a reference to the full format string, but we still try to parse
-                // it here so that errors get caught early.
-                let format = format!("%{c}");
-                match StrftimeItems::new(&format).next() {
-                    None | Some(chrono::format::Item::Error) => {
-                        Err(format!("Invalid time specifier: %{first}{c}").into())
-                    }
-                    Some(_item) => Ok(TimeFormat::Strftime(format)),
-                }
+        let format = match self.advance_one()? {
+            '@' => return Ok(TimeFormat::SinceEpoch),
+            's' => return Ok(TimeFormat::EpochSeconds),
+            // GNU find appends a literal zero after all nine nanosecond digits.
+            '+' => "%F+%T.%9f0",
+            'S' => "%S.%9f0",
+            'T' | 'X' => "%T.%9f0",
+            // Spell out the C locale forms rather than Jiff's unknown locale.
+            'c' => "%a %b %e %T %Y",
+            'r' => "%I:%M:%S %p",
+            'x' => "%D",
+            'v' => "%e-%b-%Y",
+            'f' => "%9f",
+            c if "%ABCDFGHIMPRUVWYZabdeghjklmnpqtuwyz".contains(c) => {
+                return Ok(TimeFormat::Strftime(format!("%{c}")));
             }
-        }
+            c => return Err(format!("Invalid time specifier: %{first}{c}").into()),
+        };
+        Ok(TimeFormat::Strftime(format.to_owned()))
     }
 
     fn parse_format_specifier(&mut self) -> Result<FormatComponent, Box<dyn Error>> {
@@ -432,12 +427,6 @@ impl<'entry> From<&'static str> for FormatContent<'entry> {
     }
 }
 
-impl<'entry> From<Cow<'static, str>> for FormatContent<'entry> {
-    fn from(value: Cow<'static, str>) -> Self {
-        Self::Text(value)
-    }
-}
-
 struct FormatString {
     components: Vec<FormatComponent>,
 }
@@ -581,13 +570,8 @@ fn format_directive<'entry>(
         FormatDirective::ChangeTime(tf) => tf.apply(meta()?.modified()?)?.into(),
         #[cfg(unix)]
         FormatDirective::ChangeTime(tf) => {
-            use std::time::Duration;
-
-            let meta = meta()?;
-            let ctime = SystemTime::UNIX_EPOCH
-                + Duration::from_secs(meta.ctime() as u64)
-                + Duration::from_nanos(meta.ctime_nsec() as u64);
-            tf.apply(ctime)?.into()
+            use super::time::ChangeTime;
+            tf.apply(meta()?.changed()?)?.into()
         }
 
         FormatDirective::Depth => file_info.depth().to_string().into(),
@@ -872,7 +856,7 @@ mod tests {
     use std::fs::File;
     use std::io::{ErrorKind, Write};
 
-    use chrono::{Duration, TimeZone};
+    use jiff::{civil::date, tz::TimeZone};
     use tempfile::Builder;
 
     use super::*;
@@ -1499,27 +1483,28 @@ mod tests {
         let temp_dir_path = temp_dir.path().to_string_lossy();
         let new_file_name = "newFile";
         let file_path = temp_dir.path().join(new_file_name);
-        File::create(&file_path).expect("create temp file");
-
-        let mtime = chrono::Local
-            .with_ymd_and_hms(2000, 1, 15, 9, 30, 21)
+        let mtime = date(2000, 1, 15)
+            .at(9, 30, 21, 2_000_000)
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap();
+        File::create(&file_path)
             .unwrap()
-            + Duration::nanoseconds(2_000_000);
-        filetime::set_file_mtime(
-            &file_path,
-            filetime::FileTime::from_unix_time(mtime.timestamp(), mtime.timestamp_subsec_nanos()),
-        )
-        .expect("set temp file mtime");
+            .set_modified(SystemTime::try_from(&mtime).unwrap())
+            .unwrap();
 
         let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
         let deps = FakeDependencies::new();
 
-        let matcher = Printf::new("%t,%T@,%TF", None).unwrap();
+        let matcher = Printf::new("%t,%T@,%TF,%TS,%TT,%TX,%Tx,%Tr,%Tc", None).unwrap();
         assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
         assert_eq!(
             format!(
-                "Sat Jan 15 09:30:21.0020000000 2000,{}.0020000000,2000-01-15",
-                mtime.timestamp()
+                concat!(
+                    "Sat Jan 15 09:30:21.0020000000 2000,{}.0020000000,2000-01-15,",
+                    "21.0020000000,09:30:21.0020000000,09:30:21.0020000000,",
+                    "01/15/00,09:30:21 AM,Sat Jan 15 09:30:21 2000"
+                ),
+                mtime.timestamp().as_second()
             ),
             deps.get_output_as_string()
         );
@@ -1531,16 +1516,14 @@ mod tests {
         let temp_dir_path = temp_dir.path().to_string_lossy();
         let new_file_name = "newFile";
         let file_path = temp_dir.path().join(new_file_name);
-        File::create(&file_path).expect("create temp file");
-
-        let mtime = chrono::Local
-            .with_ymd_and_hms(2000, 1, 2, 9, 30, 21)
+        let mtime = date(2000, 1, 2)
+            .at(9, 30, 21, 0)
+            .to_zoned_datetime(TimeZone::system())
             .unwrap();
-        filetime::set_file_mtime(
-            &file_path,
-            filetime::FileTime::from_unix_time(mtime.timestamp(), 0),
-        )
-        .expect("set temp file mtime");
+        File::create(&file_path)
+            .unwrap()
+            .set_modified(mtime.try_into().unwrap())
+            .unwrap();
 
         let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
         let deps = FakeDependencies::new();
@@ -1560,7 +1543,7 @@ mod tests {
         let temp_dir_path = temp_dir.path().to_string_lossy();
         let new_file_name = "newFile";
         let file_path = temp_dir.path().join(new_file_name);
-        File::create(&file_path).expect("create temp file");
+        let file = File::create(&file_path).unwrap();
 
         // GNU findutils always prints a dot and ten fractional digits, even
         // for timestamps that fall on a whole second.
@@ -1568,18 +1551,11 @@ mod tests {
             (0, "2000-01-15+09:30:21.0000000000"),
             (500_000_000, "2000-01-15+09:30:21.5000000000"),
         ] {
-            let mtime = chrono::Local
-                .with_ymd_and_hms(2000, 1, 15, 9, 30, 21)
-                .unwrap()
-                + Duration::nanoseconds(nanos);
-            filetime::set_file_mtime(
-                &file_path,
-                filetime::FileTime::from_unix_time(
-                    mtime.timestamp(),
-                    mtime.timestamp_subsec_nanos(),
-                ),
-            )
-            .expect("set temp file mtime");
+            let mtime = date(2000, 1, 15)
+                .at(9, 30, 21, nanos)
+                .to_zoned_datetime(TimeZone::system())
+                .unwrap();
+            file.set_modified(mtime.try_into().unwrap()).unwrap();
 
             let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
             let deps = FakeDependencies::new();
@@ -1588,6 +1564,20 @@ mod tests {
             assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
             assert_eq!(expected_time, deps.get_output_as_string());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn printf_negative_epoch_uses_timespec_fields() {
+        let dir = Builder::new().tempdir().unwrap();
+        let file = File::create(dir.path().join("before")).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH - std::time::Duration::from_millis(125))
+            .unwrap();
+        let entry = get_dir_entry_for(&dir.path().to_string_lossy(), "before");
+        let deps = FakeDependencies::new();
+        let matcher = Printf::new("%T@ %Ts %.5T@", None).unwrap();
+        assert!(matcher.matches(&entry, &mut deps.new_matcher_io()));
+        assert_eq!(deps.get_output_as_string(), "-1.8750000000 -1 -1.87");
     }
 
     #[test]
