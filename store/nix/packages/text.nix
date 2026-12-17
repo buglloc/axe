@@ -124,15 +124,15 @@
             subPackage = ".";
           }
         else (packageSetFor system pkgs).yq-go
-      ).overrideAttrs (old: {
-        version = "4.54.3";
+      ).overrideAttrs (final: old: {
+        version = "4.55.1";
         src = buildPkgs.fetchFromGitHub {
           owner = "mikefarah";
           repo = "yq";
-          tag = "v4.54.3";
-          hash = "sha256-zY37LwHXyuDVILM0bN+2jhN99zQ65hPigV9YanWtPLk=";
+          tag = "v${final.version}";
+          hash = "sha256-3pHISA4M120wj3g5X2CLcX2xv2ZLPDSV1aRIXmaIkBw=";
         };
-        vendorHash = "sha256-YSmd0X/xlT1L6iGinCNs58k5h/8kxOCigEuDk5y0T+k=";
+        vendorHash = "sha256-EVdj3BdTJLXZHFvqYJEI1yJ1my+wTk1qq7n49RjQam4=";
         patches = (old.patches or []) ++ [../patches/yq-json-error-test.patch];
         env = (old.env or {}) // {CGO_ENABLED = 0;};
         nativeBuildInputs = builtins.filter (input: input != buildPkgs.pandoc && input != buildPkgs.installShellFiles) (old.nativeBuildInputs or []);
