@@ -508,7 +508,12 @@
     (staticSet.bind.override {
       enableGSSAPI = false;
       inherit openssl;
-    }).overrideAttrs (old: {
+    }).overrideAttrs (final: old: {
+      version = "9.20.32";
+      src = buildPkgs.fetchurl {
+        url = "https://downloads.isc.org/isc/bind9/${final.version}/bind-${final.version}.tar.xz";
+        hash = "sha256-MJsazdgs99oNQ8LUttmVpB+HZN7J338hSs3XQRmbvzw=";
+      };
       outputs = ["out"];
       nativeBuildInputs = (old.nativeBuildInputs or []) ++ [buildPkgs.xxd];
       buildInputs = [
