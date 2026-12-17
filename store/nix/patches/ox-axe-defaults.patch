@@ -1,17 +1,18 @@
 diff --git a/src/main.rs b/src/main.rs
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -50,5 +50,6 @@
+@@ -56,9 +56,8 @@
 -    // Activate configuration assistant if applicable
--    let no_config = Config::get_user_provided_config(&cli.config_path).is_none();
--    if no_config || cli.flags.config_assist {
-+    // Keep the configuration assistant opt-in. Built-in defaults are sufficient
-+    // when the user has not created a configuration file.
++    // Use built-in defaults unless the user requests the configuration assistant.
+     let mut user_config = Config::get_user_provided_config(&cli.config_path);
+-    let no_config = user_config.is_none();
+-    if (no_config && stdin.is_none()) || cli.flags.config_assist {
+-        if let Err(err) = Assistant::run(no_config) {
 +    if cli.flags.config_assist {
-+        let no_config = Config::get_user_provided_config(&cli.config_path).is_none();
-         if let Err(err) = Assistant::run(no_config) {
++        if let Err(err) = Assistant::run(user_config.is_none()) {
              panic!("{err:?}");
          }
+         user_config = Config::get_user_provided_config(&cli.config_path);
      }
 diff --git a/src/plugin/bootstrap.lua b/src/plugin/bootstrap.lua
 --- a/src/plugin/bootstrap.lua

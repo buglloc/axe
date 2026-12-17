@@ -1,5 +1,6 @@
 {
   mkNixpkgsBinary,
+  buildPkgs,
   portableSystems,
   packageSetFor,
   targetStrip,
@@ -13,11 +14,21 @@ mkNixpkgsBinary {
   darwinSystemLibraries = ["libiconv.2.dylib"];
   packageFor = system: pkgs: let
     packageSet = packageSetFor system pkgs;
+    ox = packageSet.ox.overrideAttrs (final: _: {
+      version = "0.8.0";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "curlpipe";
+        repo = "ox";
+        tag = final.version;
+        hash = "sha256-qVFEQ8t6zbhZySVqgQLFk/9LRB9R21YJESC3N4QBybg=";
+      };
+      cargoHash = "sha256-0t6Dqu1MctwtFEh2YCxS5cIFsyCheKu/zjVxMSPZ7wQ=";
+    });
   in
     if system == "aarch64-darwin"
-    then packageSet.ox
+    then ox
     else
-      packageSet.ox.overrideAttrs (old: {
+      ox.overrideAttrs (old: {
         env =
           (old.env or {})
           // {
