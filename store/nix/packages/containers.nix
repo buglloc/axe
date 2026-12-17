@@ -58,7 +58,10 @@
     });
 
   dockerMinimal = system: packageSet:
-    (packageSet.docker-client.override {
+    (packageSet.docker-client.override rec {
+      version = "29.10.2";
+      cliRev = "v${version}";
+      cliHash = "sha256-ajyh8IE1KxnjL4xyJMMfYwX/tr6ag8DWTCwvT8LDCHI=";
       buildxSupport = false;
       composeSupport = false;
       clientOnly = true;
