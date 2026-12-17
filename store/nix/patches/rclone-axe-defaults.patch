@@ -158,8 +158,8 @@ diff --git a/cmd/version/version.go b/cmd/version/version.go
 diff --git a/fs/rc/rc.go b/fs/rc/rc.go
 --- a/fs/rc/rc.go
 +++ b/fs/rc/rc.go
-@@ -44,36 +44,6 @@
- 	Help:    "Don't require auth for certain methods",
+@@ -49,36 +49,6 @@
+ 	Help:    "Extra host name accepted in the Host header of unauthenticated requests over loopback",
  	Groups:  "RC",
  }, {
 -	Name:    "rc_web_gui",
@@ -195,10 +195,10 @@ diff --git a/fs/rc/rc.go b/fs/rc/rc.go
  	Name:    "rc_enable_metrics",
  	Default: false,
  	Help:    "Enable the Prometheus metrics path at the remote control server",
-@@ -112,11 +82,6 @@
- 	Serve               bool                   `config:"rc_serve"`                   // set to serve files from remotes
+@@ -118,11 +88,6 @@
  	ServeNoModTime      bool                   `config:"rc_serve_no_modtime"`        // don't read the modification time
  	NoAuth              bool                   `config:"rc_no_auth"`                 // set to disable auth checks on methods which require it
+ 	AllowHost           []string               `config:"rc_allow_host"`              // extra Host names accepted over loopback without auth, "*" for any
 -	WebUI               bool                   `config:"rc_web_gui"`                 // set to launch the web ui **DEPRECATED**
 -	WebGUIUpdate        bool                   `config:"rc_web_gui_update"`          // set to check new update **DEPRECATED**
 -	WebGUIForceUpdate   bool                   `config:"rc_web_gui_force_update"`    // set to force download new update **DEPRECATED**
@@ -216,9 +216,9 @@ diff --git a/cmd/all/all.go b/cmd/all/all.go
  	_ "github.com/rclone/rclone/cmd/gitannex"
 -	_ "github.com/rclone/rclone/cmd/gui"
  	_ "github.com/rclone/rclone/cmd/hashsum"
+ 	_ "github.com/rclone/rclone/cmd/index"
  	_ "github.com/rclone/rclone/cmd/link"
- 	_ "github.com/rclone/rclone/cmd/listremotes"
-@@ -56,7 +55,6 @@
+@@ -57,7 +56,6 @@
  	_ "github.com/rclone/rclone/cmd/reveal"
  	_ "github.com/rclone/rclone/cmd/rmdir"
  	_ "github.com/rclone/rclone/cmd/rmdirs"
@@ -237,8 +237,7 @@ diff --git a/cmd/cmd.go b/cmd/cmd.go
  	"sync"
  	"time"
  
-@@ -560,10 +559,7 @@
- 	if err := registerEnumFlagCompletions(Root); err != nil {
+@@ -561,9 +560,6 @@
  		fs.Fatalf(nil, "Failed to register flag completions: %v", err)
  	}
  	if err := Root.Execute(); err != nil {
@@ -262,7 +261,7 @@ diff --git a/fs/rc/rcserver/rcserver.go b/fs/rc/rcserver/rcserver.go
  	"fmt"
  	"mime"
  	"net/http"
-@@ -26,7 +24,6 @@
+@@ -27,7 +25,6 @@
  	"github.com/rclone/rclone/fs/rc/jobs"
  	libhttp "github.com/rclone/rclone/lib/http"
  	"github.com/rclone/rclone/lib/http/serve"
@@ -270,13 +269,14 @@ diff --git a/fs/rc/rcserver/rcserver.go b/fs/rc/rcserver/rcserver.go
  )
  
  // Start the remote control server if configured
-@@ -55,14 +52,12 @@
+@@ -56,15 +53,13 @@
  	ctx            context.Context // for global config
  	server         *libhttp.Server
  	files          http.Handler
 -	pluginsHandler http.Handler
  	opt            *rc.Options
  	noAuth         bool // snapshot of opt.NoAuth at startup to prevent runtime mutation
+ 	crossOrigin    *http.CrossOriginProtection
  }
  
  func newServer(ctx context.Context, opt *rc.Options, mux *http.ServeMux) (*Server, error) {
@@ -285,7 +285,7 @@ diff --git a/fs/rc/rcserver/rcserver.go b/fs/rc/rcserver/rcserver.go
  	// Add some more mime types which are often missing
  	_ = mime.AddExtensionType(".wasm", "application/wasm")
  	_ = mime.AddExtensionType(".js", "application/javascript")
-@@ -71,16 +66,13 @@
+@@ -73,16 +68,13 @@
  	if opt.Files != "" {
  		fs.Logf(nil, "Serving files from %q", opt.Files)
  		fileHandler = http.FileServer(http.Dir(opt.Files))
@@ -301,8 +301,8 @@ diff --git a/fs/rc/rcserver/rcserver.go b/fs/rc/rcserver/rcserver.go
  		noAuth:         opt.NoAuth,
  	}
  
- 	var err error
-@@ -122,35 +114,6 @@
+ 	// Refuse cross-origin POSTs from browsers so a web page can't
+@@ -142,35 +134,6 @@
  
  	for _, URL := range s.server.URLs() {
  		fs.Logf(nil, "Serving remote control on %s", URL)
@@ -321,7 +321,7 @@ diff --git a/fs/rc/rcserver/rcserver.go b/fs/rc/rcserver/rcserver.go
 -				loginToken := user + ":" + pass
 -				parameters := url.Values{}
 -				encodedToken := base64.URLEncoding.EncodeToString([]byte(loginToken))
--				fs.Debugf(nil, "login_token %q", encodedToken)
+-				fs.Debugf(nil, "login_token %s", fs.RedactValue(fs.GetConfig(s.ctx), encodedToken))
 -				parameters.Add("login_token", encodedToken)
 -				openURL.RawQuery = parameters.Encode()
 -				openURL.RawPath = "/#/login"
@@ -413,7 +413,7 @@ diff --git a/backend/drive/drive.go b/backend/drive/drive.go
  		if err != nil {
  			return nil, fmt.Errorf("couldn't create Drive v2 client: %w", err)
  		}
-@@ -3432,12 +3432,12 @@
+@@ -3445,12 +3445,12 @@
  		return fmt.Errorf("drive: failed when making oauth client: %w", err)
  	}
  	f.client = oAuthClient
