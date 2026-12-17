@@ -5,13 +5,13 @@
   packageSetFor,
   ...
 }: let
-  version = "1.6.4";
-  commit = "80b8073f0ec41a1dc24332301896931d4bf2f460";
+  version = "1.7.0";
+  commit = "5a5207bf3db1dc47c367d0713927e3144e9515a5";
   src = buildPkgs.fetchFromGitHub {
     owner = "deveshctl";
     repo = "layerx";
     tag = "v${version}";
-    hash = "sha256-JHp6LAE/e63jHPxuSSi2qdrXyLuQEr+8BQq+O0Fi1To=";
+    hash = "sha256-owhyETgubSQbEhmjCJJY05s4Jz4qaISN7qvNvJw6Re4=";
   };
 
   packageFor = system: pkgs: let
@@ -23,7 +23,7 @@
     package = packageSet.buildGo127Module {
       pname = "layerx";
       inherit version src;
-      vendorHash = "sha256-j79xFXZ5TsjaTs8WJfmiWDf3tIX0mrxLOmkZjl7NewM=";
+      vendorHash = "sha256-xyEz8IeD5yU5BqEceGbzLCIRWOHTRiniwUVOak5y2iA=";
       subPackages = ["."];
       env.CGO_ENABLED = 0;
       ldflags = [
@@ -32,7 +32,7 @@
         "-linkmode=internal"
         "-X main.version=${version}"
         "-X main.commit=${commit}"
-        "-X main.date=2026-10-19T10:05:39Z"
+        "-X main.date=2026-12-15T03:49:34Z"
       ];
       doCheck = system == "x86_64-linux";
       checkPhase = ''
