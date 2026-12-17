@@ -4,20 +4,20 @@
   ...
 }: let
   pythonVersion = "3.14";
-  version = "3.14.10-web.3";
+  version = "3.14.11-web.1";
 
   pythonSources = {
     aarch64-linux = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-aarch64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
-      hash = "sha256-Eq+8fIxqxKNwbcJgekJq1UcoD9M0ahYcSRLfuZf5B/0=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-aarch64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
+      hash = "sha256-P8n5iO8H0cBX6t2icdyOtLei0IWzRu9PJ7wFF04j0+s=";
     };
     aarch64-darwin = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-aarch64-apple-darwin-pgo%2Blto-full.tar.zst";
-      hash = "sha256-E9N9e795vEKRDkoz5Z4sJ3/4M2naQkb8+96hWdqgZrU=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-aarch64-apple-darwin-pgo%2Blto-full.tar.zst";
+      hash = "sha256-OmlBvux39trlFjtRRJjz6AJVfpoZwRR9XIZUoyfHwnM=";
     };
     x86_64-linux = {
-      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.14.10%2B20261201-x86_64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
-      hash = "sha256-5N1ERdaIQp0hGIEVFba0lCsJduqcjDRDR5SoWfnc8Aw=";
+      url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-musl-lto%2Bstatic-full.tar.zst";
+      hash = "sha256-TZ9o0RMONKwLHOS4IU+W1xrQHeFw0iEb3wsQn9iSbYA=";
     };
   };
 
@@ -63,9 +63,9 @@
       hash = "sha256-ZzTc90LO1ugBjkXT+fdyiXW2s+EIWiTz4sBWBp2Fi9E=";
     }
     {
-      name = "idna-3.21-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl";
-      hash = "sha256-OHqwu+oe56GW6lsk6wB7rQJCzDEn/pZxOTmUK8nnINc=";
+      name = "idna-3.22-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl";
+      hash = "sha256-MaMa8TMtcQA4NLunXWrONrXGiTKifoA9dF0/sOeJiOQ=";
     }
     {
       name = "requests-2.34.2-py3-none-any.whl";
@@ -73,9 +73,9 @@
       hash = "sha256-Kg1gwXL4OsarMeRVSQbA87NYjTe1y5ObHAYfSQfieOA=";
     }
     {
-      name = "soupsieve-4.1.4-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/e6/50/3ff53ec2d16bac3a7b21def7c2773a32a5aebe45d01c6adf96b685cb6504/soupsieve-4.1.4-py3-none-any.whl";
-      hash = "sha256-A7uxaRXB4TpHRv3ISpflmZiIquMghRZgTXv8eGq6Cu8=";
+      name = "soupsieve-4.1.5-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/c5/3b/91a60d8304276888a5f4cbf0430de9d8fe68e5ac15e0721f858d368c4011/soupsieve-4.1.5-py3-none-any.whl";
+      hash = "sha256-3IJsh52hml9LrFvDJtvwKXLqrp+2PaM3N/+hdhEuBz4=";
     }
     {
       name = "typing_extensions-4.16.0-py3-none-any.whl";
@@ -83,9 +83,9 @@
       hash = "sha256-SByqSBN06BPBsXatoU6X8fZ6RTnOnP6z81DXjWNwwug=";
     }
     {
-      name = "urllib3-2.8.0-py3-none-any.whl";
-      url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl";
-      hash = "sha256-DPPK5WjTaqlXayjfs18RMo8cuXTKdkfZR167hsdaxuM=";
+      name = "urllib3-2.8.1-py3-none-any.whl";
+      url = "https://files.pythonhosted.org/packages/2a/6c/4df62db7d535c9b55abf7dfc92f86f15234eb82f7f45ce9ffc2be9f70743/urllib3-2.8.1-py3-none-any.whl";
+      hash = "sha256-EuF6Hs9aS5LIW1DkPGJLA5Azvw/625j3fNjlP6V7BDU=";
     }
     {
       name = "websockets-17.4-py3-none-any.whl";
