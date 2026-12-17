@@ -89,14 +89,14 @@
         else packageSetFor target pkgs;
     in
       packageSet.ast-grep.overrideAttrs (final: old: {
-        version = "0.51.3";
+        version = "0.51.4";
         src = buildPkgs.fetchFromGitHub {
           owner = "ast-grep";
           repo = "ast-grep";
           tag = final.version;
-          hash = "sha256-GAWLOX5e12YOpYGBK9Oq7xtsKU3EpejyBzoEGP+zivI=";
+          hash = "sha256-e633y2CVjNMq7yBt9XsLiLMc+CS3Q0pKUDqE/5sW/SM=";
         };
-        cargoHash = "sha256-HklIyYa3lGwlrDgiUMUZCE95mf8h83TJofDP9QcSRL0=";
+        cargoHash = "sha256-O97jE3GbRtG6tLRp1TAn+mc3KFfGsYu1C5l93iUPrOI=";
         # Static musl cannot run the package's dynamic-language test suite.
         doCheck = target != "x86_64-linux" && old.doCheck;
       });
