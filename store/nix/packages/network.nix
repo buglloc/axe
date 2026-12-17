@@ -854,7 +854,7 @@ in {
   };
 
   yc = let
-    version = "1.51.0";
+    version = "1.54.0";
     base = "https://storage.yandexcloud.net/yandexcloud-yc/release/${version}";
   in
     mkUpstreamBinaries {
@@ -864,16 +864,16 @@ in {
       sources = {
         x86_64-linux = {
           url = "${base}/linux/amd64/yc";
-          hash = "sha256-Q4KttOag7CW1BkTu4ACslc4wRRs/OnRQmg7mbeGnnng=";
+          hash = "sha256-rR13ZKIwSSTKX9cCu385LdK8zdkJe/cXaMqQXVCaJuY=";
         };
         aarch64-linux = {
           url = "${base}/linux/arm64/yc";
-          hash = "sha256-+uXgPAQP3bS14K9JtdNNBTofHDi/0dPLY9jfu77W68o=";
+          hash = "sha256-9zcqHiGN3q1BHMAM3kfZ1v3vA77GHu2/HrXf5YjoPhw=";
           buildSystem = "x86_64-linux";
         };
         aarch64-darwin = {
           url = "${base}/darwin/arm64/yc";
-          hash = "sha256-j53CUlQFlgxmOMeUaMGkpoE/bdPiBBPi5rlsa3KRc+E=";
+          hash = "sha256-0cypnjZCMSwtUj4iyKbHO4DDAR4jFOAnCG0seznsSrU=";
           buildSystem = "x86_64-linux";
         };
       };
