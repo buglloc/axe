@@ -2503,12 +2503,16 @@ impl Compiler {
             match_nul: false,
         };
         let translated = translate_pattern_full(pattern, syntax).map_err(Error::Parse)?;
-        // Class members and escaped literals are not alternation operators.
-        // Select the backend after parsing, keeping sandbox compilation bounded.
-        let kind = if translated.needs_onig && !self.sandbox {
+        // Only Rust regex can mix raw byte literals and Unicode character
+        // steps. Backreferences require Oniguruma, with one encoding throughout.
+        let mixed = translated.raw_literal && (translated.char_steps || case_insensitive);
+        let use_onig = translated.backref || (translated.alternation && !mixed);
+        let kind = if use_onig && !self.sandbox {
+            let onig_bytes = bytes || translated.raw_literal;
             let posix = translate_pattern_full(
                 pattern,
                 Syntax {
+                    bytes: onig_bytes,
                     onig: true,
                     ..syntax
                 },
@@ -2518,7 +2522,7 @@ impl Compiler {
                 &posix.regex,
                 case_insensitive,
                 multiline,
-                !bytes,
+                !onig_bytes,
             )?)
         } else {
             let flags = RegexFlags {

@@ -12,6 +12,8 @@ upstream revision `4c88f55e086ba2fd9ecffb20a27d25437f6dc0e0`
   convert case and transliterate one byte at a time. In UTF-8 locales, a
   pattern containing invalid script bytes still uses byte matching.
 - Use Oniguruma for pattern backreferences and leftmost-longest alternation.
+  Alternations that mix raw byte escapes with Unicode character steps use
+  Rust regex instead. Backreferences with raw literals use byte matching.
   `--sandbox` retains upstream's size-limited Rust regex engine, which rejects
   pattern backreferences.
 - Keep empty-match substitution progress on character boundaries in UTF-8

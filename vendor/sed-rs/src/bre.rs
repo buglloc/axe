@@ -369,8 +369,10 @@ pub(crate) struct Syntax {
 
 /// A translated pattern.
 pub(crate) struct Translated {
-    /// Pattern backreferences or alternation requiring a longest match.
-    pub needs_onig: bool,
+    pub backref: bool,
+    pub alternation: bool,
+    /// A byte literal outside a class that isn't part of a UTF-8 character.
+    pub raw_literal: bool,
     /// The Rust regex.
     pub regex: String,
     /// Whether GNU sed (glibc) matches the pattern a character at a time
@@ -423,7 +425,9 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
     // Where in `out` each open group starts, and `char_steps` before it.
     let mut groups: Vec<(usize, bool)> = Vec::new();
     let mut group_count = 0;
-    let mut needs_onig = false;
+    let mut backref = false;
+    let mut alternation = false;
+    let mut raw_literal = false;
     // See Translated::char_steps; and its value before the last atom, to
     // undo it when that atom is repeated zero times.
     let mut char_steps = false;
@@ -454,7 +458,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                         continue;
                     }
                     '|' if !extended => {
-                        needs_onig = true;
+                        alternation = true;
                         out.push('|');
                         at_subexpr_start = true;
                         piece = Piece::None;
@@ -532,7 +536,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                     }
                     // Backreferences are handled by Oniguruma.
                     '1'..='9' => {
-                        needs_onig = true;
+                        backref = true;
                         out.push('\\');
                         out.push(next);
                     }
@@ -544,7 +548,10 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                             out.push(whole);
                             i += crate::raw::JOINED_LEN - 1;
                         }
-                        None => push_literal(&mut out, other, syntax),
+                        None => {
+                            raw_literal |= crate::raw::raw_byte(other).is_some();
+                            push_literal(&mut out, other, syntax);
+                        }
                     },
                 }
             }
@@ -613,7 +620,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                 continue;
             }
             '|' if extended => {
-                needs_onig = true;
+                alternation = true;
                 out.push('|');
                 i += 1;
                 at_subexpr_start = true;
@@ -680,6 +687,7 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
                     out.push(whole);
                     i += crate::raw::JOINED_LEN;
                 } else {
+                    raw_literal = true;
                     push_literal(&mut out, c, syntax);
                     i += 1;
                 }
@@ -708,7 +716,9 @@ pub(crate) fn translate_pattern_full(pattern: &str, syntax: Syntax) -> Result<Tr
         }
     }
     Ok(Translated {
-        needs_onig,
+        backref,
+        alternation,
+        raw_literal,
         regex: out,
         for_address,
         char_steps,

@@ -579,6 +579,9 @@ fn utf8_matching_keeps_invalid_bytes_outside_character_matches() {
     let mixed = b"\xc3\xa9\xff\xce\xa9\n";
     for (script, input, expected) in [
         ("s/a/A/", b"a\n".as_slice(), b"A\n".as_slice()),
+        (r"s/\xa9.*\|b/-/Ig", b"\xc3\xa9b\xa9b\n", b"\xc3\xa9--\n"),
+        (r"s/\(\xff\)\1/X/g", b"\xff\xffa\n", b"Xa\n"),
+        (r"s/\xff\|bb\|bbb/X/g", b"\xffbbb\n", b"XX\n"),
         ("/./d", b"a\n\xff\n", b"\xff\n"),
         ("/./d", b"\xe2\x82\n", b"\xe2\x82\n"),
         ("s/./X/g", mixed.as_slice(), b"X\xffX\n"),
