@@ -58,11 +58,8 @@ pub mod cli;
 pub mod command;
 pub mod engine;
 pub mod error;
-mod in_place;
-mod input;
-mod output;
+mod raw;
 mod regex;
-mod replacement;
 
 pub use cli::Options;
 pub use error::{Error, Result};
@@ -92,15 +89,33 @@ use std::io;
 /// ```
 pub struct Sed {
     options: Options,
-    script: Vec<u8>,
+    script: command::Script,
 }
 
 impl Sed {
-    pub fn new<S: AsRef<[u8]>>(script: S) -> Result<Self> {
-        let script = script.as_ref().to_vec();
-        let cmds = command::parse(&script)?;
+    /// Create a new `Sed` instance from a sed script string.
+    ///
+    /// The script is parsed and its regexes compiled at once, and an error
+    /// is returned if it is valid neither with basic nor with extended
+    /// regular expressions. Which of the two applies is only known once
+    /// [`extended_regexp`](Self::extended_regexp) has (or hasn't) been
+    /// called, so a script that is valid in just the other one fails at
+    /// `eval*` time, which recompiles with the current options. So does one
+    /// whose regexes are too big, as the limit depends on
+    /// [`sandbox`](Self::sandbox).
+    pub fn new(script: impl AsRef<[u8]>) -> Result<Self> {
+        let script = command::Script::new(script);
+        let cmds = script.parse()?;
         let opts = Options::default();
-        let _ = engine::Engine::new(cmds, &opts)?;
+        if let Err(basic) = engine::Engine::check(cmds.clone(), &opts) {
+            let extended = Options {
+                extended_regexp: true,
+                ..Options::default()
+            };
+            if engine::Engine::check(cmds, &extended).is_err() {
+                return Err(basic);
+            }
+        }
 
         Ok(Self {
             options: opts,
@@ -129,6 +144,20 @@ impl Sed {
         self
     }
 
+    /// Reject commands that reach outside the input: `e` and the `e` flag
+    /// of `s` (which run shell commands), and `r`, `R`, `w`, `W` and the
+    /// `w` flag of `s` (which read or write files). Equivalent to
+    /// `--sandbox`. Turn this on for any script you don't trust.
+    ///
+    /// ```rust
+    /// let mut sed = sed_rs::Sed::new("s/.*/id/e").unwrap();
+    /// assert!(sed.sandbox(true).eval("x\n").is_err());
+    /// ```
+    pub fn sandbox(&mut self, yes: bool) -> &mut Self {
+        self.options.sandbox = yes;
+        self
+    }
+
     /// Evaluate the script against the given input string and return
     /// the output as a `String`.
     pub fn eval(&self, input: &str) -> Result<String> {
@@ -136,23 +165,28 @@ impl Sed {
             .map_err(|error| Error::Io(io::Error::new(io::ErrorKind::InvalidData, error)))
     }
 
-    /// Evaluate the script against raw bytes without changing their encoding.
+    /// Evaluate a byte stream without recoding the output.
     pub fn eval_bytes(&self, input: &[u8]) -> Result<Vec<u8>> {
-        let commands = command::parse(&self.script)?;
-        let engine = engine::Engine::new(commands, &self.options)?;
-        let reader = io::BufReader::new(io::Cursor::new(input));
         let mut output = Vec::new();
-        engine.process_stream(reader, &mut output)?;
+        self.engine()?.process_stream(input, &mut output)?;
         Ok(output)
     }
 
     /// Evaluate the script by reading from a [`std::io::Read`] source
     /// and writing to a [`std::io::Write`] sink.
     pub fn eval_stream<R: io::Read, W: io::Write>(&self, reader: R, writer: &mut W) -> Result<i32> {
-        let commands = command::parse(&self.script)?;
-        let engine = engine::Engine::new(commands, &self.options)?;
+        let engine = self.engine()?;
         let buf_reader = io::BufReader::new(reader);
         engine.process_stream(buf_reader, writer)
+    }
+
+    /// Compile the script with the current options. A script whose first
+    /// line is `#n` implies [`quiet`](Self::quiet), as POSIX requires.
+    fn engine(&self) -> Result<engine::Engine> {
+        let commands = self.script.parse()?;
+        let mut options = self.options.clone();
+        options.quiet |= self.script.requests_quiet();
+        engine::Engine::new(commands, &options)
     }
 }
 
@@ -160,6 +194,10 @@ impl Sed {
 ///
 /// This is the simplest way to use the library. For repeated use with
 /// the same script, prefer [`Sed::new`] to avoid re-parsing.
+///
+/// The script has full sed powers, including running shell commands (`e`,
+/// `s///e`) and reading or writing files (`r`, `w`, ...). For a script
+/// from an untrusted source, use [`Sed`] with [`Sed::sandbox`] instead.
 ///
 /// # Examples
 ///
@@ -187,6 +225,22 @@ mod tests {
     #[test]
     fn eval_global() {
         assert_eq!(eval("s/o/0/g", "foo\n").unwrap(), "f00\n");
+    }
+
+    #[test]
+    fn new_takes_no_more_memory_than_a_sandbox() {
+        // 256 MiB for each line if `new` compiled them in full.
+        let script: String = (900..1000)
+            .map(|n| format!("/\\w\\{{1,{n}\\}}/p\n"))
+            .collect();
+        let mut sed = Sed::new(&script).unwrap();
+        assert!(sed.sandbox(true).eval("x\n").is_err());
+        // The rest of the script is still checked.
+        assert!(Sed::new(&format!("{script}/[/p")).is_err());
+        assert!(Sed::new(&format!("{script}/[b-a]/p")).is_err());
+        assert!(Sed::new(&format!("{script}b nowhere")).is_err());
+        // A big regex still works outside the sandbox.
+        assert_eq!(eval(r"s/\w\{1,255\}/x/", "ab\n").unwrap(), "x\n");
     }
 
     #[test]
@@ -226,6 +280,12 @@ mod tests {
             .eval("abbb\n")
             .unwrap();
         assert_eq!(output, "X\n");
+        // Valid only as an ERE: the error waits for `eval` without it.
+        let mut sed = Sed::new(r"s/(a)(b)/\2\1/").unwrap();
+        assert!(sed.eval("ab\n").is_err());
+        assert_eq!(sed.extended_regexp(true).eval("ab\n").unwrap(), "ba\n");
+        // Valid as neither.
+        assert!(Sed::new(r"s/(a)/\2/").is_err());
     }
 
     #[test]

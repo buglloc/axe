@@ -357,12 +357,27 @@ fn longest_matching_keeps_the_leftmost_start_and_exact_capture_bytes() {
         ("s/(a|aa)/X/", b"aa\n".as_slice(), b"X\n".as_slice()),
         ("s/a|bbbb/X/", b"abbbb\n", b"Xbbbb\n"),
         (r"s/(a|aa)/[\1]/", b"aa\n", b"[aa]\n"),
+        (r"s/(.)\1/[\1]/g", b"\xff\xffaabb\n", b"[\xff][a][b]\n"),
         (r"s/(..)/[\1]/", b"\xffa\n", b"[\xffa]\n"),
         (r"s/\x00/X/g", b"a\0b\0\xff", b"aXbX\xff"),
         ("s/a*/X/g", b"aba\n", b"XbX\n"),
     ] {
         expect_output(run(scratch.path(), &["-E", script], input), 0, expected);
     }
+}
+
+#[test]
+fn reused_patterns_follow_execution_order_and_report_script_errors() {
+    let scratch = Scratch::new();
+    expect_output(
+        run(scratch.path(), &["/foo/s//bar/"], b"foo\nother\n"),
+        0,
+        b"bar\nother\n",
+    );
+    let error = run(scratch.path(), &["s//bar/"], b"foo\n");
+    assert_eq!(error.status.code(), Some(2), "{error:?}");
+    assert!(error.stdout.is_empty());
+    assert!(!error.stderr.is_empty());
 }
 
 #[test]

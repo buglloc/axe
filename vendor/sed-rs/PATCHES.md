@@ -1,16 +1,19 @@
 # sed-rs patches
 
-Source: the `sed-rs` 2.0.1 crate from crates.io, upstream revision
-`e2348f9bff934e7c50f4ff18956fb41d288ab6fa` (`.cargo_vcs_info.json`).
+Source: the [`sed-rs` 3.0.0 crate](https://crates.io/crates/sed-rs/3.0.0),
+upstream revision `4c88f55e086ba2fd9ecffb20a27d25437f6dc0e0`
+(`.cargo_vcs_info.json`). Crate SHA-256:
+`a061b7510a1c4d579ca3c41b98f1e82ed9486a34551c4314a48df5458e7fee2b`.
 
-- Keep scripts, addresses, regexes, replacements, transliteration tables,
-  labels, commands, and filenames byte-oriented; decode GNU escapes without
-  forcing invalid input through UTF-8.
-- Share the bracket-expression scanner between delimiter parsing and Oniguruma
-  translation. Scan the script bytes before decoding GNU escapes so a delimiter
-  inside a regex class is literal without changing how `y///` reads brackets.
-- Resolve the active locale with libc so `y///` uses bytes in single-byte
-  locales and characters in UTF-8 locales, matching GNU sed's locale model.
+- Use upstream's lossless script encoding, delimiter parser, address ranges,
+  and input and output lifecycle. Keep byte scripts and byte output in the
+  library API and return `q`/`Q` status from stream processing.
+- Resolve the CLI locale with libc. In single-byte locales, match regexes,
+  convert case and transliterate one byte at a time. In UTF-8 locales, a
+  pattern containing invalid script bytes still uses byte matching.
+- Use Oniguruma for pattern backreferences and leftmost-longest alternation.
+  `--sandbox` retains upstream's size-limited Rust regex engine, which rejects
+  pattern backreferences.
 - Keep empty-match substitution progress on character boundaries in UTF-8
   locales. GNU sed's `sed/execute.c` `do_subst` advances `matched = 1` byte
   after a vacuous match, which can insert replacements inside a UTF-8 character.
@@ -18,21 +21,12 @@ Source: the `sed-rs` 2.0.1 crate from crates.io, upstream revision
   <https://www.gnu.org/software/sed/manual/html_node/Locale-Considerations.html>,
   not that byte-step artifact
   (<https://github.com/mirror/sed/blob/master/sed/execute.c>).
-- Open each distinct `w`/`W` and `s///w` target once at startup, truncate regular
-  files, retain handles across input cycles, and preserve `/dev/stdout` and
-  `/dev/stderr` special outputs.
-- Implement GNU `addr1,+N` and `addr1,~N` ranges and preserve input-file
-  lifecycle/last-line behavior.
-- Publish in-place replacements with source metadata while clearing
-  `S_ISUID` and `S_ISGID`, preserving ordinary permission and sticky bits as GNU
-  sed does after a `chown`.
-- Omit the upstream workspace declaration, binary, integration tests,
-  benchmarks, benchmark dependencies, and release profile from the build
-  manifest; AXE owns the workspace lockfile.
-
-Upstreamability: the byte pipeline, locale handling, address ranges, and file
-lifecycle are intended for upstream; the set-ID clearing patch is an AXE
-compatibility backport. No upstream issue or commit is recorded in AXE.
+- Reject non-regular inputs before opening them for `-i`. Apply metadata and
+  sync the replacement after writing, clear both set-ID bits even as root,
+  and restore the backup if publication fails. Keep upstream's Linux ACL
+  handling.
+- Omit the upstream workspace declaration, binary, and release profile from
+  the build manifest; AXE owns the workspace lockfile.
 
 AXE consumer regressions are in `crates/axe/tests/sed_compat.rs` and
 `crates/axe/tests/language_repair.rs`.

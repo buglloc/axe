@@ -1,7 +1,7 @@
-# Vendored from sed-rs 2.0.1; upstream provenance is in .cargo_vcs_info.json.
+# Vendored from sed-rs 3.0.0; upstream provenance is in .cargo_vcs_info.json.
 [package]
 name = "sed-rs"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
@@ -18,5 +18,9 @@ path = "src/lib.rs"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 libc = "0.2"
 onig = { version = "6.5.3", default-features = false }
+regex = "1"
 tempfile = "3"
 thiserror = "2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }

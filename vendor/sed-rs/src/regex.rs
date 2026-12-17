@@ -5,17 +5,12 @@ use onig::{
     EncodedBytes, MatchParam, Regex, RegexOptions, Region, SearchOptions, Syntax, SyntaxOperator,
 };
 
-use crate::bre::translate_pattern;
-use crate::error::{Error, Result};
-
-struct RegexPair {
-    first: Regex,
-    longest: Regex,
-}
+use crate::error::Result;
 
 pub(crate) struct PosixRegex {
-    bytes: RegexPair,
-    utf8: Option<RegexPair>,
+    first: Regex,
+    longest: Regex,
+    utf8: bool,
 }
 
 pub(crate) struct Captures {
@@ -39,7 +34,7 @@ impl Captures {
 }
 
 pub(crate) struct Matcher<'regex, 'input> {
-    pair: &'regex RegexPair,
+    pair: &'regex PosixRegex,
     input: &'input [u8],
     utf8: bool,
     current: Option<Range<usize>>,
@@ -56,21 +51,27 @@ pub(crate) struct Matcher<'regex, 'input> {
 pub(crate) fn utf8_locale() -> bool {
     #[cfg(unix)]
     {
-        let locale = b"\0";
-        // SAFETY: both pointers refer to NUL-terminated static byte strings or
-        // memory owned by libc. `setlocale` and `nl_langinfo` are process-local
-        // C library queries; sed resolves this once before worker threads exist.
+        // SAFETY: newlocale accepts an empty name to resolve the environment.
+        // The codeset belongs to this locale and is used only while it lives.
         unsafe {
-            if libc::setlocale(libc::LC_CTYPE, locale.as_ptr().cast()).is_null() {
+            let locale = libc::newlocale(libc::LC_CTYPE_MASK, c"".as_ptr(), std::ptr::null_mut());
+            if locale.is_null() {
+                return false;
+            }
+            // libc on Darwin exposes nl_langinfo only for the current locale.
+            let previous = libc::uselocale(locale);
+            if previous.is_null() {
+                libc::freelocale(locale);
                 return false;
             }
             let codeset = libc::nl_langinfo(libc::CODESET);
-            if codeset.is_null() {
-                return false;
-            }
-            let codeset = CStr::from_ptr(codeset).to_bytes();
-            codeset.eq_ignore_ascii_case(b"UTF-8")
-                || codeset.eq_ignore_ascii_case(b"UTF8")
+            let utf8 = !codeset.is_null() && {
+                let name = CStr::from_ptr(codeset).to_bytes();
+                name.eq_ignore_ascii_case(b"UTF-8") || name.eq_ignore_ascii_case(b"UTF8")
+            };
+            libc::uselocale(previous);
+            libc::freelocale(locale);
+            utf8
         }
     }
     #[cfg(not(unix))]
@@ -81,33 +82,37 @@ pub(crate) fn utf8_locale() -> bool {
 
 impl PosixRegex {
     pub(crate) fn new(
-        pattern: &[u8],
-        extended: bool,
+        pattern: &str,
         ignore_case: bool,
-        locale_utf8: bool,
+        multiline: bool,
+        utf8: bool,
     ) -> Result<Self> {
-        let translated = translate_pattern(pattern, extended);
-        let mut syntax = *Syntax::gnu_regex();
-        syntax.enable_operators(
-            SyntaxOperator::SYNTAX_OPERATOR_ESC_X_BRACE_HEX8
-                | SyntaxOperator::SYNTAX_OPERATOR_ESC_CONTROL_CHARS
-                | SyntaxOperator::SYNTAX_OPERATOR_ESC_D_DIGIT
-                | SyntaxOperator::SYNTAX_OPERATOR_ESC_S_WHITE_SPACE
-                | SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR,
-        );
-        let mut options =
-            RegexOptions::REGEX_OPTION_SINGLELINE | RegexOptions::REGEX_OPTION_MULTILINE;
+        let mut syntax = *Syntax::ruby();
+        syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_LTGT_WORD_BEGIN_END);
+        let mut options = if multiline {
+            RegexOptions::REGEX_OPTION_NONE
+        } else {
+            RegexOptions::REGEX_OPTION_SINGLELINE | RegexOptions::REGEX_OPTION_MULTILINE
+        };
         if ignore_case {
             options |= RegexOptions::REGEX_OPTION_IGNORECASE;
         }
-        // A malformed byte script remains usable in a UTF-8 process in byte
-        // mode. Valid scripts use the active locale's character semantics.
-        let use_utf8 = locale_utf8 && std::str::from_utf8(&translated).is_ok();
-        let bytes = RegexPair::new(&translated, options, &syntax, false)?;
-        let utf8 = use_utf8
-            .then(|| RegexPair::new(&translated, options, &syntax, true))
-            .transpose()?;
-        Ok(Self { bytes, utf8 })
+        let compile = |options| {
+            if utf8 {
+                Regex::with_options(pattern, options, &syntax)
+            } else {
+                Regex::with_options_and_encoding(
+                    EncodedBytes::ascii(pattern.as_bytes()),
+                    options,
+                    &syntax,
+                )
+            }
+        };
+        Ok(Self {
+            first: compile(options)?,
+            longest: compile(options | RegexOptions::REGEX_OPTION_FIND_LONGEST)?,
+            utf8,
+        })
     }
 
     pub(crate) fn matcher<'regex, 'input>(
@@ -115,44 +120,17 @@ impl PosixRegex {
         input: &'input [u8],
     ) -> Matcher<'regex, 'input> {
         Matcher {
-            pair: self.utf8.as_ref().unwrap_or(&self.bytes),
+            pair: self,
             input,
-            utf8: self.utf8.is_some(),
+            utf8: self.utf8,
             current: None,
             next_span: 0,
             finished: false,
         }
     }
 
-    pub(crate) fn unicode_case(&self) -> bool {
-        self.utf8.is_some()
-    }
-
     pub(crate) fn is_match(&self, input: &[u8]) -> Result<bool> {
         Ok(self.matcher(input).find_start(0)?.is_some())
-    }
-}
-
-impl RegexPair {
-    fn new(pattern: &[u8], options: RegexOptions, syntax: &Syntax, utf8: bool) -> Result<Self> {
-        let compile = |options| -> Result<Regex> {
-            if utf8 {
-                let pattern = std::str::from_utf8(pattern).map_err(|error| {
-                    Error::Parse(format!("UTF-8 regex script is invalid: {error}"))
-                })?;
-                Ok(Regex::with_options(pattern, options, syntax)?)
-            } else {
-                Ok(Regex::with_options_and_encoding(
-                    EncodedBytes::ascii(pattern),
-                    options,
-                    syntax,
-                )?)
-            }
-        };
-        Ok(Self {
-            first: compile(options)?,
-            longest: compile(options | RegexOptions::REGEX_OPTION_FIND_LONGEST)?,
-        })
     }
 }
 
@@ -210,18 +188,6 @@ impl Matcher<'_, '_> {
             }
             self.current = None;
         }
-    }
-
-    pub(crate) fn advance(&self, offset: usize) -> usize {
-        let mut next = offset + 1;
-        if self.utf8 {
-            if let Some(span) = &self.current {
-                while next < span.end && self.input[next] & 0xc0 == 0x80 {
-                    next += 1;
-                }
-            }
-        }
-        next
     }
 
     pub(crate) fn captures_at(&mut self, from: usize, captures: &mut Captures) -> Result<bool> {

@@ -105,13 +105,9 @@ pub fn grep(mut args: Vec<OsString>) -> i32 {
     uu_grep::uumain(args.into_iter())
 }
 pub fn sed(args: Vec<OsString>) -> i32 {
-    use clap::{CommandFactory, FromArgMatches};
-    use sed_rs::cli::Options;
-
-    let processed = sed_rs::cli::preprocess_args(args);
-
-    let mut matches = match Options::command().try_get_matches_from(processed) {
-        Ok(matches) => matches,
+    let posix = std::env::var_os("POSIXLY_CORRECT").is_some();
+    let mut options = match sed_rs::cli::parse_args(args, posix) {
+        Ok(options) => options,
         Err(error) => {
             let code = if error.use_stderr() { 2 } else { 0 };
             let _ = error.print();
@@ -119,17 +115,16 @@ pub fn sed(args: Vec<OsString>) -> i32 {
         }
     };
 
-    let (script, files) = match Options::script_and_files(&matches) {
+    let (script, files) = match options.script_and_files() {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("sed: {error}");
             return 2;
         }
     };
-    let options =
-        Options::from_arg_matches_mut(&mut matches).expect("sed options validated by clap");
+    options.quiet |= script.requests_quiet();
 
-    let commands = match sed_rs::command::parse(&script) {
+    let commands = match script.parse() {
         Ok(commands) => commands,
         Err(error) => {
             eprintln!("sed: {error}");
@@ -159,7 +154,12 @@ pub fn sed(args: Vec<OsString>) -> i32 {
         Ok(code) => code,
         Err(error) => {
             eprintln!("sed: {error}");
-            4
+            // An empty regex can only be resolved once the script runs.
+            if matches!(error, sed_rs::Error::Parse(_)) {
+                2
+            } else {
+                4
+            }
         }
     }
 }
