@@ -62,7 +62,14 @@
       tlsSupport = true;
       withSystemd = false;
       openssl = portableOpenSsl staticSet;
-    }).overrideAttrs (old: {
+    }).overrideAttrs (final: old: {
+      version = "9.2.2";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "valkey-io";
+        repo = "valkey";
+        tag = final.version;
+        hash = "sha256-hGtcm02Ir8xRULg/vBD0p4uqZT3qyOAfSiY8O57uF0I=";
+      };
       outputs = ["out"];
       nativeBuildInputs = (old.nativeBuildInputs or []) ++ [buildPkgs.xxd];
       makeFlags = (old.makeFlags or []) ++ ["BUILD_TLS=yes" "USE_SYSTEMD=no"];
