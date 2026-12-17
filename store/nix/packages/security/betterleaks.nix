@@ -7,12 +7,12 @@
   axePortableCaBundle,
   ...
 }: let
-  version = "1.10.1";
+  version = "2.0.3";
   src = buildPkgs.fetchFromGitHub {
     owner = "betterleaks";
     repo = "betterleaks";
-    rev = "39d5bdcf34db54e944facac5cf6e8b03db5e2b99";
-    hash = "sha256-27u8JVp6KRfY9ZFTdN7dSooW4nt6dCDhfjFSU3YKajE=";
+    rev = "bc75d2b1c15aa90276023ec7fd4c61ef5853af76";
+    hash = "sha256-1Y9xWnatnJkayvBwbI9VZcqu8JSJ7GUFty5rz314jYo=";
   };
   betterleaksPackageFor = target: targetPkgs:
     (
@@ -26,7 +26,7 @@
     ).overrideAttrs (old:
       {
         inherit version src;
-        vendorHash = "sha256-ro62XSWPEXLWxbs2iLZahlcZOaEYCLUZerat0PPtg34=";
+        vendorHash = "sha256-lpno7O9u27gSlCNjkEmPTXsqDKI8Q0/XdFmI0JAk/Ss=";
         outputs = ["out"];
         patches = (old.patches or []) ++ [../../patches/betterleaks-embedded-ca.patch];
         postPatch =
@@ -44,7 +44,7 @@
           "-s"
           "-w"
           "-linkmode=internal"
-          "-X github.com/betterleaks/betterleaks/version.Version=${version}"
+          "-X=github.com/betterleaks/betterleaks/v2/version.Version=${version}"
         ];
         nativeCheckInputs = (old.nativeCheckInputs or []) ++ [buildPkgs.git];
         postInstall = "";
@@ -61,7 +61,7 @@
           export GOCACHE="$TMPDIR/go-cache"
           export GOTOOLCHAIN=local
           go build -buildmode=exe -trimpath \
-            -ldflags "-s -w -linkmode=internal -X github.com/betterleaks/betterleaks/version.Version=${version}" \
+            -ldflags "''${ldflags[*]}" \
             -o "$TMPDIR/betterleaks" .
           runHook postBuild
         '';
