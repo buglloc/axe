@@ -9,10 +9,10 @@
   makeWrapper = null;
   withExtras = false;
 }).overrideAttrs (final: old: {
-  version = "5.0.0";
+  version = "5.0.1";
   src = buildPkgs.fetchurl {
     url = "https://www.wireshark.org/download/src/wireshark-${final.version}.tar.xz";
-    hash = "sha256-WdiWvkBtdfHS5D1GH5gE/8umIYJCqKH9S7LP2j8eK4o=";
+    hash = "sha256-W+CwQyoNnbmheNcaw/WLf8a1NHG/y90YvpPUyveaolE=";
   };
   patches = [../../patches/wireshark-dumpcap-path.patch];
   outputs = ["out"];
