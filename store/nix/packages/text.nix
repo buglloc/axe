@@ -17,7 +17,20 @@
     name = "sqlite3";
     synopsis = "Query and modify SQLite databases";
     systems = portableSystems;
-    packageFor = system: pkgs: (staticSetFor system pkgs).sqlite;
+    packageFor = system: pkgs:
+      (staticSetFor system pkgs).sqlite.overrideAttrs {
+        version = "3.55.0";
+        src = buildPkgs.fetchurl {
+          url = "https://sqlite.org/2026/sqlite-src-3550000.zip";
+          hash = "sha256-JTKYszC7XHgDXbMzRhC3qtPwP5L2B5pmerItWOPJGo8=";
+        };
+        docsrc = buildPkgs.fetchurl {
+          url = "https://sqlite.org/2026/sqlite-doc-3550000.zip";
+          hash = "sha256-9FwzSyqjdXdpQg1qAUTNysuEo9MK/PsRsR/0TGqHuFg=";
+        };
+        # The fts3 test fix and shell hardening backports are in 3.55.0.
+        patches = [];
+      };
     rewriteBuildConfigurationPaths = true;
     darwinSystemLibraries = ["libz.dylib"];
   };
