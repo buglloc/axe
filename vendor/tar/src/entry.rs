@@ -426,9 +426,8 @@ impl<'a> EntryFields<'a> {
         }
 
         // Skip entries without a parent (i.e. outside of FS root)
-        let parent = match file_dst.parent() {
-            Some(p) => p,
-            None => return Ok(false),
+        let Some(parent) = file_dst.parent() else {
+            return Ok(false);
         };
 
         self.ensure_dir_created(dst, parent)
@@ -506,16 +505,25 @@ impl<'a> EntryFields<'a> {
                 self.preserve_permissions,
                 self.preserve_ownerships,
             )?;
+
+            // Note this gets applied as a fixup pass in Archive::_unpack after all
+            // directory entries have been restored.
+            if self.preserve_mtime {
+                if let Some(mtime) = get_mtime(&self.header) {
+                    #[allow(deprecated)] // Because our MSRV is below 1.99
+                    filetime::set_file_mtime(dst, mtime).map_err(|e| {
+                        TarError::new(format!("failed to set mtime for `{}`", dst.display()), e)
+                    })?;
+                }
+            }
+
             return Ok(Unpacked::__Nonexhaustive);
         } else if kind.is_hard_link() || kind.is_symlink() {
-            let src = match self.link_name()? {
-                Some(name) => name,
-                None => {
-                    return Err(other(&format!(
-                        "hard link listed for {} but no link name found",
-                        String::from_utf8_lossy(self.header.as_bytes())
-                    )));
-                }
+            let Some(src) = self.link_name()? else {
+                return Err(other(&format!(
+                    "hard link listed for {} but no link name found",
+                    String::from_utf8_lossy(self.header.as_bytes())
+                )));
             };
 
             if src.iter().count() == 0 {
@@ -585,6 +593,9 @@ impl<'a> EntryFields<'a> {
                 }
                 if self.preserve_mtime {
                     if let Some(mtime) = get_mtime(&self.header) {
+                        // filetime deprecates its API on Rust 1.99+ in favour of std, whose
+                        // replacements need a newer Rust than our MSRV; see #458.
+                        #[allow(deprecated)]
                         filetime::set_symlink_file_times(dst, mtime, mtime).map_err(|e| {
                             TarError::new(format!("failed to set mtime for `{}`", dst.display()), e)
                         })?;
@@ -593,7 +604,7 @@ impl<'a> EntryFields<'a> {
             }
             return Ok(Unpacked::__Nonexhaustive);
 
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(target_family = "wasm")]
             #[allow(unused_variables)]
             fn symlink(src: &Path, dst: &Path) -> io::Result<()> {
                 Err(io::Error::new(io::ErrorKind::Other, "Not implemented"))
@@ -604,7 +615,7 @@ impl<'a> EntryFields<'a> {
                 ::std::os::windows::fs::symlink_file(src, dst)
             }
 
-            #[cfg(all(unix, not(target_arch = "wasm32")))]
+            #[cfg(all(unix, not(target_family = "wasm")))]
             fn symlink(src: &Path, dst: &Path) -> io::Result<()> {
                 ::std::os::unix::fs::symlink(src, dst)
             }
@@ -692,6 +703,9 @@ impl<'a> EntryFields<'a> {
 
         if self.preserve_mtime {
             if let Some(mtime) = get_mtime(&self.header) {
+                // filetime deprecates its API on Rust 1.99+ in favour of std, whose
+                // replacements need a newer Rust than our MSRV; see #458.
+                #[allow(deprecated)]
                 filetime::set_file_handle_times(&f, Some(mtime), Some(mtime)).map_err(|e| {
                     TarError::new(format!("failed to set mtime for `{}`", dst.display()), e)
                 })?;
@@ -730,7 +744,7 @@ impl<'a> EntryFields<'a> {
             })
         }
 
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         fn _set_ownerships(
             dst: &Path,
             f: &Option<&mut std::fs::File>,
@@ -771,7 +785,7 @@ impl<'a> EntryFields<'a> {
         }
 
         // Windows does not support posix numeric ownership IDs
-        #[cfg(any(windows, target_arch = "wasm32"))]
+        #[cfg(any(windows, target_family = "wasm"))]
         fn _set_ownerships(
             _: &Path,
             _: &Option<&mut std::fs::File>,
@@ -801,7 +815,7 @@ impl<'a> EntryFields<'a> {
             })
         }
 
-        #[cfg(all(unix, not(target_arch = "wasm32")))]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         fn _set_perms(
             dst: &Path,
             f: Option<&mut std::fs::File>,
@@ -845,7 +859,7 @@ impl<'a> EntryFields<'a> {
             }
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(target_family = "wasm")]
         #[allow(unused_variables)]
         fn _set_perms(
             dst: &Path,
@@ -857,14 +871,13 @@ impl<'a> EntryFields<'a> {
             Err(io::Error::new(io::ErrorKind::Other, "Not implemented"))
         }
 
-        #[cfg(all(unix, not(target_arch = "wasm32"), feature = "xattr"))]
+        #[cfg(all(unix, not(target_family = "wasm"), feature = "xattr"))]
         fn set_xattrs(me: &mut EntryFields, dst: &Path) -> io::Result<()> {
             use std::ffi::OsStr;
             use std::os::unix::prelude::*;
 
-            let exts = match me.pax_extensions() {
-                Ok(Some(e)) => e,
-                _ => return Ok(()),
+            let Ok(Some(exts)) = me.pax_extensions() else {
+                return Ok(());
             };
             let exts = exts
                 .filter_map(|e| e.ok())
@@ -895,7 +908,7 @@ impl<'a> EntryFields<'a> {
         }
         // Windows does not completely support posix xattrs
         // https://en.wikipedia.org/wiki/Extended_file_attributes#Windows_NT
-        #[cfg(any(windows, not(feature = "xattr"), target_arch = "wasm32"))]
+        #[cfg(any(windows, not(feature = "xattr"), target_family = "wasm"))]
         fn set_xattrs(_: &mut EntryFields, _: &Path) -> io::Result<()> {
             Ok(())
         }

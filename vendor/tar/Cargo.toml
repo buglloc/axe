@@ -1,9 +1,9 @@
-# Vendored from tar 0.4.46; see .cargo_vcs_info.json for upstream provenance.
+# Vendored from tar 0.4.47; see .cargo_vcs_info.json for upstream provenance.
 [package]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 edition = "2021"
-rust-version = "1.63"
+rust-version = "1.65"
 description = "A Rust implementation of a TAR file reader and writer"
 repository = "https://github.com/composefs/tar-rs"
 license = "MIT OR Apache-2.0"
