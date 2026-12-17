@@ -7,8 +7,8 @@
  
  use {
      super::*,
-@@ -19,13 +18,13 @@
-         syntactic::SyntaxTheme,
+@@ -21,13 +20,13 @@
+         syntactic::SyntaxThemeSource,
          verb::ExecPattern,
      },
 -    crokey::crossterm::style::Attribute,
@@ -23,7 +23,7 @@
      },
  };
  
-@@ -87,7 +86,7 @@
+@@ -89,7 +88,7 @@
  
      pub file_sum_threads_count: Option<usize>,
  
@@ -32,7 +32,7 @@
      #[serde(skip)]
      pub files: Vec<PathBuf>,
  
-@@ -195,37 +194,35 @@
+@@ -197,37 +196,35 @@
          hjson_file
      }
  
@@ -88,7 +88,7 @@
                      return Some(solved);
                  }
              }
-@@ -241,8 +238,26 @@
+@@ -243,8 +240,26 @@
          &mut self,
          path: PathBuf,
      ) -> Result<(), ProgramError> {
@@ -116,7 +116,7 @@
          overwrite!(self, default_flags, conf);
          overwrite!(self, date_time_format, conf);
          overwrite!(self, icon_theme, conf);
-@@ -290,17 +305,76 @@
+@@ -297,17 +312,76 @@
                  debug!("skipping not applying conf file : {file:?}");
                  continue;
              }
@@ -222,7 +222,7 @@
      serde::Deserialize,
      std::{
          fs,
-@@ -27,8 +24,8 @@
+@@ -28,8 +29,8 @@
  }
  pub struct PreviewTransformers {
      transformers: Vec<PreviewTransformer>,
@@ -233,7 +233,7 @@
  }
  #[derive(Debug, Clone, Deserialize)]
  pub struct PreviewTransformerConf {
-@@ -79,12 +76,9 @@
+@@ -83,12 +84,9 @@
          for transformer_conf in transformer_confs {
              transformers.push(PreviewTransformer::from_conf(transformer_conf)?);
          }
@@ -247,7 +247,7 @@
          })
      }
      pub fn transformer(
-@@ -99,8 +93,18 @@
+@@ -103,8 +101,18 @@
          mode: Option<PreviewMode>,
      ) -> Option<PreviewTransform> {
          let transformer_id = self.find_transformer_for(input_path, mode)?;

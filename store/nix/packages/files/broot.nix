@@ -11,14 +11,14 @@ mkNixpkgsBinary {
   systems = linuxSystems;
   packageFor = system: pkgs:
     (staticSetFor system pkgs).broot.overrideAttrs (final: old: {
-      version = "1.62.0";
+      version = "1.63.0";
       src = buildPkgs.fetchFromGitHub {
         owner = "Canop";
         repo = "broot";
         tag = "v${final.version}";
-        hash = "sha256-UbFmxPzhkK0DnaOxdvFBlPGL255ikAR/HnMcebUQ63M=";
+        hash = "sha256-2fwZV2dxcsSon8jBEKSTXbYlsio4Zz1/JahfYwK2CDE=";
       };
-      cargoHash = "sha256-3G23F4dqf0zwTiBqWoEVoVCaT4YjidY0P+of+lcyAhk=";
+      cargoHash = "sha256-s9RsLVDBgnzlkUSKhCjXoqWBNuwzunh/hpHVtE1koG0=";
       patches =
         (old.patches or [])
         ++ [
