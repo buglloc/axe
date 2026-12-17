@@ -9,13 +9,13 @@
   portableVim = packageSet: let
     ncurses = portableNcurses packageSet;
   in
-    (packageSet.vim.override {inherit ncurses;}).overrideAttrs (old: {
-      version = "9.2.1491";
+    (packageSet.vim.override {inherit ncurses;}).overrideAttrs (final: old: {
+      version = "9.2.1536";
       src = buildPkgs.fetchFromGitHub {
         owner = "vim";
         repo = "vim";
-        rev = "v9.2.1491";
-        hash = "sha256-PLKHaJYs1SLPJ8WDryuY4ZdR2RQCJCChWcmedvicWS0=";
+        tag = "v${final.version}";
+        hash = "sha256-iWu93f9j0FZhQ5Lt/WBOYIXANI5h66jk5ow7HTAYaZQ=";
       };
       outputs = ["out"];
       meta = old.meta // {outputsToInstall = ["out"];};
