@@ -3,7 +3,46 @@
   additionalCaBundle ? null,
 }: let
   lib = nixpkgs.lib;
-  pkgsFor = system: import nixpkgs {inherit system;};
+  # Apply security updates to the libraries and compilers used by Store
+  # payloads, not just the standalone CLI packages.
+  storeUpdates = _: prev: let
+    forPayload = prev.stdenv.hostPlatform.isStatic || prev.stdenv.hostPlatform.isDarwin;
+  in {
+    go_1_27 = prev.go_1_27.overrideAttrs (final: _: {
+      version = "1.27.5";
+      src = buildPkgs.fetchurl {
+        url = "https://go.dev/dl/go${final.version}.src.tar.gz";
+        hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+      };
+    });
+    openssl_3_5 =
+      if !forPayload
+      then prev.openssl_3_5
+      else
+        prev.openssl_3_5.overrideAttrs (final: _: {
+          version = "3.5.10";
+          src = buildPkgs.fetchurl {
+            url = "https://github.com/openssl/openssl/releases/download/openssl-${final.version}/openssl-${final.version}.tar.gz";
+            hash = "sha256-gJxzAi372l3HxsaQjLg41Zy7rOYcAvTmtcvws8RWygM=";
+          };
+        });
+    curlMinimal =
+      if !forPayload
+      then prev.curlMinimal
+      else
+        prev.curlMinimal.overrideAttrs (final: _: {
+          version = "8.24.0";
+          src = buildPkgs.fetchurl {
+            url = "https://curl.se/download/curl-${final.version}.tar.xz";
+            hash = "sha256-/CGGgXo5ZsyZVn2l1yhLzV7QU41lSmNPZm6+7uvksXQ=";
+          };
+        });
+  };
+  pkgsFor = system:
+    import nixpkgs {
+      inherit system;
+      overlays = [storeUpdates];
+    };
 
   buildPkgs = pkgsFor "x86_64-linux";
   axeOpenSslCaBundle = buildPkgs.runCommand "axe-openssl-ca-bundle.pem" {} ''
@@ -125,22 +164,6 @@
           "--without-tests"
         ];
     });
-
-  buildGo1274Module = packageSet: let
-    go = packageSet.buildPackages.go_1_27;
-  in
-    if lib.versionAtLeast go.version "1.27.4"
-    then packageSet.buildGo127Module
-    else
-      packageSet.buildGo127Module.override {
-        go = go.overrideAttrs (final: _: {
-          version = "1.27.4";
-          src = buildPkgs.fetchurl {
-            url = "https://go.dev/dl/go${final.version}.src.tar.gz";
-            hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
-          };
-        });
-      };
 
   # Build pure-Go Darwin binaries on the Linux builder. Starting from the
   # Linux package keeps the derivation's build system x86_64-linux; changing
@@ -442,7 +465,6 @@ in {
     packageSetFor
     targetStrip
     portableNcurses
-    buildGo1274Module
     goDarwin
     disableCdncheckIPv6Probe
     mkPackageSet

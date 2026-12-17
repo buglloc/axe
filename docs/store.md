@@ -256,7 +256,7 @@ Rat Commander keeps command history in memory for the current session. By defaul
 
 ## Security source updates
 
-OpenSSL and NSS CA data come from the nixpkgs revision pinned in `flake.lock`. Curl has its own source pin in `store/nix/packages/network.nix`. Review package-specific overrides when updating nixpkgs, then regenerate and check the Store bootstrap metadata.
+NSS CA data comes from the nixpkgs revision pinned in `flake.lock`. The Store pins Go, OpenSSL and curl in `store/nix/packages/lib.nix`. Review these overrides when updating nixpkgs, then regenerate and check the Store bootstrap metadata.
 
 When you update a library or CA bundle, rebuild the packages that use it, even if their own versions have not changed. A new AXE executable does not replace published Store payloads. Build and publish the updated packages, then refresh the signed bootstrap snapshot through the publication workflow below.
 

@@ -12,7 +12,6 @@
   packageSetFor,
   targetStrip,
   goDarwin,
-  buildGo1274Module,
   disableCdncheckIPv6Probe,
   ...
 } @ helpers: let
@@ -239,11 +238,6 @@
       zstdSupport = false;
     }).overrideAttrs
     (old: {
-      version = "8.23.0";
-      src = buildPkgs.fetchurl {
-        url = "https://curl.se/download/curl-8.23.0.tar.xz";
-        hash = "sha256-ja3X0lNqMU+YKtBaZRtxP0Jr99Aswsds/7l5byIY5sU=";
-      };
       outputs = ["out"];
       separateDebugInfo = false;
       configureFlags =
@@ -778,9 +772,9 @@ in {
             goDarwin {
               package = "httpx";
               subPackage = "./cmd/httpx";
-              buildGoModule = buildGo1274Module buildPkgs;
+              buildGoModule = buildPkgs.buildGo127Module;
             }
-          else packageSet.httpx.override {buildGoModule = buildGo1274Module packageSet;}
+          else packageSet.httpx.override {buildGoModule = packageSet.buildGo127Module;}
         ).overrideAttrs
         (old: {
           inherit version;

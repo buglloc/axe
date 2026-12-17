@@ -5,7 +5,6 @@
   portableSystems,
   goDarwin,
   buildPkgs,
-  buildGo1274Module,
   ...
 }: let
   version = "1.9.0";
@@ -39,7 +38,7 @@
   katanaDarwin = patchKatana (goDarwin {
     package = "katana";
     subPackage = "./cmd/katana";
-    buildGoModule = buildGo1274Module buildPkgs;
+    buildGoModule = buildPkgs.buildGo127Module;
   });
   katanaPackageFor = target: targetPkgs:
     if target == "aarch64-darwin"
@@ -47,7 +46,7 @@
     else let
       packageSet = packageSetFor target targetPkgs;
     in
-      (patchKatana (packageSet.katana.override {buildGoModule = buildGo1274Module packageSet;})).overrideAttrs (_: {
+      (patchKatana (packageSet.katana.override {buildGoModule = packageSet.buildGo127Module;})).overrideAttrs (_: {
         # The same vendor tree serves all platforms; download it once.
         inherit (katanaDarwin) goModules;
       });
