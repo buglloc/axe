@@ -116,12 +116,12 @@
 
   kubectlMinimal = system: packageSet:
     packageSet.kubectl.overrideAttrs (final: _: {
-      version = "1.37.3";
+      version = "1.38.0";
       src = buildPkgs.fetchFromGitHub {
         owner = "kubernetes";
         repo = "kubernetes";
         tag = "v${final.version}";
-        hash = "sha256-XVsl1qAY7OGQUwvTVE5R8GkcucdAKANoJ293khEB/ow=";
+        hash = "sha256-6ozOr5Ml3HMrfA3YD0Qhfaxw9RvDxdB0eE2Aad3eoUo=";
       };
       env.CGO_ENABLED = 0;
       outputs = ["out"];
