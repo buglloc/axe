@@ -189,7 +189,12 @@
       source-highlight = null;
       safePaths = [];
     }).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "18.1";
+      src = buildPkgs.fetchurl {
+        url = "mirror://gnu/gdb/gdb-${final.version}.tar.xz";
+        hash = "sha256-zZ/D/itHdDhA5CwVktPYf4MC6xhjnAuLS6CJgALiNI8=";
+      };
       outputs = ["out"];
       configureFlags =
         (old.configureFlags or [])
