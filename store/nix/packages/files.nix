@@ -170,14 +170,14 @@ in {
     in
       staticSet.rustPlatform.buildRustPackage (final: {
         pname = "rat-commander";
-        version = "1.10.1";
+        version = "1.10.2";
         src = buildPkgs.fetchFromGitHub {
           owner = "dividebysandwich";
           repo = "rat-commander";
           tag = "v${final.version}";
-          hash = "sha256-DjEaYq2vuNfchR0O5oZxCVeTA/66gY090kr3vp6Kx5Y=";
+          hash = "sha256-famkJfwd71a2L3+hzDVvoR0+vBYnRExlzz8Joa1nLxs=";
         };
-        cargoHash = "sha256-7I/6Fbofq94QK/aGBXgpGX+8Q/XGR3fi/r0zH3uPS/A=";
+        cargoHash = "sha256-aMqMbK/WGNJ1sjBcpwSCUCBf8TmAlE8O9iytXRrFRJM=";
         patches = [../patches/rat-commander-history.patch];
         buildNoDefaultFeatures = true;
         buildFeatures = ["sqlite"];

@@ -12,21 +12,21 @@ diff --git a/src/config/mod.rs b/src/config/mod.rs
      pub command_history_max: usize,
 +    /// Load and save commands in the `history` file next to this config.
 +    pub persist_command_history: bool,
-     /// Which look the panel's 3D view draws. (Missing from an old config → the
-     /// struct default, `Cubes`.) Must stay **above** `panels`: `Config::save`
-     /// writes TOML, where a scalar key cannot follow an array of tables.
-@@ -555,6 +555,7 @@
+     /// Lines of output history kept for the command-line console (the shell
+     /// behind the panels) so it can be scrolled back; `0` keeps none. Applies to
+     /// shells started after the change. (Missing from an old config → the struct
+@@ -560,6 +560,7 @@
              strip_trailing_spaces: true,
              brief_columns: 2,
              command_history_max: 100,
 +            persist_command_history: false,
+             shell_scrollback: 2000,
              space3d_style: Space3dStyle::default(),
              space3d_activity: true,
-             details_activity: true,
 diff --git a/src/app/state/lifecycle.rs b/src/app/state/lifecycle.rs
 --- a/src/app/state/lifecycle.rs
 +++ b/src/app/state/lifecycle.rs
-@@ -83,7 +83,9 @@
+@@ -112,7 +112,9 @@
          // Restore the persistent command history (capped at the configured max).
          let mut cmd = CommandLine::new();
          cmd.history_max = config.command_history_max;
@@ -37,7 +37,7 @@ diff --git a/src/app/state/lifecycle.rs b/src/app/state/lifecycle.rs
          AppState {
              panels: [left, right],
              active: restored_active,
-@@ -291,7 +293,9 @@
+@@ -323,7 +325,9 @@
      /// Persist the command-line history to disk (capped at the configured max),
      /// so recent commands survive across sessions. Called on exit.
      pub fn persist_command_history(&self) {
