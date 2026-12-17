@@ -78,6 +78,7 @@ This table comes from [`store/bootstrap.json`](../store/bootstrap.json).
 | `nuclei` | `security/nuclei` | Scan targets with bundled vulnerability templates | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `objdump` | `debugging/objdump` | Disassemble binaries and inspect object files | `aarch64-linux`, `x86_64-linux` |
 | `openssl` | `security/openssl` | Inspect certificates and perform cryptographic operations | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
+| `osv-scanner` | `security/osv-scanner` | Scan project dependencies and container images for known vulnerabilities | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `ox` | `text/ox` | Edit text in the terminal with Lua configuration and plugins | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `podman` | `containers/podman` | Manage Podman through a remote service | `aarch64-darwin`, `aarch64-linux`, `x86_64-linux` |
 | `pspy` | `debugging/pspy` | Observe Linux processes without root | `aarch64-linux`, `x86_64-linux` |

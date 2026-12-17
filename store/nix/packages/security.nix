@@ -258,14 +258,14 @@ in {
     packageFor = _: targetPkgs:
       buildPkgs.buildGo127Module (finalAttrs: {
         pname = "osv-scanner";
-        version = "2.7.1";
+        version = "2.8.0";
         src = buildPkgs.fetchFromGitHub {
           owner = "google";
           repo = "osv-scanner";
-          rev = "02f96a40691c2d155fdda799af436e111231e365";
-          hash = "sha256-eIfrC9g7Y93DsuzN39X6GZAtS4xsKFyE4eXxL56tn+g=";
+          rev = "5c1b03db0f3b2748c69987dccbe5b360ed0135f7";
+          hash = "sha256-t1qsygxsf/wGy7e7YhNu4x7m0buFd3w5peCmzDpJVgg=";
         };
-        vendorHash = "sha256-8fB4ktq0sgFmWJ64NyiMYJZ1Q9sPiLlHpyFmIuu25iA=";
+        vendorHash = "sha256-278Y2EdroS9O5FSYMl/LvP6WbKMQOa3YmY6jadBHXcY=";
         env.CGO_ENABLED = 0;
         ldflags = [
           "-s"
