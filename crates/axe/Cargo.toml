@@ -132,7 +132,7 @@ uu_mountpoint = { path = "../../vendor/uu_mountpoint" }
 
 [dev-dependencies]
 serde_json.workspace = true
-testcontainers = "0.28"
+testcontainers = "0.29.2"
 
 [build-dependencies]
 axe-artifact.workspace = true
