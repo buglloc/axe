@@ -5901,7 +5901,7 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.66.1"
+version = "0.66.2"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -5966,7 +5966,9 @@ dependencies = [
 
 [[package]]
 name = "russh-cryptovec"
-version = "0.66.0"
+version = "0.66.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5f36f9894959e0e6a49b09c20acbb77edcf651d34640925c934bd21ff1b13d6"
 dependencies = [
  "log",
  "nix 0.31.4",

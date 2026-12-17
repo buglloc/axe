@@ -59,7 +59,7 @@ uu_timeout = { version = "=0.13.0" }
 uu_test = { version = "=0.13.0" }
 uu_tty = { version = "=0.13.0" }
 uu_grep = { version = "0.2.0" }
-russh = { version = "0.66.1", default-features = false, features = [
+russh = { version = "0.66.2", default-features = false, features = [
     "aws-lc-rs",
     "cipher-aes-cbc",
     "cipher-aes-ctr",

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "russh"
-version = "0.66.1"
+version = "0.66.2"
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 build = false
 autolib = false
@@ -459,8 +459,7 @@ version = "0.10"
 optional = true
 
 [dependencies.russh-cryptovec]
-version = "0.66.0"
-path = "cryptovec"
+version = "0.66.2"
 features = ["ssh-encoding"]
 
 [dependencies.russh-util]
@@ -504,11 +503,11 @@ optional = true
 version = "0.8"
 
 [dependencies.ssh-encoding]
-version = "=0.4.1"
+version = "0.4.1"
 features = ["bytes"]
 
 [dependencies.ssh-key]
-version = "=0.7.0"
+version = "0.7"
 features = ["ed25519"]
 
 [dependencies.subtle]
