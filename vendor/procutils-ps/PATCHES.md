@@ -14,6 +14,9 @@ Source: the `procutils-ps` 0.2.0 crate from crates.io, upstream revision
   missing status data.
 - Implement native typed sorting, real thread listings, `-L`/`-T` row modes,
   and process/thread selection rules instead of treating every row as a process.
+- Read the effective UID from `geteuid()` and look up the caller's terminal
+  only when required. Verify process identity before using a numeric PID
+  if `/proc/self` is unavailable.
 - Align headers, padding, truncation, start-time, signal, and status formatting
   with procps, and return an error status when output or field acquisition fails.
 - Keep the standalone manifest and omit upstream snapshot-test development

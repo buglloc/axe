@@ -61,12 +61,45 @@ fn system_fixture() -> Vec<(Stat, Status)> {
 }
 
 fn selected(options: &[&str], my_tty: i32, processes: &[(Stat, Status)]) -> Vec<i32> {
-    let selection = Selection::new(&args(options), OWN, my_tty).unwrap();
+    let selection = Selection::new(&args(options), OWN, || Ok(my_tty)).unwrap();
     processes
         .iter()
         .filter(|(stat, status)| selection.includes(stat, status))
         .map(|(stat, _)| stat.pid)
         .collect()
+}
+
+#[test]
+fn unavailable_caller_tty_only_blocks_terminal_dependent_selections() {
+    let processes = system_fixture();
+    let unavailable = || Err("unknown controlling terminal".to_owned());
+    let cases: &[(&[&str], &[i32])] = &[
+        (&["aux"], &[101, 102, 103, 104, 105, 106, 107, 108, 109]),
+        (&["-ef"], &[101, 102, 103, 104, 105, 106, 107, 108, 109]),
+        (&["axT"], &[101, 102, 103, 104, 105, 106, 107, 108, 109]),
+        (&["-p", "107"], &[107]),
+        (&["x"], &[101, 102, 103, 104, 109]),
+        (&["u"], &[101, 102, 103]),
+    ];
+    for &(options, expected) in cases {
+        let selection = Selection::new(&args(options), OWN, unavailable).unwrap();
+        let pids = processes
+            .iter()
+            .filter(|(stat, status)| selection.includes(stat, status))
+            .map(|(stat, _)| stat.pid)
+            .collect::<Vec<_>>();
+        assert_eq!(pids, expected, "{options:?}");
+    }
+    for options in [&[][..], &["T"], &["axT", "-p", "107"]] {
+        assert!(Selection::new(&args(options), OWN, unavailable).is_err());
+    }
+}
+
+#[test]
+fn numeric_pid_fallback_rejects_another_process() {
+    let own = Process::myself().unwrap().stat().unwrap();
+    assert_eq!(verified_pid_tty(own.pid).unwrap(), own.tty_nr);
+    assert!(verified_pid_tty(own.ppid).is_err());
 }
 
 #[test]
@@ -220,27 +253,27 @@ fn thread_selection_uses_tgid_and_task_activity_without_session_leader_leaks() {
     let (mut task_stat, mut task_status) = process_fixture(501, 101, TTY, OWN, OWN);
     task_stat.state = 'R';
     task_status.tgid = group_status.tgid;
-    let selection = Selection::new(&args(&["-L", "-p", "101", "r"]), OWN, TTY).unwrap();
+    let selection = Selection::new(&args(&["-L", "-p", "101", "r"]), OWN, || Ok(TTY)).unwrap();
     assert!(selection.selects(&group_stat, &group_status));
     assert!(!selection.includes(&group_stat, &group_status));
     assert!(selection.includes(&task_stat, &task_status));
     assert!(
-        !Selection::new(&args(&["-L", "-p", "501"]), OWN, TTY)
+        !Selection::new(&args(&["-L", "-p", "501"]), OWN, || Ok(TTY))
             .unwrap()
             .includes(&task_stat, &task_status)
     );
     assert!(
-        !Selection::new(&args(&["-L", "-a"]), OWN, TTY)
+        !Selection::new(&args(&["-L", "-a"]), OWN, || Ok(TTY))
             .unwrap()
             .includes(&task_stat, &task_status)
     );
     assert!(
-        Selection::new(&args(&["-L"]), OWN, TTY)
+        Selection::new(&args(&["-L"]), OWN, || Ok(TTY))
             .unwrap()
             .includes(&task_stat, &task_status)
     );
     assert!(
-        !Selection::new(&args(&["-L"]), OTHER, TTY)
+        !Selection::new(&args(&["-L"]), OTHER, || Ok(TTY))
             .unwrap()
             .includes(&task_stat, &task_status)
     );
@@ -256,7 +289,10 @@ fn option_like_values_are_not_reinterpreted_as_bsd_flags() {
         ["-p", "axk-rss,pid"],
     ] {
         let parsed = args(&options);
-        assert!(Selection::new(&parsed, OWN, TTY).is_err(), "{options:?}");
+        assert!(
+            Selection::new(&parsed, OWN, || Ok(TTY)).is_err(),
+            "{options:?}"
+        );
     }
     let parsed = args(&["-o", "pid=aux,comm=w"]);
     let specs = parse_format_spec(&parsed.format).unwrap();
@@ -504,7 +540,7 @@ fn fixed_user_format_uses_truncated_percentages_and_status_rss() {
     stat.utime = 1235;
     stat.stime = 0;
     status.vmrss = Some(129);
-    let selection = Selection::new(&args(&["u"]), u32::MAX, TTY).unwrap();
+    let selection = Selection::new(&args(&["u"]), u32::MAX, || Ok(TTY)).unwrap();
     let output = render_process(
         &fixed_format(&selection, false, None),
         &stat,
@@ -543,7 +579,7 @@ fn full_format_renders_effective_user_order_and_three_part_time() {
     stat.utime = 1299;
     stat.stime = 0;
     let parsed = args(&["-f"]);
-    let selection = Selection::new(&parsed, u32::MAX, TTY).unwrap();
+    let selection = Selection::new(&parsed, u32::MAX, || Ok(TTY)).unwrap();
     let output = render_process(&fixed_format(&selection, true, None), &stat, &status, 200.0);
     let mut lines = output.lines();
     assert_eq!(

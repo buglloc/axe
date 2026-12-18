@@ -418,6 +418,8 @@ from the start of PID 1 in the current PID namespace.
 
 The bundled `ps` accepts BSD option clusters such as `aux` and `auxww`. `a` selects processes with a terminal, `x` selects the current user's processes including those without a terminal, and `ax` or `aux` selects all processes visible through `/proc`, including other users' processes without a terminal.
 
+`ps aux`, `ps -ef`, and `ps -p PID` work without `/proc/self` if the corresponding process entries are readable. Plain `ps` and BSD `ps T` need the caller's controlling terminal. If `ps` cannot verify its own entry in `/proc`, these modes report an error rather than use another process's terminal.
+
 `ps -a` selects terminal-attached processes other than session leaders. `T`
 adds processes on the caller's terminal. `r` restricts the selection to
 running or uninterruptible processes. `-U` selects real UIDs, while `-u` and

@@ -209,13 +209,39 @@ struct RunContext {
     output_width: Option<usize>,
 }
 
+fn verified_pid_tty(pid: i32) -> procfs::ProcResult<i32> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let process = Process::new(pid)?;
+    // A procfs mounted for another PID namespace can map our PID to a
+    // different process. Only this process holds the freshly created pipe.
+    let (reader, _writer) = std::io::pipe()?;
+    let reader = std::fs::File::from(OwnedFd::from(reader));
+    let target = process.fd_from_fd(reader.as_raw_fd())?.target;
+    if target != process::FDTarget::Pipe(reader.metadata()?.ino()) {
+        return Err(procfs::ProcError::Other(format!(
+            "/proc/{pid} does not identify this process"
+        )));
+    }
+    Ok(process.stat()?.tty_nr)
+}
+
+fn current_tty() -> Result<i32, String> {
+    match Process::myself().and_then(|process| process.stat()) {
+        Ok(stat) => Ok(stat.tty_nr),
+        Err(error) => verified_pid_tty(std::process::id() as i32).map_err(|fallback| {
+            format!("ps: cannot determine controlling terminal: {error}; {fallback}")
+        }),
+    }
+}
+
 fn build_ctx(args: &Args) -> Result<RunContext, String> {
     let threads = ThreadOptions::new(args)?;
     let sort = SortSpec::parse(&args.sort).map_err(|error| format!("ps: {error}"))?;
-    let myself = Process::myself().map_err(|e| format!("ps: {e}"))?;
-    let status = myself.status().map_err(|e| format!("ps: {e}"))?;
-    let stat = myself.stat().map_err(|e| format!("ps: {e}"))?;
-    let selection = Selection::new(args, status.euid, stat.tty_nr)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let selection = Selection::new(args, euid, current_tty)?;
 
     let boot_time = procfs::KernelStats::current().map(|k| k.btime).unwrap_or(0);
     let total_mem = procfs::Meminfo::current().map(|m| m.mem_total).unwrap_or(1);

@@ -213,14 +213,19 @@ pub(super) struct Selection {
     bsd_options: BsdOptions,
     running_only: bool,
     my_uid: u32,
-    my_tty: i32,
+    my_tty: Option<i32>,
+    default_selection: bool,
     real_uids: HashSet<u32>,
     effective_uids: HashSet<u32>,
     pids: HashSet<i32>,
 }
 
 impl Selection {
-    pub fn new(args: &Args, my_uid: u32, my_tty: i32) -> Result<Self, String> {
+    pub fn new(
+        args: &Args,
+        my_uid: u32,
+        current_tty: impl FnOnce() -> Result<i32, String>,
+    ) -> Result<Self, String> {
         let mut bsd_options = BsdOptions::default();
         for options in &args.bsd_options {
             bsd_options.a |= options.a;
@@ -231,19 +236,36 @@ impl Selection {
             bsd_options.threads |= options.threads;
             bsd_options.mixed_threads |= options.mixed_threads;
         }
+        let real_uids = resolve_uid_filter(&args.real_user_filter)?;
+        let effective_uids = resolve_uid_filter(&args.user_filter)?;
+        let pids = resolve_pid_filter(&args.p)?;
+        let bsd = !args.bsd_options.is_empty();
+        let all = pids.is_empty() && (args.all || args.e || (bsd_options.a && bsd_options.x));
+        let default_selection = !all
+            && pids.is_empty()
+            && real_uids.is_empty()
+            && effective_uids.is_empty()
+            && !args.a
+            && !args.x
+            && !bsd_options.a
+            && !bsd_options.x
+            && !bsd_options.current_tty;
+        let needs_tty = (!all && bsd_options.current_tty) || (default_selection && !bsd);
+
         Ok(Self {
-            all: args.all || args.e,
+            all,
             unix_a: args.a,
             unix_x: args.x,
-            bsd: !args.bsd_options.is_empty(),
+            bsd,
             user_format: bsd_options.user_format,
             running_only: args.r || bsd_options.running,
             bsd_options,
             my_uid,
-            my_tty,
-            real_uids: resolve_uid_filter(&args.real_user_filter)?,
-            effective_uids: resolve_uid_filter(&args.user_filter)?,
-            pids: resolve_pid_filter(&args.p)?,
+            my_tty: needs_tty.then(current_tty).transpose()?,
+            default_selection,
+            real_uids,
+            effective_uids,
+            pids,
         })
     }
 
@@ -254,42 +276,30 @@ impl Selection {
     /// Group selection without the activity restriction. Flat thread modes
     /// apply activity to each task; mixed mode applies it to the summary.
     pub fn selects(&self, stat: &Stat, status: &Status) -> bool {
-        let uid_selected =
-            self.real_uids.contains(&status.ruid) || self.effective_uids.contains(&status.euid);
-        let has_uids = !self.real_uids.is_empty() || !self.effective_uids.is_empty();
+        if self.all {
+            return true;
+        }
         let own = status.euid == self.my_uid;
-        let tty_selected = self.bsd_options.current_tty && stat.tty_nr == self.my_tty;
-
-        // Explicit PIDs replace broad selection, but PID and UID lists are
-        // additive. In contrast, -e/-A with only UID filters still selects all.
-        let selected = if !self.pids.is_empty() {
-            self.pids.contains(&status.tgid) || uid_selected || tty_selected
-        } else if self.all {
-            true
-        } else {
-            let unix_selected = (self.unix_a && stat.tty_nr != 0 && status.tgid != stat.session)
-                || (self.unix_x && own);
-            let bsd_selected = match (self.bsd_options.a, self.bsd_options.x) {
-                (true, true) => true,
-                (true, false) => stat.tty_nr != 0,
-                (false, true) => own,
-                (false, false) => false,
+        if self.default_selection {
+            let tty_matches = if self.bsd {
+                stat.tty_nr != 0
+            } else {
+                self.my_tty == Some(stat.tty_nr)
             };
-            let default_selected = !has_uids
-                && !self.unix_a
-                && !self.unix_x
-                && !self.bsd_options.a
-                && !self.bsd_options.x
-                && !self.bsd_options.current_tty
-                && own
-                && if self.bsd {
-                    stat.tty_nr != 0
-                } else {
-                    stat.tty_nr == self.my_tty
-                };
-            uid_selected || unix_selected || bsd_selected || tty_selected || default_selected
-        };
-
-        selected
+            return own && tty_matches;
+        }
+        if self.real_uids.contains(&status.ruid)
+            || self.effective_uids.contains(&status.euid)
+            || self.my_tty == Some(stat.tty_nr)
+        {
+            return true;
+        }
+        // Explicit PIDs replace broad selection, but add to UID lists and BSD T.
+        if !self.pids.is_empty() {
+            return self.pids.contains(&status.tgid);
+        }
+        (self.unix_a && stat.tty_nr != 0 && status.tgid != stat.session)
+            || (self.bsd_options.a && stat.tty_nr != 0)
+            || ((self.unix_x || self.bsd_options.x) && own)
     }
 }
