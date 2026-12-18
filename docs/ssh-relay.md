@@ -6,6 +6,8 @@
 axe sshd --listen '[::]:6969' --workdir .
 ```
 
+With `--daemon`, `axe sshd` prints the supervisor PID once the server is listening. Startup errors, such as a port already in use, go to stderr even without `--log-file`. Use `--log-file FILE` to keep logs after startup.
+
 Interactive SSH sessions show a short welcome message. Remote exec, SFTP, and forwarding produce no welcome output.
 
 ## Session environment

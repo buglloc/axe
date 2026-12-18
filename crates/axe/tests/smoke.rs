@@ -2756,10 +2756,11 @@ fn sshd_daemon_fails_when_worker_cannot_bind() {
         .expect("start daemon with occupied listener");
 
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let cause = std::io::Error::from_raw_os_error(libc::EADDRINUSE);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("did not become ready"),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains(&format!("sshd: cannot daemonize: {cause}")),
+        "stderr: {stderr}"
     );
 }
 

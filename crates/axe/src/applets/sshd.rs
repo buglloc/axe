@@ -29,7 +29,7 @@ mod supervisor;
 #[cfg(unix)]
 mod terminal;
 
-const NO_SHELL_EXECUTABLE: &str = "sshd: cannot locate AXE executable for shell sessions";
+const NO_SHELL_EXECUTABLE: &str = "cannot locate AXE executable for shell sessions";
 const DEFAULT_SSH_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const SSH_HOME_DIRECTORY: &str = ".axe-home";
 
@@ -113,51 +113,45 @@ pub fn sshd(args: Vec<OsString>) -> i32 {
         return 2;
     }
 
-    if let Err(error) = prepare(&mut options) {
-        eprintln!("sshd: {error}");
-        return 1;
-    }
-
-    if options.daemon && !options.axe_supervisor && !options.axe_worker {
-        match supervisor::daemonize(&args[1..], options.log_file.as_deref()) {
-            Ok(pid) => {
-                println!("sshd: started supervisor pid {pid}");
-                return 0;
-            }
-            Err(error) => {
-                eprintln!("sshd: cannot daemonize: {error}");
-                return 1;
-            }
-        }
-    }
-
-    if options.axe_supervisor {
-        return supervisor::supervise(&args[1..]);
-    }
-    if options.relay.is_some() && options.relay_id.is_empty() {
-        options.relay_id = default_relay_id();
-    }
-    let ready = match supervisor::take_ready_notifier() {
+    let mut ready = match supervisor::take_ready_notifier() {
         Ok(ready) => ready,
         Err(error) => {
             eprintln!("sshd: readiness channel: {error}");
             return 1;
         }
     };
-    start_server(options, crate::executable::current(), ready)
+    let result = prepare(&mut options).and_then(|()| {
+        if options.daemon && !options.axe_supervisor && !options.axe_worker {
+            let pid = supervisor::daemonize(&args[1..], options.log_file.as_deref())
+                .map_err(|error| io::Error::other(format!("cannot daemonize: {error}")))?;
+            println!("sshd: started supervisor pid {pid}");
+            return Ok(());
+        }
+        if options.axe_supervisor {
+            return supervisor::supervise(&args[1..], &mut ready);
+        }
+        if options.relay.is_some() && options.relay_id.is_empty() {
+            options.relay_id = default_relay_id();
+        }
+        start_server(options, crate::executable::current(), &mut ready)
+    });
+    if let Err(error) = result {
+        eprintln!("sshd: {error}");
+        if let Some(notifier) = ready {
+            let _ = notifier.fail(&error.to_string());
+        }
+        return 1;
+    }
+    0
 }
 
 fn start_server(
     options: Options,
     executable: Arc<crate::executable::Executable>,
-    ready: Option<supervisor::ReadyNotifier>,
-) -> i32 {
+    ready: &mut Option<supervisor::ReadyNotifier>,
+) -> io::Result<()> {
     normalize_session_path();
-
-    if let Err(error) = require_shell_executable(&executable) {
-        eprintln!("{error}");
-        return 1;
-    }
+    require_shell_executable(&executable).map_err(io::Error::other)?;
 
     // Publish the applet bridge from the serving process. Proc-backed targets
     // survive replacement or unlinking; filesystem targets are revalidated by
@@ -170,21 +164,9 @@ fn start_server(
         eprintln!("sshd: applet PATH bridge unavailable: {error}");
     }
 
-    let runtime = match build_runtime() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("sshd: create runtime: {error}");
-            return 1;
-        }
-    };
-
-    match runtime.block_on(run(options, executable, ready)) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("sshd: {error}");
-            1
-        }
-    }
+    let runtime =
+        build_runtime().map_err(|error| io::Error::other(format!("create runtime: {error}")))?;
+    runtime.block_on(run(options, executable, ready))
 }
 
 fn build_runtime() -> io::Result<tokio::runtime::Runtime> {
@@ -491,7 +473,7 @@ fn publish_applet_bridge(
 async fn run(
     options: Options,
     executable: Arc<crate::executable::Executable>,
-    ready: Option<supervisor::ReadyNotifier>,
+    ready: &mut Option<supervisor::ReadyNotifier>,
 ) -> io::Result<()> {
     let relay_credentials = match options.relay {
         Some(_) => Some(relay_credentials(&options).await?),
@@ -571,7 +553,9 @@ async fn run(
     let mut server = factory.run_on_socket(config, &listener);
     let handle = server.handle();
 
-    ready.map(supervisor::ReadyNotifier::notify).transpose()?;
+    if let Some(notifier) = ready.take() {
+        notifier.notify()?;
+    }
 
     println!("sshd: serving on {local}");
     if let Some(refresher) = &index_refresher {
@@ -2483,13 +2467,12 @@ mod tests {
     fn unavailable_executable_is_rejected_before_bind() {
         let executable = crate::executable::Executable::unavailable();
 
-        assert_eq!(
-            require_shell_executable(&executable),
-            Err("sshd: cannot locate AXE executable for shell sessions")
-        );
-
         let options = Options::try_parse_from(["sshd"]).expect("parse defaults");
-        assert_eq!(start_server(options, Arc::new(executable), None), 1);
+        let error = start_server(options, Arc::new(executable), &mut None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot locate AXE executable for shell sessions"
+        );
     }
 
     #[tokio::test]
