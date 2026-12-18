@@ -171,10 +171,12 @@
           PREFIX = "/usr";
           RUSTFLAGS = (old.env.RUSTFLAGS or "") + " -C relocation-model=static";
         };
+      # Use only the prefixed AWS-LC bundled by aws-lc-sys alongside OpenSSL.
+      propagatedBuildInputs = buildPkgs.lib.remove packageSet.aws-lc old.propagatedBuildInputs;
       preBuild =
         (old.preBuild or "")
         + ''
-          # Override cargoUseSystemLibs after preConfigure so AWS-LC stays prefixed alongside OpenSSL.
+          # cargoUseSystemLibs sets this in preConfigure.
           export AWS_LC_SYS_USE_SYSTEM=0
         '';
       # curl-sys invokes curl-config on the build host, even for cross builds.
