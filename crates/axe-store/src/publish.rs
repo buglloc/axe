@@ -671,7 +671,7 @@ impl ObjectSink for DirectorySink {
 const S3_SIGNED_URL_TTL: Duration = Duration::from_secs(15 * 60);
 const S3_ERROR_BODY_LIMIT: u64 = 64 * 1024;
 const S3_GET_ATTEMPTS: usize = 3;
-const S3_IMMUTABLE_PUT_ATTEMPTS: usize = 12;
+const S3_IMMUTABLE_UPLOAD_ATTEMPTS: usize = 12;
 const S3_MULTIPART_MIN_PART_BYTES: u64 = 5 * 1024 * 1024;
 const S3_MULTIPART_MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const S3_MULTIPART_MAX_PARTS: u64 = 10_000;
@@ -978,24 +978,24 @@ impl S3Sink {
             .map_err(|error| self.request_error("PUT", key, error))
     }
 
-    fn retryable_put_response(
+    fn retryable_upload_response(
         &self,
         operation: &str,
         key: &str,
         mut send: impl FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
-        for attempt in 1..=S3_IMMUTABLE_PUT_ATTEMPTS {
+        for attempt in 1..=S3_IMMUTABLE_UPLOAD_ATTEMPTS {
             let failure = match send() {
                 Ok(mut response)
                     if retryable_s3_status(response.status())
-                        && attempt < S3_IMMUTABLE_PUT_ATTEMPTS =>
+                        && attempt < S3_IMMUTABLE_UPLOAD_ATTEMPTS =>
                 {
                     self.response_error(operation, key, &mut response)
                 }
                 Ok(response) => return Ok(response),
                 Err(error)
                     if retryable_s3_request_error(&error)
-                        && attempt < S3_IMMUTABLE_PUT_ATTEMPTS =>
+                        && attempt < S3_IMMUTABLE_UPLOAD_ATTEMPTS =>
                 {
                     self.request_error(operation, key, error)
                 }
@@ -1007,11 +1007,11 @@ impl S3Sink {
                 "axe-store: {failure}; retrying {operation} in {}s (attempt {}/{})",
                 delay.as_secs(),
                 attempt + 1,
-                S3_IMMUTABLE_PUT_ATTEMPTS
+                S3_IMMUTABLE_UPLOAD_ATTEMPTS
             );
             std::thread::sleep(delay);
         }
-        unreachable!("PUT retry loop always returns")
+        unreachable!("upload retry loop always returns")
     }
 
     fn create_multipart_upload(
@@ -1028,29 +1028,27 @@ impl S3Sink {
                 .headers_mut()
                 .insert(name.to_owned(), value.to_owned());
         }
-        let url = action.sign(S3_SIGNED_URL_TTL);
-        let mut request = self.agent.post(url.as_str());
-        for &(name, value) in headers {
-            request = request.header(name, value);
-        }
-        let mut response = request
-            .send_empty()
-            .map_err(|error| self.request_error("create multipart upload", key, error))?;
+        let operation = "create multipart upload";
+        let mut body = String::new();
+        let mut response = self.retryable_upload_response(operation, key, || {
+            let url = action.sign(S3_SIGNED_URL_TTL);
+            let mut request = self.agent.post(url.as_str());
+            for &(name, value) in headers {
+                request = request.header(name, value);
+            }
+            let mut response = request.send_empty()?;
+            if response.status().is_success() {
+                body = response
+                    .body_mut()
+                    .with_config()
+                    .limit(S3_ERROR_BODY_LIMIT)
+                    .read_to_string()?;
+            }
+            Ok(response)
+        })?;
         if !response.status().is_success() {
-            return Err(self.response_error("create multipart upload", key, &mut response));
+            return Err(self.response_error(operation, key, &mut response));
         }
-
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(S3_ERROR_BODY_LIMIT)
-            .read_to_string()
-            .map_err(|error| {
-                format!(
-                    "read create multipart response s3://{}/{key}: {error}",
-                    self.bucket.name()
-                )
-            })?;
         let upload = CreateMultipartUpload::parse_response(&body).map_err(|error| {
             format!(
                 "parse create multipart response s3://{}/{key}: {error}",
@@ -1083,7 +1081,7 @@ impl S3Sink {
         bytes: &[u8],
     ) -> Result<String, String> {
         let operation = format!("multipart part {part_number} PUT");
-        let mut response = self.retryable_put_response(&operation, key, || {
+        let mut response = self.retryable_upload_response(&operation, key, || {
             self.send_multipart_part(key, upload_id, part_number, bytes)
         })?;
         if !response.status().is_success() {
@@ -1211,7 +1209,7 @@ impl S3Sink {
         expected_size: u64,
         expected_digest: Digest,
     ) -> Result<MultipartCompletion, String> {
-        for attempt in 1..=S3_IMMUTABLE_PUT_ATTEMPTS {
+        for attempt in 1..=S3_IMMUTABLE_UPLOAD_ATTEMPTS {
             let (failure, retryable) = match self.send_complete_multipart(key, upload_id, etags) {
                 Ok(response) if response.status().is_success() => {
                     match self.read_multipart_completion(key, response) {
@@ -1250,7 +1248,7 @@ impl S3Sink {
                 Ok(Some(true)) => return Ok(MultipartCompletion::ExistingExact),
                 Ok(Some(false)) => return Ok(MultipartCompletion::ExistingDifferent),
                 Ok(None) => {}
-                Err(reconcile_error) if !retryable || attempt == S3_IMMUTABLE_PUT_ATTEMPTS => {
+                Err(reconcile_error) if !retryable || attempt == S3_IMMUTABLE_UPLOAD_ATTEMPTS => {
                     return Err(format!(
                         "{failure}; reconciliation failed: {reconcile_error}"
                     ));
@@ -1258,7 +1256,7 @@ impl S3Sink {
                 Err(_) => {}
             }
 
-            if !retryable || attempt == S3_IMMUTABLE_PUT_ATTEMPTS {
+            if !retryable || attempt == S3_IMMUTABLE_UPLOAD_ATTEMPTS {
                 return Err(failure);
             }
             let delay = s3_retry_delay(attempt);
@@ -1266,7 +1264,7 @@ impl S3Sink {
                 "axe-store: {failure}; retrying multipart completion in {}s (attempt {}/{})",
                 delay.as_secs(),
                 attempt + 1,
-                S3_IMMUTABLE_PUT_ATTEMPTS
+                S3_IMMUTABLE_UPLOAD_ATTEMPTS
             );
             std::thread::sleep(delay);
         }
@@ -1503,7 +1501,7 @@ impl S3Sink {
         }
 
         let headers = [object_headers[0], object_headers[1], ("if-none-match", "*")];
-        let mut response = self.retryable_put_response("immutable PUT", key, || {
+        let mut response = self.retryable_upload_response("immutable PUT", key, || {
             self.send_put_file(key, path, &headers)
         })?;
         if response.status().is_success() {
@@ -1600,7 +1598,7 @@ impl ObjectSink for S3Sink {
         }
 
         let headers = [("cache-control", IMMUTABLE_CACHE), ("if-none-match", "*")];
-        let mut response = self.retryable_put_response("immutable PUT", key, || {
+        let mut response = self.retryable_upload_response("immutable PUT", key, || {
             self.send_put_bytes(key, bytes, &headers)
         })?;
         if response.status().is_success() {
@@ -1892,7 +1890,59 @@ mod tests {
     }
 
     #[test]
-    fn multipart_put_retries_a_disconnected_part() {
+    fn multipart_creation_retries_unavailable_but_stops_on_forbidden() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["503 Service Unavailable", "403 Forbidden"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (request, _) = read_http_request(&mut stream);
+                assert!(request.starts_with("POST "));
+                assert!(request.contains("uploads=1"));
+                send_http_response(&mut stream, status, "", b"");
+            }
+        });
+
+        let error = sink(endpoint)
+            .create_multipart_upload("objects/sha256/00/large", &[])
+            .expect_err("access denied must stop multipart creation");
+        assert!(error.contains("HTTP 403"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multipart_creation_retries_an_interrupted_upload_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            read_http_request(&mut first);
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 150\r\n\r\n<InitiateMultipart")
+                .unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().unwrap();
+            let (request, _) = read_http_request(&mut second);
+            assert!(request.starts_with("POST "));
+            assert!(request.contains("uploads=1"));
+            send_http_response(
+                &mut second,
+                "200 OK",
+                "",
+                b"<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><UploadId>retry-id</UploadId></InitiateMultipartUploadResult>",
+            );
+        });
+
+        let id = sink(endpoint)
+            .create_multipart_upload("objects/sha256/00/large", &[])
+            .unwrap();
+        assert_eq!(id, "retry-id");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn multipart_put_retries_disconnected_creation_and_part() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test S3 server");
         let endpoint = format!(
             "http://{}",
@@ -1907,11 +1957,17 @@ mod tests {
             assert!(body.is_empty());
             send_http_response(&mut probe, "404 Not Found", "", b"");
 
-            let (mut create, _) = listener.accept().expect("accept multipart creation");
-            let (request, body) = read_http_request(&mut create);
-            assert!(request.starts_with("POST "));
-            assert!(request.contains("uploads=1"));
-            assert!(body.is_empty());
+            let accept_create = || {
+                let (mut stream, _) = listener.accept().expect("accept multipart creation");
+                let (request, body) = read_http_request_with_headers(&mut stream);
+                assert!(request.starts_with("POST "));
+                assert!(request.contains("uploads=1"));
+                assert!(request.contains(IMMUTABLE_CACHE));
+                assert!(body.is_empty());
+                stream
+            };
+            drop(accept_create());
+            let mut create = accept_create();
             let response = concat!(
                 "<InitiateMultipartUploadResult ",
                 "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -1989,7 +2045,7 @@ mod tests {
         let mut sink = sink(endpoint);
         let key = "objects/sha256/00/large";
         sink.put_immutable(key, &object)
-            .expect("multipart PUT must retry only the disconnected part");
+            .expect("multipart PUT must recover from both disconnects");
         server.join().expect("join test S3 server");
     }
 
