@@ -1493,6 +1493,7 @@ fn finalize_directory<R: Read>(
     } else {
         None
     };
+    entry.set_preserve_mtime(false);
     entry.unpack(&destination)?;
     if let Some(timestamp) = timestamp {
         timestamp.set_path(&destination)?;
