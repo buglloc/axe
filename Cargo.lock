@@ -936,8 +936,8 @@ dependencies = [
  "brush-parser",
  "brush-winnow-args-adapter",
  "cfg-if",
- "fancy-regex 0.20.2",
- "itertools 0.15.0",
+ "fancy-regex 0.21.0",
+ "itertools 0.16.0",
  "nix 0.32.0",
  "rlimit 0.12.0",
  "strum",
@@ -963,12 +963,12 @@ dependencies = [
  "ciborium",
  "color-print",
  "command-fds",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
  "futures",
  "getrandom 0.4.4",
  "hostname",
  "inherent",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jiff 1.2.0",
  "libc",
  "nix 0.32.0",
@@ -1084,7 +1084,7 @@ dependencies = [
 [[package]]
 name = "brush-interactive"
 version = "0.5.0"
-source = "git+https://github.com/reubeno/brush?rev=8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06#8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06"
+source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
 dependencies = [
  "bon",
  "brush-core",
@@ -1101,7 +1101,7 @@ dependencies = [
 [[package]]
 name = "brush-parser"
 version = "0.5.0"
-source = "git+https://github.com/reubeno/brush?rev=8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06#8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06"
+source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
 dependencies = [
  "bon",
  "cached",
@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "brush-winnow-args-adapter"
 version = "0.1.0"
-source = "git+https://github.com/reubeno/brush?rev=8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06#8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06"
+source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
 dependencies = [
  "brush-core",
  "winnow-args",
@@ -2339,6 +2339,17 @@ name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -3680,6 +3691,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]

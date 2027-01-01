@@ -7,12 +7,10 @@ use std::sync::LazyLock;
 
 use normalize_path::NormalizePath as _;
 
+use crate::env::EnvironmentScope;
 use crate::{
-    ExecutionParameters, ExecutionResult, ShellFd,
-    env::{EnvironmentLookup, EnvironmentScope},
-    error, openfiles, pathcache, pathsearch,
-    sys::users,
-    variables,
+    ExecutionParameters, ExecutionResult, ShellFd, env::AssignmentOptions, error, openfiles,
+    pathcache, pathsearch, sys::users, variables,
 };
 
 static EMPTY_PATH_CACHE: LazyLock<pathcache::PathCache> =
@@ -83,19 +81,17 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
         // A readonly PWD or OLDPWD makes cd fail, but cannot undo the directory change
         // or prevent the other variable from being updated.
-        let oldpwd_result = self.env.update_or_add(
+        let oldpwd_result = self.assign_env_var(
             "OLDPWD",
+            None,
             variables::ShellValueLiteral::Scalar(oldpwd),
-            |_| Ok(()),
-            EnvironmentLookup::Anywhere,
-            EnvironmentScope::Global,
+            AssignmentOptions::default(),
         );
-        let pwd_result = self.env.update_or_add(
+        let pwd_result = self.assign_env_var(
             "PWD",
+            None,
             variables::ShellValueLiteral::Scalar(pwd),
-            |_| Ok(()),
-            EnvironmentLookup::Anywhere,
-            EnvironmentScope::Global,
+            AssignmentOptions::default(),
         );
         oldpwd_result.and(pwd_result)
     }
@@ -358,7 +354,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         params: &ExecutionParameters,
     ) -> Result<ControlFlow<ExecutionResult, openfiles::OpenFile>, error::Error> {
         let redirect_error = |path: &Path, err: std::io::Error| {
-            error::ErrorKind::RedirectionFailure(path.to_string_lossy().into_owned(), err.to_string())
+            error::ErrorKind::RedirectionFailure(
+                path.to_string_lossy().into_owned(),
+                err.to_string(),
+            )
         };
         let path = match self.resolve_open_file(path, params) {
             OpenFileTarget::Open(file) => {
@@ -383,8 +382,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
                     return Ok(ControlFlow::Break(result));
                 }
                 params.release_background_launcher();
-                let mut pending =
-                    InterruptibleRedirect::start(&path, mode, mask, signal).map_err(redirect_error)?;
+                let mut pending = InterruptibleRedirect::start(&path, mode, mask, signal)
+                    .map_err(redirect_error)?;
                 loop {
                     let opened = pending.wait().await;
                     if let Some(result) = self.dispatch_pending_signals(params).await? {

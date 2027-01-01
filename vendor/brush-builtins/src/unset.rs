@@ -132,7 +132,9 @@ async fn unset_array_index(
     };
     // Refuse a readonly array before evaluating a subscript with side effects.
     if var.is_readonly() {
-        return Err(brush_core::ErrorKind::ReadonlyVariable.into());
+        return Err(
+            brush_core::Error::from(brush_core::ErrorKind::ReadonlyVariable).for_variable(name),
+        );
     }
 
     let value = var.value();

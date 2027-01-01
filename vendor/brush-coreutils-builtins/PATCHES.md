@@ -1,7 +1,7 @@
 # brush-coreutils-builtins patches
 
 Source: `brush-coreutils-builtins` 0.2.0 from the `reubeno/brush` git
-repository, revision `8d5f3af0ce2ead1149b0cea3ec3750f0c08e5b06` (path
+repository, revision `35d619faa06a654ba4cc593e7512c812c927a11b` (path
 `brush-coreutils-builtins`).
 
 - The standalone manifest pins every coreutils applet and `uucore` to AXE’s

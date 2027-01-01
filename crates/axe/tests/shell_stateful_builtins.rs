@@ -571,6 +571,33 @@ printf 'empty:%s\n' "$?"
 }
 
 #[test]
+fn mapfile_preserves_control_bytes_in_redirected_input() {
+    let root = Scratch::new("mapfile-bytes");
+    let output = run_shell(
+        &root.0,
+        r#"mapfile -t lines && printf '<%s>' "${lines[@]}""#,
+        b"a\x03b\n\x04c\nlast\n",
+    );
+    assert_eq!(output, b"<a\x03b><\x04c><last>");
+}
+
+#[test]
+fn integer_array_assignments_see_previous_elements_and_evaluate_defaults_once() {
+    let root = Scratch::new("integer-array-order");
+    let output = run_shell(
+        &root.0,
+        r#"
+i=1
+declare -ia a=([i-1]=3 [a+1]='a[0]*2') || exit 1
+declare -i n
+printf '%s %s %s %s %s\n' "${a[0]}" "${a[4]}" "${n:=i++}" "$n" "$i"
+"#,
+        b"",
+    );
+    assert_eq!(output, b"3 6 1 1 2\n");
+}
+
+#[test]
 fn integer_assignments_evaluate_expanded_expressions_in_shell_scope() {
     let root = Scratch::new("integer-assignments");
     let output = run_shell(

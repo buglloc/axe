@@ -3,7 +3,7 @@ use std::io::Write;
 
 use brush_core::{
     ExecutionResult, builtins,
-    env::{self, EnvironmentLookup, EnvironmentScope},
+    env::{self, AssignmentOptions, EnvironmentScope},
     parser::ast,
     variables,
 };
@@ -181,29 +181,21 @@ impl ExportCommand {
         &self,
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         name: &str,
-        mut value: variables::ShellValueLiteral,
+        value: variables::ShellValueLiteral,
         append: bool,
     ) -> Result<ExecutionResult, brush_core::Error> {
-        let evaluated = if context
-            .shell
-            .assignment_is_integer(name, EnvironmentLookup::Anywhere)
-            && !(self.make_indexed_array
-                && context
-                    .shell
-                    .env()
-                    .get(name)
-                    .is_some_and(|(_, var)| var.value().is_associative_array()))
-        {
-            value.evaluate_as_integer(context.shell)
-        } else {
-            Ok(())
+        if context.shell.env_var(name).is_none() {
+            let var = variables::ShellVariable::new(variables::ShellValue::Unset(
+                variables::ShellValueUnsetType::Untyped,
+            ));
+            context
+                .shell
+                .env_mut()
+                .add(name, var, EnvironmentScope::Global)?;
+        }
+        let Some((_, var)) = context.shell.env_mut().get_mut(name) else {
+            return Ok(ExecutionResult::success());
         };
-        let mut fresh = variables::ShellVariable::new(variables::ShellValue::Unset(
-            variables::ShellValueUnsetType::Untyped,
-        ));
-        let existing = context.shell.env_mut().get_mut(name).map(|(_, v)| v);
-        let is_new = existing.is_none();
-        let var = existing.unwrap_or(&mut fresh);
 
         // Bash applies the export attribute even when the assignment fails.
         if self.unexport {
@@ -213,20 +205,17 @@ impl ExportCommand {
         }
 
         let converted = if self.make_indexed_array {
-            var.convert_to_indexed_array()
+            var.convert_to_array_kind(variables::ArrayKind::Indexed)
         } else {
             Ok(())
         };
-        let result = converted
-            .and(evaluated)
-            .and_then(|()| var.assign(value, append));
-
-        if is_new {
-            context
-                .shell
-                .env_mut()
-                .add(name, fresh, EnvironmentScope::Global)?;
-        }
+        let result = converted.and_then(|()| {
+            let options = AssignmentOptions::builder()
+                .append(append)
+                .ignore_allexport(self.unexport)
+                .build();
+            context.shell.assign_env_var(name, None, value, options)
+        });
 
         let Err(error) = result else {
             return Ok(ExecutionResult::success());

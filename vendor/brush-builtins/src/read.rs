@@ -188,17 +188,11 @@ async fn assign_input_to_variables(
             .fields(ifs)
             .map(|field| (None, line.text[field].to_owned()))
             .collect();
-        let lookup = env::EnvironmentLookup::Anywhere;
-        let mut value = variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(values));
-        if context.shell.assignment_is_integer(name, lookup) {
-            value.evaluate_as_integer(context.shell)?;
-        }
-        context.shell.env_mut().update_or_add(
+        context.shell.assign_env_var(
             name,
-            value,
-            |_| Ok(()),
-            lookup,
-            env::EnvironmentScope::Global,
+            None,
+            variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(values)),
+            env::AssignmentOptions::default(),
         )?;
         return Ok(true);
     }
@@ -233,19 +227,14 @@ async fn assign_input_to_variables(
 async fn assign_scalar(
     context: &mut ExecutionContext<'_, impl brush_core::ShellExtensions>,
     name: &str,
-    mut value: String,
+    value: String,
 ) -> Result<bool, brush_core::Error> {
     if env::valid_variable_name(name) {
-        let lookup = env::EnvironmentLookup::Anywhere;
-        if context.shell.assignment_is_integer(name, lookup) {
-            brush_core::arithmetic::evaluate_assignment(context.shell, &mut value)?;
-        }
-        context.shell.env_mut().update_or_add(
+        context.shell.assign_env_var(
             name,
+            None,
             variables::ShellValueLiteral::Scalar(value),
-            |_| Ok(()),
-            lookup,
-            env::EnvironmentScope::Global,
+            env::AssignmentOptions::default(),
         )?;
     } else if matches!(
         brush_parser::word::parse_parameter(name, &context.shell.parser_options()),

@@ -1,9 +1,7 @@
 use std::{collections::HashSet, io::Write};
 
 use brush_core::{
-    ErrorKind, ExecutionExitCode, ExecutionResult, builtins,
-    env::{self, EnvironmentLookup, EnvironmentScope},
-    error, jobs,
+    ErrorKind, ExecutionExitCode, ExecutionResult, builtins, env, error, jobs,
     variables::ShellValueLiteral,
 };
 
@@ -138,12 +136,11 @@ impl WaitCommand {
         result: ExecutionResult,
     ) -> Result<ExecutionResult, brush_core::Error> {
         if let Some(name) = self.variable_to_receive_id.as_deref() {
-            context.shell.env_mut().update_or_add(
+            context.shell.assign_env_var(
                 name,
+                None,
                 ShellValueLiteral::Scalar(reference.to_string()),
-                |_| Ok(()),
-                EnvironmentLookup::Anywhere,
-                EnvironmentScope::Global,
+                env::AssignmentOptions::default(),
             )?;
         }
 

@@ -111,6 +111,10 @@ name = "brush-version-tests"
 path = "tests/version_tests.rs"
 
 [[test]]
+name = "pty_error_tests"
+path = "tests/pty_error_tests.rs"
+
+[[test]]
 name = "pty_help_tests"
 path = "tests/pty_help_tests.rs"
 
@@ -275,7 +279,7 @@ features = ["time"]
 version = "0.2.1"
 
 [dev-dependencies.walkdir]
-version = "2.5.0"
+version = "3.1.1"
 
 [dev-dependencies.which]
 version = "8.0.2"

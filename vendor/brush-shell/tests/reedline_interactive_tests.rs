@@ -70,6 +70,131 @@ fn bound_key_runs_command_and_shell_survives() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Only a command that's bound to a key sees the line being edited. For one that's typed, the
+/// variables are unset, which is how scripts tell the two apart.
+#[test]
+fn only_bound_commands_see_the_edit_buffer() -> anyhow::Result<()> {
+    let mut session = start_reedline_session()?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send_line(
+        r#"show() { echo "LINE""=[${READLINE_LINE-unset}] POINT=[${READLINE_POINT-unset}]"; }"#,
+    )?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send_line("show")?;
+    session
+        .expect("LINE=[unset] POINT=[unset]")
+        .context("a typed command saw an edit buffer")?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send_line(r#"bind -x '"\C-t": show'"#)?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send("ab\x14")?;
+    session
+        .expect("LINE=[ab] POINT=[2]")
+        .context("a bound command didn't see the edit buffer")?;
+
+    Ok(())
+}
+
+/// A bound command can change the line being edited. Once the line runs, the variables are gone.
+#[test]
+fn bound_command_changes_the_line() -> anyhow::Result<()> {
+    let mut session = start_reedline_session()?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send_line(
+        r#"show() { echo "$1""=[${READLINE_LINE-unset}] [${READLINE_POINT-unset}]"; }"#,
+    )?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send_line("change() { READLINE_LINE='show CHANGED'; READLINE_POINT=12; }")?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send_line(r#"bind -x '"\C-t": change'"#)?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send("ab\x14")?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send_line("")?;
+    session
+        .expect("CHANGED=[unset] [unset]")
+        .context("the changed line didn't run, or saw an edit buffer")?;
+
+    Ok(())
+}
+
+/// The `DEBUG` trap sees the line being edited only when it runs for a bound command.
+#[test]
+fn debug_trap_sees_the_edit_buffer_of_bound_commands() -> anyhow::Result<()> {
+    let mut session = start_reedline_session()?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send_line(r#"bind -x '"\C-t": :'"#)?;
+    expect_next_prompt(&mut session, 0)?;
+    session.send_line(
+        r#"trap 'echo "TRAP""=[${READLINE_LINE-unset}] [${READLINE_POINT-unset}]"' DEBUG"#,
+    )?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send_line(":")?;
+    session
+        .expect("TRAP=[unset] [unset]")
+        .context("the trap saw an edit buffer for a typed command")?;
+    expect_next_prompt(&mut session, 0)?;
+
+    session.send("ab\x14")?;
+    session
+        .expect("TRAP=[ab] [2]")
+        .context("the trap didn't see the edit buffer for a bound command")?;
+
+    Ok(())
+}
+
+/// Enter ends the line, which decides whether it's complete, and is part of what runs. Reedline
+/// leaves it out of the line that it hands over.
+#[test]
+fn enter_counts_as_part_of_the_line() -> anyhow::Result<()> {
+    let mut session = start_reedline_session()?;
+    expect_next_prompt(&mut session, 0)?;
+
+    // The file name can't come on the next line, so there's no waiting for it.
+    session.send_line("echo >")?;
+    session
+        .expect("syntax error")
+        .context("waited for more of an invalid line")?;
+    expect_next_prompt(&mut session, 0)?;
+
+    // An empty line ends this here-document: one is enough, and the command gets it.
+    session.send_line("cat <<'' && echo DO\"\"NE")?;
+    session.send_line("body")?;
+    session.send_line("")?;
+    session
+        .expect("DONE")
+        .context("the here-document wasn't ended")?;
+
+    Ok(())
+}
+
+/// Empty lines at the end of pasted text count as lines, though they're not part of the command.
+#[test]
+fn pasted_empty_lines_count_in_lineno() -> anyhow::Result<()> {
+    let mut session = start_reedline_session()?;
+    expect_next_prompt(&mut session, 0)?;
+
+    // Enter comes once the pasted text shows, or it might be taken for part of it.
+    session.send("\x1b[200~: pasted\n\n\x1b[201~")?;
+    session.expect("pasted")?;
+    session.send_line("")?;
+    expect_next_prompt(&mut session, 0)?;
+
+    // The paste took up lines 1 to 3.
+    session.send_line("echo \"LINE\"_$LINENO")?;
+    session
+        .expect("LINE_4")
+        .context("the empty lines weren't counted")?;
+
+    Ok(())
+}
+
 /// Like readline, completion sees the whole line, not just the text before the cursor:
 /// e.g. `COMP_WORDS` includes words after it.
 #[test]
@@ -142,6 +267,15 @@ fn osc_command_markers_stay_paired_for_a_bound_command() -> anyhow::Result<()> {
         // OSC 633 is emitted only for terminals known to understand it.
         cmd.env("TERM_PROGRAM", "vscode");
     })?;
+    expect_next_prompt(&mut session, 0)?;
+
+    // A typed command is reported without the newline that ended it, but with those within it.
+    session.send_line("cat <<E")?;
+    session.send_line("body")?;
+    session.send_line("E")?;
+    session
+        .expect("\x1b]633;E;cat <<E\\x0abody\\x0aE\x1b\\")
+        .context("typed command not reported as typed")?;
     expect_next_prompt(&mut session, 0)?;
 
     session.send_line(r#"bind -x '"\C-t": echo BOUND_""FIRED'"#)?;
@@ -254,6 +388,7 @@ fn start_reedline_session_with(
         "--input-backend=reedline",
     ]);
     cmd.env("PS1", PROMPT);
+    cmd.env("HISTFILE", "");
     cmd.env("TERM", "xterm-256color");
     configure(&mut cmd);
 
