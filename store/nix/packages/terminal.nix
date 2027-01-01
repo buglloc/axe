@@ -138,7 +138,7 @@
       };
     });
 
-  zellijVersion = "0.46.1";
+  zellijVersion = "0.46.2";
 
   zellijMinimal = packageSet: let
     openssl = zellijOpenSsl packageSet;
@@ -152,9 +152,9 @@
         owner = "zellij-org";
         repo = "zellij";
         tag = "v${zellijVersion}";
-        hash = "sha256-sLH3ox4DY6JkrQAaI8IxnA7or1458gF4nEKBuPuQPI8=";
+        hash = "sha256-V1+E8RFsbvfuaE4G4ZEZL+bBwB+qAcjzVQ0SSy3Lmtw=";
       };
-      cargoHash = "sha256-qkXg4Vt+x3r1zka5htPtlO28B6bh+oiKGsinCdBASFA=";
+      cargoHash = "sha256-kvBlfcPbQMytQaU7GcGWIHtadU45lmlgDfXzBbd7j90=";
       postPatch = ''
         substituteInPlace zellij-utils/src/desktop_integration/mod.rs \
           --replace-fail '.starts_with("/nix/store")' \
@@ -197,7 +197,7 @@
     version = zellijVersion;
     archive = buildPkgs.fetchurl {
       url = "https://github.com/zellij-org/zellij/releases/download/v${zellijVersion}/zellij-aarch64-apple-darwin.tar.gz";
-      hash = "sha256-l6zo4Xm5hXbevZY4cEJM8gjh70/JvWGA48c/8deYCH0=";
+      hash = "sha256-MTHLs7YW0f+EGxxtoV3VZ6WJfooGUOGyb2T3kvqvYHo=";
     };
     dontUnpack = true;
     dontStrip = true;
