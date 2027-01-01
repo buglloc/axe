@@ -1981,9 +1981,7 @@ mod tests {
         let target = Target::detect().expect("supported target");
         let index = index_with_target("repair", 2, target);
         let bytes = index_bytes(&index);
-        let mut config = empty_embedded_client(&index, url, NetworkPolicy::Offline).config;
-        config.metadata_timeout = Duration::from_secs(2);
-        let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
+        let mut client = empty_embedded_client(&index, url, NetworkPolicy::Online);
         client.storage_roots_override = Some(vec![directory.clone()]);
         let cache = client.metadata_root().expect("metadata root").join("index");
         fs::create_dir_all(&cache).expect("create partial cache");
@@ -2026,7 +2024,6 @@ mod tests {
         );
         let target = Target::detect().expect("supported target");
         let mut config = client_for(&index_with_target("embedded", 1, target), url).config;
-        config.metadata_timeout = Duration::from_secs(2);
         config.transient_retry = Duration::ZERO;
         let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
         client.storage_roots_override = Some(Vec::new());
@@ -2068,8 +2065,7 @@ mod tests {
         );
         let target = Target::detect().expect("supported target");
         let initial = index_with_target("initial", 2, target);
-        let mut config = empty_embedded_client(&initial, url, NetworkPolicy::Offline).config;
-        config.metadata_timeout = Duration::from_secs(2);
+        let config = empty_embedded_client(&initial, url, NetworkPolicy::Offline).config;
         let new_client = || {
             let mut client =
                 Client::new(config.clone(), NetworkPolicy::Online).expect("build Store client");
@@ -2200,9 +2196,7 @@ mod tests {
         );
         let target = Target::detect().expect("supported target");
         let index = index_with_target("cached", 2, target);
-        let mut config = empty_embedded_client(&index, url, NetworkPolicy::Offline).config;
-        config.metadata_timeout = Duration::from_secs(2);
-        let mut client = Client::new(config, NetworkPolicy::Online).expect("build Store client");
+        let mut client = empty_embedded_client(&index, url, NetworkPolicy::Online);
         client.storage_roots_override = Some(vec![directory.clone()]);
         cache_signed_index(&client, &index);
         std::thread::scope(|scope| {
@@ -2305,7 +2299,7 @@ mod tests {
                 addresses: vec!["127.0.0.1".parse().expect("parse loopback")],
                 max_object_bytes: 1024 * 1024,
                 max_metadata_bytes: 1024 * 1024,
-                metadata_timeout: Duration::from_millis(10),
+                metadata_timeout: Duration::from_secs(2),
                 object_timeout: Duration::from_secs(2),
                 transient_retry: Duration::from_secs(30),
                 free_space_reserve_bytes: 1,
@@ -2476,7 +2470,6 @@ mod tests {
         );
         let mut config = client.config.clone();
         config.addresses = vec![failed_address, listening_address.ip()];
-        config.metadata_timeout = Duration::from_secs(2);
         let agent =
             build_agent(&config, config.metadata_timeout).expect("build fallback Store agent");
 
@@ -2533,7 +2526,6 @@ mod tests {
             "127.0.0.1".parse().expect("parse IPv4 loopback"),
             "::1".parse().expect("parse IPv6 loopback"),
         ];
-        config.metadata_timeout = Duration::from_secs(2);
         let agent =
             build_agent(&config, config.metadata_timeout).expect("build failing Store agent");
 
@@ -3012,37 +3004,31 @@ mod tests {
 
     #[test]
     fn transient_failure_defers_network_across_clients() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
-
         let directory =
             std::env::temp_dir().join(format!("axe-store-backoff-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).expect("create backoff fixture directory");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind Store probe");
         let address = listener.local_addr().expect("read Store probe address");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept Index request");
-            let mut request = [0_u8; 2048];
-            let _ = stream.read(&mut request).expect("read Index request");
-            stream
-                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .expect("write transient response");
-        });
-
         let target = Target::detect().expect("supported test target");
         let index = index_with_target("backoff", 1, target);
         let mut first = client_for(&index, format!("http://{address}/"));
         first.storage_roots_override = Some(vec![directory.clone()]);
 
-        let first_error = match first.fetch_index(None) {
-            Ok(_) => panic!("first Index request must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(first_error.class, FailureClass::Transient);
-        server.join().expect("join Store probe");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = index_request(&listener);
+                index_response(stream, "503 Service Unavailable", "", b"");
+            });
+            let first_error = match first.fetch_index(None) {
+                Ok(_) => panic!("first Index request must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(first_error.class, FailureClass::Transient);
+            assert_eq!(first_error.source, "HTTP 503");
+        });
 
-        let mut second = client_for(&index, format!("http://{address}/"));
+        let mut second = Client::new(first.config, NetworkPolicy::Online).expect("restart client");
         second.storage_roots_override = Some(vec![directory.clone()]);
         let second_error = match second.fetch_index(None) {
             Ok(_) => panic!("persistent backoff must suppress a second request"),
@@ -3056,6 +3042,10 @@ mod tests {
             "{}",
             second_error.source
         );
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
 
         fs::remove_dir_all(directory).expect("remove backoff fixture directory");
     }
