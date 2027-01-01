@@ -227,7 +227,20 @@
       enableGold = false;
       enableShared = false;
     }).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "2.47";
+      src = buildPkgs.fetchurl {
+        url = "mirror://gnu/binutils/binutils-${final.version}.tar.xz";
+        hash = "sha256-FUqyO2AHDo8nATwil38RKUJdZ9HorNbhMBDmF4EeTP8=";
+      };
+      # Nixpkgs prepares the full toolchain, including gold/Makefile.in,
+      # which is absent from the upstream 2.47 archive.
+      patches = [];
+      preConfigure = ''
+        configureScript="$PWD/configure"
+        mkdir "$NIX_BUILD_TOP/build"
+        cd "$NIX_BUILD_TOP/build"
+      '';
       outputs = ["out"];
       separateDebugInfo = false;
       nativeBuildInputs = (old.nativeBuildInputs or []) ++ [staticSet.buildPackages.pkg-config];
