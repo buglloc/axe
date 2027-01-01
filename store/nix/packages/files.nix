@@ -219,6 +219,16 @@ in {
     name = "fzf";
     synopsis = "Filter and select items interactively with fuzzy matching";
     systems = portableSystems;
-    packageFor = target: pkgs: (packageSetFor target pkgs).fzf;
+    packageFor = target: pkgs:
+      (packageSetFor target pkgs).fzf.overrideAttrs (final: _: {
+        version = "0.77.0";
+        src = buildPkgs.fetchFromGitHub {
+          owner = "junegunn";
+          repo = "fzf";
+          tag = "v${final.version}";
+          hash = "sha256-lEOZcUXsUr4a4io7Eu0ejJXYT/sDcnCMhSMrx1UoMP0=";
+        };
+        vendorHash = "sha256-uzqrhBQRMzBdjuY+dWjVWkJDWqFSf57DhoU3W3amjCY=";
+      });
   };
 }
