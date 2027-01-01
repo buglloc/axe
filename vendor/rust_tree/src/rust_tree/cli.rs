@@ -1,12 +1,11 @@
 // CLI module - handles cli flag parsing
 
-use clap::Parser;
+use clap::{ArgAction, ArgMatches, Command, CommandFactory, FromArgMatches, Parser};
 use glob::Pattern;
 use std::io;
 use std::path::PathBuf;
 
-use crate::rust_tree::options::TreeOptions;
-use crate::rust_tree::traversal::list_directory;
+use crate::rust_tree::options::{ListingOptions, TreeOptions};
 
 // Custom function to validate the glob pattern
 pub fn parse_glob_pattern(s: &str) -> Result<Pattern, String> {
@@ -70,14 +69,14 @@ pub struct Cli {
     #[arg(
         short = 'P',
         long = "pattern",
-        help = "List only those files that match the wild-card pattern."
+        help = "List files matching a glob. Repeat -P or separate alternatives with |."
     )]
     pub pattern: Option<String>,
 
     #[arg(
         short = 'I',
         long = "exclude",
-        help = "Do not list files that match the wild-card pattern. May be repeated."
+        help = "Exclude names or root-relative paths. Repeat -I or separate globs with |."
     )]
     pub exclude: Vec<String>,
 
@@ -105,7 +104,7 @@ pub struct Cli {
     #[arg(
         short = 'A',
         long = "ascii",
-        help = "Turn on ANSI line graphics hack when printing the indentation lines."
+        help = "Use ASCII characters for the indentation lines instead of Unicode box drawing."
     )]
     pub ascii: bool,
 
@@ -166,7 +165,7 @@ pub struct Cli {
 
     #[arg(
         long = "prune",
-        help = "Prune directories with no matching files when using -P or -I. Has increased memory usage."
+        help = "Prune empty branches when filtering with -P, -I or --gitignore."
     )]
     pub prune: bool,
 
@@ -186,26 +185,62 @@ pub struct Cli {
 
     #[arg(
         long = "matchdirs",
-        help = "Include directory names in -P pattern matching. Matched directories show all contents."
+        help = "Match directory names with -P. Include files directly inside matching directories."
     )]
     pub match_dirs: bool,
 }
 
-/// Convert CLI arguments to TreeOptions
-pub fn cli_to_options(cli: &Cli) -> Result<TreeOptions, String> {
-    let pattern_glob: Option<Pattern> = cli
-        .pattern
-        .as_ref()
-        .map(|pattern| parse_glob_pattern(pattern))
-        .transpose()?;
+fn parse_patterns(
+    values: impl IntoIterator<Item = impl AsRef<str>>,
+    flag: &str,
+) -> Result<Vec<Pattern>, String> {
+    let parse = |part: &str| parse_glob_pattern(part).map_err(|e| format!("{flag}: {part:?}: {e}"));
+    let mut patterns = Vec::new();
+    for value in values {
+        let value = value.as_ref();
+        if value.is_empty() {
+            patterns.push(parse("")?);
+            continue;
+        }
+        let mut start = 0;
+        let mut chars = value.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '[' {
+                // A leading ] is literal, including after the optional negation.
+                chars.next_if(|&(_, c)| c == '!');
+                chars.next_if(|&(_, c)| c == ']');
+                chars.find(|&(_, c)| c == ']');
+            } else if ch == '|' {
+                if start < index {
+                    patterns.push(parse(&value[start..index])?);
+                }
+                start = index + 1;
+            }
+        }
+        if start < value.len() {
+            patterns.push(parse(&value[start..])?);
+        }
+    }
+    Ok(patterns)
+}
 
-    let exclude_patterns: Vec<Pattern> = cli
+/// Convert the single-pattern library interface. Each string is one glob.
+pub fn cli_to_options(cli: &Cli) -> Result<TreeOptions, String> {
+    let pattern = cli.pattern.as_deref().map(parse_glob_pattern).transpose()?;
+    let excludes = cli
         .exclude
         .iter()
-        .map(|pattern| parse_glob_pattern(pattern))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|p| parse_glob_pattern(p))
+        .collect::<Result<_, _>>()?;
+    Ok(options_with_patterns(cli, pattern, excludes))
+}
 
-    Ok(TreeOptions {
+fn options_with_patterns(
+    cli: &Cli,
+    pattern_glob: Option<Pattern>,
+    exclude_patterns: Vec<Pattern>,
+) -> TreeOptions {
+    TreeOptions {
         all_files: cli.all_files,
         level: cli.level,
         full_path: cli.full_path,
@@ -233,29 +268,92 @@ pub fn cli_to_options(cli: &Cli) -> Result<TreeOptions, String> {
         from_file: cli.fromfile,
         icons: cli.icons,
         prune: cli.prune,
-    })
+    }
+}
+
+#[derive(Parser)]
+pub struct Invocation {
+    #[command(flatten)]
+    cli: Cli,
+
+    #[arg(
+        long,
+        help = "Apply .gitignore and .ignore rules in each directory on disk."
+    )]
+    gitignore: bool,
+
+    #[arg(long, help = "Underline names matching -P unless --no-color is set.")]
+    highlight: bool,
+}
+
+pub struct Parsed {
+    pub path: PathBuf,
+    pub options: TreeOptions,
+    includes: Vec<Pattern>,
+    gitignore: bool,
+    highlight: bool,
+}
+
+impl Parsed {
+    pub fn listing(&self) -> ListingOptions<'_> {
+        let mut listing = ListingOptions::new(&self.options);
+        listing.additional_patterns = &self.includes;
+        listing.gitignore = self.gitignore;
+        listing.highlight = self.highlight;
+        listing
+    }
+}
+
+impl Invocation {
+    pub fn executable_command() -> Command {
+        Self::command()
+            .args_override_self(true)
+            .mut_args(|arg| match arg.get_id().as_str() {
+                "pattern" => arg.action(ArgAction::Append),
+                "level" => arg.value_parser(clap::value_parser!(u32).range(1..)),
+                _ => arg,
+            })
+    }
+
+    pub fn parse_matches(mut matches: ArgMatches) -> io::Result<Parsed> {
+        // Extract every -P before Cli's single-value field consumes the matches.
+        let patterns = matches
+            .remove_many::<String>("pattern")
+            .into_iter()
+            .flatten();
+        let invocation = Self::from_arg_matches_mut(&mut matches)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let invalid_pattern =
+            |e| io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid pattern: {e}"));
+        let includes = parse_patterns(patterns, "-P").map_err(invalid_pattern)?;
+        let excludes = parse_patterns(&invocation.cli.exclude, "-I").map_err(invalid_pattern)?;
+        let options = options_with_patterns(&invocation.cli, None, excludes);
+        Ok(Parsed {
+            path: invocation.cli.path,
+            options,
+            includes,
+            gitignore: invocation.gitignore,
+            highlight: invocation.highlight,
+        })
+    }
+
+    fn run(matches: ArgMatches) -> io::Result<()> {
+        let parsed = Self::parse_matches(matches)?;
+        parsed.listing().list_directory(&parsed.path)
+    }
 }
 
 /// Main CLI execution function
 pub fn run_cli() -> io::Result<()> {
-    let cli = Cli::parse();
-    let options = cli_to_options(&cli).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid pattern: {e}"))
-    })?;
-
-    list_directory(&cli.path, &options)
+    Invocation::run(Invocation::executable_command().get_matches())
 }
 
 /// Execute with provided arguments (useful for testing)
 pub fn run_with_args(args: Vec<String>) -> io::Result<()> {
-    let cli = Cli::try_parse_from(args)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-    let options = cli_to_options(&cli).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("Invalid pattern: {e}"))
-    })?;
-
-    list_directory(&cli.path, &options)
+    let matches = Invocation::executable_command()
+        .try_get_matches_from(args)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Invocation::run(matches)
 }
 
 #[cfg(test)]
@@ -282,6 +380,8 @@ mod tests {
     fn test_cli_to_options_default() {
         let cli = Cli {
             path: PathBuf::from("."),
+            no_quote: false,
+            quote_nonprintable: false,
             all_files: false,
             level: None,
             dir_only: false,
@@ -321,6 +421,8 @@ mod tests {
     fn test_cli_to_options_with_patterns() {
         let cli = Cli {
             path: PathBuf::from("."),
+            no_quote: false,
+            quote_nonprintable: false,
             all_files: true,
             level: Some(2),
             dir_only: false,
@@ -369,11 +471,25 @@ mod tests {
         assert!(options.print_permissions);
         assert!(options.from_file);
     }
+    #[test]
+    fn library_conversion_preserves_literal_pipes() {
+        let cli = Cli::try_parse_from(["tree", "-P", "a|b", "-I", "src|docs"]).unwrap();
+        let options = cli_to_options(&cli).unwrap();
+        assert_eq!(options.pattern_glob.unwrap().as_str(), "a|b");
+        assert_eq!(options.exclude_patterns.len(), 1);
+        assert_eq!(options.exclude_patterns[0].as_str(), "src|docs");
+        let excludes = parse_patterns(&cli.exclude, "-I").unwrap();
+        assert_eq!(excludes.len(), 2);
+        assert!(excludes[0].matches("src"));
+        assert!(excludes[1].matches("docs"));
+    }
 
     #[test]
     fn test_cli_to_options_invalid_pattern() {
         let cli = Cli {
             path: PathBuf::from("."),
+            no_quote: false,
+            quote_nonprintable: false,
             all_files: false,
             level: None,
             dir_only: false,
@@ -420,5 +536,60 @@ mod tests {
         let args = vec!["tree".to_string(), "--invalid-flag".to_string()];
         let result = run_with_args(args);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn literal_closing_bracket_keeps_pipes_inside_classes() {
+        for (value, negated) in [("[]|]*|*.rs", false), ("[!]|]*|*.rs", true)] {
+            for flag in ["-P", "-I"] {
+                let patterns = parse_patterns([value], flag).unwrap();
+                assert_eq!(patterns.len(), 2);
+                assert_eq!(patterns[0].matches("]x"), !negated);
+                assert_eq!(patterns[0].matches("|x"), !negated);
+                assert_eq!(patterns[0].matches("other"), negated);
+                assert!(patterns[1].matches("lib.rs"));
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_literal_spaces_pipes_and_empty_patterns() {
+        let patterns = parse_patterns(["| leading|[a|b]*||end |", ""], "-P").unwrap();
+        assert_eq!(patterns.len(), 4);
+        assert!(patterns[0].matches(" leading"));
+        assert!(patterns[1].matches("|name"));
+        assert!(patterns[2].matches("end "));
+        assert!(!patterns[3].matches("name"));
+    }
+
+    #[test]
+    fn executable_overrides_valid_options_only() {
+        let matches = Invocation::executable_command()
+            .try_get_matches_from(["tree", "--filelimit=1", "--filelimit", "3"])
+            .unwrap();
+        assert_eq!(matches.get_one::<u64>("file_limit"), Some(&3));
+        assert!(Invocation::executable_command()
+            .try_get_matches_from(["tree", "-L", "0", "-L", "2"])
+            .is_err());
+    }
+
+    #[test]
+    fn executable_and_library_grammars() {
+        let depth = ["tree", "-L", "0"];
+        assert_eq!(Cli::try_parse_from(depth).unwrap().level, Some(0));
+        assert!(Invocation::executable_command()
+            .try_get_matches_from(depth)
+            .is_err());
+        for args in [
+            &["tree", "-L", "1", "-L", "3"][..],
+            &["tree", "-P", "a", "-P", "b"][..],
+            &["tree", "--gitignore"],
+            &["tree", "--highlight"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+            assert!(Invocation::executable_command()
+                .try_get_matches_from(args)
+                .is_ok());
+        }
     }
 }

@@ -245,6 +245,12 @@ NUL-separated pathnames.
 
 `tree -h` prints compact human-readable sizes before names, for example
 `[4.9K]  big`. It accepts clustered and repeated flags; `--help` prints help.
+Repeat `-P` or `-I` to include or exclude multiple globs, or join alternatives
+with `|` inside quotes. `-I 'src/target|*.log'` skips `src/target` relative to
+the listing root and `.log` files at any depth. `--matchdirs` includes files
+directly inside directories matching `-P`; `--highlight` underlines direct
+matches unless `-n` is set. These filters also work with `--fromfile`.
+On disk, `--gitignore` applies `.gitignore` and `.ignore` in each directory.
 With `TERM` set, `tree` reads `TREE_COLORS` before `LS_COLORS`. Use `-C` to
 force colors even in a pipe, or `-n` or a nonempty `NO_COLOR` to disable
 automatic colors. Explicit `-C` takes precedence.

@@ -180,16 +180,30 @@ impl<'a> Colors<'a> {
         writer: &mut impl Write,
         name: &[u8],
         code: Option<&[u8]>,
+        highlight: bool,
     ) -> io::Result<()> {
-        let Some(code) = code else {
+        if code.is_none() && !highlight {
             return writer.write_all(name);
-        };
+        }
         let left = self.get(b"lc").unwrap_or(b"\x1b[");
         let right = self.get(b"rc").unwrap_or(b"m");
-        writer.write_all(left)?;
-        writer.write_all(code)?;
-        writer.write_all(right)?;
-        writer.write_all(name)?;
+        if let Some(code) = code {
+            writer.write_all(left)?;
+            writer.write_all(code)?;
+            writer.write_all(right)?;
+        }
+        if highlight {
+            let start = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+            writer.write_all(&name[..start])?;
+            writer.write_all(b"\x1b[4m")?;
+            writer.write_all(&name[start..])?;
+            if code.is_none() {
+                return writer.write_all(b"\x1b[0m");
+            }
+            writer.write_all(b"\x1b[24m")?;
+        } else {
+            writer.write_all(name)?;
+        }
         if let Some(end) = self.get(b"ec") {
             return writer.write_all(end);
         }

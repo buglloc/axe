@@ -1,8 +1,11 @@
 # rust_tree patches
 
-Source: the `rust_tree` 1.3.0 crate from crates.io, upstream revision
-`dfed2820d8d761107b2ddc4bf68b4746c82af302` (`.cargo_vcs_info.json`).
+Source: the `rust_tree` 1.5.0 crate from crates.io, upstream revision
+`ac74129e54ce1ea4d9f659cd47a044f041b9b568` (`.cargo_vcs_info.json`).
+Crate SHA-256: `5c0c1bc20b1fdeb55d0dd07adfca3fbe470b4ca7532f11c2f517bbb9b1dcf70d`.
 
+- Expose the executable parser and filtered directory walk to AXE so that
+  filesystem and `--fromfile` listings share pattern and highlighting rules.
 - Preserve raw pathname bytes and resolve `LC_ALL`, `LC_CTYPE`, and `LANG` to
   choose C/UTF-8 quoting, rather than converting names through lossy UTF-8.
 - Add GNU-compatible `-N` raw-name and question-mark control-character modes,

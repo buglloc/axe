@@ -1,7 +1,7 @@
-# Vendored from rust_tree 1.3.0; see .cargo_vcs_info.json for upstream provenance.
+# Vendored from rust_tree 1.5.0; see .cargo_vcs_info.json for upstream provenance.
 [package]
 name = "rust_tree"
-version = "1.3.0"
+version = "1.5.0"
 edition = "2021"
 authors = ["Peter Etelej <peter@etelej.com>"]
 autobins = false

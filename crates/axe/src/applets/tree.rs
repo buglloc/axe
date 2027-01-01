@@ -2,20 +2,20 @@ use std::borrow::Cow;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::error::ErrorKind;
-use clap::{Arg, ArgAction, CommandFactory, FromArgMatches};
-use rust_tree::rust_tree::cli::{Cli, cli_to_options};
+use clap::{Arg, ArgAction};
+use rust_tree::rust_tree::cli::Invocation;
 use rust_tree::rust_tree::display::{Colors, Kind, color_spec};
+use rust_tree::rust_tree::gitignore::GitignoreRules;
 use rust_tree::rust_tree::icons::IconManager;
-use rust_tree::rust_tree::options::TreeOptions;
-use rust_tree::rust_tree::traversal::list_directory;
+use rust_tree::rust_tree::traversal::{EntryInfo, Names, Walk};
+use rust_tree::{ListingOptions, TreeOptions};
 
 fn command() -> clap::Command {
-    Cli::command()
+    Invocation::executable_command()
         .disable_help_flag(true)
-        .args_override_self(true)
         .after_help(
             "Supports filesystem and --fromfile text listings. -N prints names as-is; \
              -q prints non-printable characters as '?'. JSON (-J), following directory \
@@ -33,11 +33,8 @@ fn command() -> clap::Command {
 }
 
 pub fn tree(args: Vec<OsString>) -> i32 {
-    let parsed = command()
-        .try_get_matches_from(args)
-        .and_then(|matches| Cli::from_arg_matches(&matches));
-    let cli = match parsed {
-        Ok(cli) => cli,
+    let matches = match command().try_get_matches_from(args) {
+        Ok(matches) => matches,
         Err(error) => {
             let code = if matches!(
                 error.kind(),
@@ -52,31 +49,34 @@ pub fn tree(args: Vec<OsString>) -> i32 {
         }
     };
 
-    let mut options = match cli_to_options(&cli) {
-        Ok(options) => options,
+    let mut cli = match Invocation::parse_matches(matches) {
+        Ok(cli) => cli,
         Err(error) => {
             eprintln!("tree: {error}");
             return 2;
         }
     };
     let utf8_names = utf8_locale();
-    options.ascii |= !utf8_names;
+    cli.options.ascii |= !utf8_names;
+    let listing = cli.listing();
 
-    let result = if options.from_file {
-        list_directory(&cli.path, &options).map(|()| false)
-    } else if let Some(path) = &options.output_file {
-        fs::File::create(path).and_then(|file| {
-            list_filesystem(
-                Path::new(&cli.path),
-                &options,
-                utf8_names,
-                &mut io::BufWriter::new(file),
-            )
-        })
+    let result = if cli.options.from_file {
+        listing.list_directory(&cli.path).map(|()| false)
+    } else if let Some(path) = &cli.options.output_file {
+        fs::read_dir(&cli.path)
+            .and_then(|_| fs::File::create(path))
+            .and_then(|file| {
+                list_filesystem(
+                    &cli.path,
+                    &listing,
+                    utf8_names,
+                    &mut io::BufWriter::new(file),
+                )
+            })
     } else {
         list_filesystem(
-            Path::new(&cli.path),
-            &options,
+            &cli.path,
+            &listing,
             utf8_names,
             &mut io::BufWriter::new(io::stdout().lock()),
         )
@@ -96,19 +96,10 @@ pub fn tree(args: Vec<OsString>) -> i32 {
     }
 }
 
-struct Entry {
-    target: Option<Kind>,
-    path: PathBuf,
-    name: OsString,
-    metadata: fs::Metadata,
-    children: Option<Vec<Entry>>,
-}
-
 struct Listing<'a> {
     options: &'a TreeOptions,
-    colors: Colors<'a>,
+    walk: Walk<'a>,
     utf8_names: bool,
-    icons: IconManager,
     directories: u64,
     files: u64,
     had_errors: bool,
@@ -116,16 +107,24 @@ struct Listing<'a> {
 
 fn list_filesystem(
     path: &Path,
-    options: &TreeOptions,
+    settings: &ListingOptions<'_>,
     utf8_names: bool,
     writer: &mut impl Write,
 ) -> io::Result<bool> {
+    let options = settings.base;
     let spec = color_spec(options);
+    let icons = options.icons.then(IconManager::new);
     let mut listing = Listing {
         options,
-        colors: Colors::parse(&spec),
+        walk: Walk {
+            root: path,
+            options: settings,
+            names: Names {
+                icons: icons.as_ref(),
+                colors: Colors::parse(&spec),
+            },
+        },
         utf8_names,
-        icons: IconManager::new(),
         directories: 0,
         files: 0,
         had_errors: false,
@@ -135,16 +134,20 @@ fn list_filesystem(
             let kind = Kind::from(&root);
             let is_dir = root.is_dir() || (root.is_symlink() && path.is_dir());
             listing.write_metadata(writer, &root)?;
-            listing.write_name(writer, path.as_os_str(), listing.colors.code(kind, b""))?;
+            listing.write_name(
+                writer,
+                path.as_os_str(),
+                listing.walk.names.colors.code(kind, b""),
+            )?;
             if options.classify {
                 writer.write_all(kind.indicator())?;
             }
             if is_dir {
-                match listing.read_entries(path, 0, false) {
-                    Ok(entries) => {
+                match listing.walk.root_entries() {
+                    Ok((entries, rules)) => {
                         listing.directories = u64::from(!entries.is_empty());
                         writeln!(writer)?;
-                        listing.write_entries(writer, entries, &mut Vec::new(), false)?;
+                        listing.write_entries(writer, entries, &mut Vec::new(), &rules)?;
                     }
                     Err(_) => {
                         listing.had_errors = true;
@@ -200,126 +203,18 @@ impl Listing<'_> {
             self.options.no_quote,
             self.options.quote_nonprintable,
         );
-        self.colors.write(writer, &escaped, color)
-    }
-
-    fn read_entries(
-        &self,
-        path: &Path,
-        depth: usize,
-        matched_parent: bool,
-    ) -> io::Result<Vec<Entry>> {
-        if self
-            .options
-            .level
-            .is_some_and(|level| depth >= level as usize)
-        {
-            return Ok(Vec::new());
-        }
-        let mut entries = Vec::new();
-        let mut count = 0_u64;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            count += 1;
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            if (!self.options.all_files && text.starts_with('.'))
-                || self
-                    .options
-                    .exclude_patterns
-                    .iter()
-                    .any(|pattern| pattern.matches(&text))
-            {
-                continue;
-            }
-            let metadata = entry.metadata()?;
-            let path = entry.path();
-            let target = metadata.is_symlink().then(|| Kind::target(&path));
-            let is_directory = metadata.is_dir() || matches!(target, Some(Kind::Directory(_)));
-            if (!is_directory && self.options.dir_only)
-                || (!metadata.is_dir()
-                    && !matched_parent
-                    && self
-                        .options
-                        .pattern_glob
-                        .as_ref()
-                        .is_some_and(|pattern| !pattern.matches(&text)))
-            {
-                continue;
-            }
-            entries.push(Entry {
-                path,
-                target,
-                name,
-                metadata,
-                children: None,
-            });
-        }
-        if depth != 0 && self.options.file_limit.is_some_and(|limit| count > limit) {
-            return Ok(Vec::new());
-        }
-        entries.sort_by(|left, right| {
-            let directories = if self.options.dirs_first {
-                right.metadata.is_dir().cmp(&left.metadata.is_dir())
-            } else {
-                std::cmp::Ordering::Equal
-            };
-            directories.then_with(|| {
-                let order = if self.options.sort_by_time {
-                    left.metadata
-                        .modified()
-                        .ok()
-                        .cmp(&right.metadata.modified().ok())
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-                .then_with(|| left.name.cmp(&right.name));
-                if self.options.reverse {
-                    order.reverse()
-                } else {
-                    order
-                }
-            })
-        });
-        if self.options.prune
-            && (self.options.pattern_glob.is_some() || !self.options.exclude_patterns.is_empty())
-        {
-            for entry in &mut entries {
-                if entry.metadata.is_dir() {
-                    let matched = matched_parent || self.directory_matches(entry);
-                    entry.children = Some(self.read_entries(&entry.path, depth + 1, matched)?);
-                }
-            }
-            entries.retain(|entry| {
-                !entry.metadata.is_dir()
-                    || entry
-                        .children
-                        .as_ref()
-                        .is_some_and(|children| !children.is_empty())
-                    || self.directory_matches(entry)
-            });
-        }
-        Ok(entries)
-    }
-
-    fn directory_matches(&self, entry: &Entry) -> bool {
-        self.options.match_dirs
-            && self
-                .options
-                .pattern_glob
-                .as_ref()
-                .is_some_and(|pattern| pattern.matches(&entry.name.to_string_lossy()))
+        self.walk.names.colors.write(writer, &escaped, color, false)
     }
 
     fn write_entries(
         &mut self,
         writer: &mut impl Write,
-        entries: Vec<Entry>,
+        entries: Vec<EntryInfo>,
         parents_last: &mut Vec<bool>,
-        matched_parent: bool,
+        rules: &GitignoreRules,
     ) -> io::Result<()> {
         let count = entries.len();
-        for (index, mut entry) in entries.into_iter().enumerate() {
+        for (index, entry) in entries.into_iter().enumerate() {
             let last = index + 1 == count;
             if !self.options.no_indent {
                 for is_last in parents_last.iter() {
@@ -347,24 +242,15 @@ impl Listing<'_> {
                 )?;
             }
             self.write_metadata(writer, &entry.metadata)?;
-            if self.options.icons {
-                write!(writer, "{} ", self.icons.get_icon_for_path(&entry.path))?;
-            }
-            let raw = entry.name.as_encoded_bytes();
-            let kind = Kind::from(&entry.metadata);
-            let color = match entry.target {
-                Some(target) => self.colors.link_code(target, raw),
-                None => self.colors.code(kind, raw),
-            };
-            self.write_name(
-                writer,
-                if self.options.full_path {
-                    entry.path.as_os_str()
-                } else {
-                    &entry.name
-                },
-                color,
-            )?;
+            let escaped = escaped_name(
+                entry.display_name(self.options),
+                self.utf8_names,
+                self.options.no_quote,
+                self.options.quote_nonprintable,
+            );
+            self.walk
+                .names
+                .write_entry(writer, self.walk.options, &entry, &escaped)?;
             if let Some(target) = entry.target {
                 write!(writer, " -> ")?;
                 let link = fs::read_link(&entry.path)?;
@@ -372,21 +258,26 @@ impl Listing<'_> {
                 self.write_name(
                     writer,
                     name,
-                    self.colors.code(target, name.as_encoded_bytes()),
+                    self.walk.names.colors.code(target, name.as_encoded_bytes()),
                 )?;
             }
             if self.options.classify {
-                writer.write_all(entry.target.unwrap_or(kind).indicator())?;
+                writer.write_all(
+                    entry
+                        .target
+                        .unwrap_or_else(|| Kind::from(&entry.metadata))
+                        .indicator(),
+                )?;
             }
             let children = if entry.metadata.is_dir() {
                 self.directories += 1;
-                let matched = matched_parent || self.directory_matches(&entry);
-                let result = match entry.children.take() {
-                    Some(children) => Ok(children),
-                    None => self.read_entries(&entry.path, parents_last.len() + 1, matched),
+                let result = if self.walk.prune() {
+                    Ok((entry.children, None))
+                } else {
+                    self.walk.children(&entry.path, parents_last.len(), rules)
                 };
                 match result {
-                    Ok(children) => Some((children, matched)),
+                    Ok(children) => Some(children),
                     Err(_) => {
                         self.had_errors = true;
                         write!(writer, "  [error opening dir]")?;
@@ -402,9 +293,14 @@ impl Listing<'_> {
                 None
             };
             writeln!(writer)?;
-            if let Some((children, matched)) = children {
+            if let Some((children, nested)) = children {
                 parents_last.push(last);
-                self.write_entries(writer, children, parents_last, matched)?;
+                self.write_entries(
+                    writer,
+                    children,
+                    parents_last,
+                    nested.as_ref().unwrap_or(rules),
+                )?;
                 parents_last.pop();
             }
         }

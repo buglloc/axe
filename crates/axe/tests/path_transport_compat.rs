@@ -885,6 +885,96 @@ fn tree_filters_unfollowed_directory_links_without_losing_directory_only_reporti
 }
 
 #[test]
+fn tree_applies_nested_ignore_files_without_conflating_invalid_bytes_with_unicode() {
+    let scratch = Scratch::new("tree-ignore");
+    let root = scratch.path().join("root");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join(".gitignore"), "*.log\n/other/tmp\nraw-\u{fffd}\n").unwrap();
+    fs::write(root.join("sub/.ignore"), "!keep.log\n").unwrap();
+    for file in [
+        "sub/keep.log",
+        "sub/tmp",
+        "other/keep.log",
+        "other/tmp",
+        "raw-\u{fffd}",
+    ] {
+        fs::write(root.join(file), b"").unwrap();
+    }
+    fs::write(root.join(OsStr::from_bytes(b"raw-\xff")), b"").unwrap();
+
+    for (flag, expected) in [
+        (
+            "--prune",
+            b"root\nraw-\xff\nsub\nkeep.log\ntmp\n".as_slice(),
+        ),
+        ("-i", b"root\nother\nraw-\xff\nsub\nkeep.log\ntmp\n"),
+    ] {
+        let result = run(
+            scratch.path(),
+            "tree",
+            &text_args(&["-iN", "--gitignore", flag, "--noreport", "root"]),
+            b"",
+        );
+        success(&result);
+        assert_eq!(result.stdout, expected, "{flag}");
+    }
+}
+
+#[test]
+fn tree_filters_and_highlights_direct_matches_in_both_listing_modes() {
+    let scratch = Scratch::new("tree-matches");
+    let root = scratch.path().join("root");
+    let files = [
+        "nested/src/direct",
+        "nested/src/omit",
+        "nested/src/more/hidden",
+        "nested/src/more/main.rs",
+        "nested/src/test.log",
+        "nested/README",
+        "nested/skip.rs",
+        "sibling/skip.rs",
+    ];
+    for name in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+    }
+    fs::write(scratch.path().join("listing"), files.join("\n")).unwrap();
+
+    for (input, label) in [
+        (&["root"][..], "root/"),
+        (&["--fromfile", "listing"], "listing"),
+    ] {
+        let mut args = text_args(&[
+            "-iF",
+            "--prune",
+            "--matchdirs",
+            "--highlight",
+            "-P",
+            "src|*.rs",
+            "-P",
+            "README",
+            "-I",
+            "nested/skip.rs|*.log",
+            "-I",
+            "omit",
+        ]);
+        args.extend(text_args(input));
+        let result = run(scratch.path(), "tree", &args, b"");
+        success(&result);
+        assert_eq!(
+            result.stdout,
+            format!(
+                "{label}\nnested/\n\x1b[4mREADME\x1b[0m\n\x1b[4msrc\x1b[0m/\ndirect\n\
+                 more/\n\x1b[4mmain.rs\x1b[0m\nsibling/\n\x1b[4mskip.rs\x1b[0m\n\n5 directories, 4 files\n"
+            ).as_bytes(),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
 fn which_outputs_exact_path_bytes_and_actionable_missing_diagnostics() {
     let scratch = Scratch::new("which-paths");
     let bin = scratch.path().join(OsStr::from_bytes(b"bin-\xff"));
