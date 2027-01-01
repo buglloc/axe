@@ -370,7 +370,14 @@ in {
     name = "strace";
     synopsis = "Trace Linux system calls and signals";
     systems = linuxSystems;
-    packageFor = target: targetPkgs: (staticSetFor target targetPkgs).strace;
+    packageFor = target: targetPkgs:
+      (staticSetFor target targetPkgs).strace.overrideAttrs (final: _: {
+        version = "7.4";
+        src = buildPkgs.fetchurl {
+          url = "https://strace.io/files/${final.version}/strace-${final.version}.tar.xz";
+          hash = "sha256-DyX3YQCd3x2jQlcO4w682kgwajCojDaJqpn37o9OwrQ=";
+        };
+      });
   };
   ltrace = mkNixpkgsBinary {
     name = "ltrace";
