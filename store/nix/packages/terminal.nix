@@ -15,12 +15,12 @@
       withSystemd = false;
       withUtempter = false;
     }).overrideAttrs (final: old: {
-      version = "3.8a";
+      version = "3.8b";
       src = buildPkgs.fetchFromGitHub {
         owner = "tmux";
         repo = "tmux";
         tag = final.version;
-        hash = "sha256-mRgO/v2xjkkzmH5PjkQXJ3yjW4JzDM7ocHID/O/1cM8=";
+        hash = "sha256-oqeCGAx37ZqIcxFaAj9VWVjcc4SwyPo6rn217LGc3xQ=";
       };
       outputs = ["out"];
       configureFlags = (old.configureFlags or []) ++ ["--enable-static" "--with-TERM=tmux-256color"];
