@@ -138,11 +138,11 @@
       withLdns = false;
       withLinuxMemlock = false;
     }).overrideAttrs
-    (old: {
-      version = "10.6p2";
+    (final: old: {
+      version = "10.7p2";
       src = buildPkgs.fetchurl {
-        url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-10.6p2.tar.gz";
-        hash = "sha256-muRIcgkM8vBrPPn/FH5/FvMJZxNAdj7S+ZJIOYrinVs=";
+        url = "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${final.version}.tar.gz";
+        hash = "sha256-FvkQB64LlzC6+qLV8uzwheA+gV0sQoPDJbS/uyDRJGA=";
       };
       outputs = ["out"];
       configureFlags =
@@ -152,7 +152,13 @@
           "--sysconfdir=/etc/ssh"
         ];
       patches =
-        builtins.filter (patch: builtins.baseNameOf (toString patch) != "locale_archive.patch") (old.patches or [])
+        builtins.filter (
+          patch:
+            !(builtins.elem (patch.name or (builtins.baseNameOf (toString patch))) [
+              "locale_archive.patch"
+              "openssh-auth-passwd-include-stdlib.patch"
+            ])
+        ) (old.patches or [])
         ++ [../patches/openssh-axe-defaults.patch];
       buildPhase = ''
         runHook preBuild

@@ -189,6 +189,8 @@ In `usql` 0.22, use `\uset` for settings and `\set` for script variables. Move `
 
 The Store OpenSSH client tools (`ssh`, `scp`, and `sftp`) disable host-key verification and known-host persistence by default. Host-key updates and weak-crypto warnings are also disabled; use explicit client options when a connection needs the standard OpenSSH behavior.
 
+OpenSSH 10.7 calculates `%C` and `%j` differently. If `ControlPath` uses either token, start a new master connection instead of reusing a socket from an earlier version. The `sftp` command `lls` no longer interprets shell pipes or redirections.
+
 `caddy` includes the standard modules for HTTP serving, reverse proxying, and automatic HTTPS. Use `caddy list-modules --versions` to inspect bundled modules. It embeds edition CA roots as a fallback for outgoing TLS connections. Explicit trust pools remain available. Certificate and configuration state needs a writable directory. Binary-replacement commands (`upgrade`, `add-package`, and `remove-package`) are excluded; additional DNS-provider plugins are not bundled.
 
 Caddy rejects conflicting `client_auth` policies for the same hostname and ambiguous FastCGI script paths. Validate existing Caddyfiles before replacing a running instance.
