@@ -1107,35 +1107,6 @@ impl S3Sink {
             })
     }
 
-    fn send_complete_multipart(
-        &self,
-        key: &str,
-        upload_id: &str,
-        etags: &[String],
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let object = self.key(key);
-        let mut action = self.bucket.complete_multipart_upload(
-            Some(&self.credentials),
-            &object,
-            upload_id,
-            etags.iter().map(String::as_str),
-        );
-        action
-            .headers_mut()
-            .insert("if-none-match".to_owned(), "*".to_owned());
-        action
-            .headers_mut()
-            .insert("content-type".to_owned(), "application/xml".to_owned());
-        let url = action.sign(S3_SIGNED_URL_TTL);
-
-        let body = action.body();
-        self.agent
-            .post(url.as_str())
-            .header("if-none-match", "*")
-            .header("content-type", "application/xml")
-            .send(body.as_bytes())
-    }
-
     fn remote_digest_matches(
         &self,
         key: &str,
@@ -1209,8 +1180,35 @@ impl S3Sink {
         expected_size: u64,
         expected_digest: Digest,
     ) -> Result<MultipartCompletion, String> {
+        let object = self.key(key);
+        let mut action = self.bucket.complete_multipart_upload(
+            Some(&self.credentials),
+            &object,
+            upload_id,
+            etags.iter().map(String::as_str),
+        );
+        let body = action.clone().body().map_err(|error| {
+            format!(
+                "encode multipart completion s3://{}/{key}: {error}",
+                self.bucket.name()
+            )
+        })?;
+        action
+            .headers_mut()
+            .insert("if-none-match".to_owned(), "*".to_owned());
+        action
+            .headers_mut()
+            .insert("content-type".to_owned(), "application/xml".to_owned());
+
         for attempt in 1..=S3_IMMUTABLE_UPLOAD_ATTEMPTS {
-            let (failure, retryable) = match self.send_complete_multipart(key, upload_id, etags) {
+            let url = action.sign(S3_SIGNED_URL_TTL);
+            let result = self
+                .agent
+                .post(url.as_str())
+                .header("if-none-match", "*")
+                .header("content-type", "application/xml")
+                .send(body.as_bytes());
+            let (failure, retryable) = match result {
                 Ok(response) if response.status().is_success() => {
                     match self.read_multipart_completion(key, response) {
                         Ok(()) => return Ok(MultipartCompletion::Completed),
