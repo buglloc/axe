@@ -610,7 +610,7 @@ fn execute(
             io_error
                 .borrow_mut()
                 .take()
-                .map_or_else(|| RunError::Input(message), RunError::Io)
+                .map_or(RunError::Input(message), RunError::Io)
         })?;
         for value in filter.id.run((ctx.clone(), input)) {
             let value = value.map_err(|error| {

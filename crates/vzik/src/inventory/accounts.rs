@@ -257,11 +257,8 @@ fn discover_config_files(initial: Vec<PathBuf>, mode: DirectiveMode) -> Vec<Path
             };
 
             for (directory, value) in includes {
-                let value = value
-                    .as_slice()
-                    .trim_ascii()
-                    .strip_prefix(b"=")
-                    .map_or(value.as_slice().trim_ascii(), <[u8]>::trim_ascii);
+                let value = value.trim_ascii();
+                let value = value.strip_prefix(b"=").map_or(value, <[u8]>::trim_ascii);
                 let value = value.strip_prefix(b"\"").unwrap_or(value);
                 let value = value.strip_suffix(b"\"").unwrap_or(value);
 

@@ -2476,14 +2476,7 @@ mod tests {
             std::env::temp_dir().join(format!("axe-sshd-filesystem-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir(&directory).expect("create SSH filesystem test directory");
-        let axe = std::env::current_exe()
-            .expect("locate test executable")
-            .parent()
-            .and_then(Path::parent)
-            .expect("locate target directory")
-            .join("axe")
-            .canonicalize()
-            .expect("locate built AXE binary");
+        let axe = crate::executable::test_axe_binary();
 
         let (client, _, server) = test_connection_with_store_mode(
             directory.clone(),
@@ -2546,14 +2539,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("axe-sshd-locale-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create locale fixture directory");
-        let axe = std::env::current_exe()
-            .expect("locate test executable")
-            .parent()
-            .and_then(Path::parent)
-            .expect("locate target directory")
-            .join("axe")
-            .canonicalize()
-            .expect("locate AXE binary");
+        let axe = crate::executable::test_axe_binary();
         let (client, _, server) = test_connection_with_store_mode(
             directory.clone(),
             None,
@@ -2641,14 +2627,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("axe-sshd-env-signal-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("create session fixture directory");
-        let axe = std::env::current_exe()
-            .expect("locate test executable")
-            .parent()
-            .and_then(Path::parent)
-            .expect("locate target directory")
-            .join("axe")
-            .canonicalize()
-            .expect("locate AXE binary");
+        let axe = crate::executable::test_axe_binary();
         let (client, _, server) = test_connection_with_store_mode(
             directory.clone(),
             None,
@@ -2764,11 +2743,7 @@ mod tests {
             .write(true)
             .open(gate)
             .expect("open upload gate");
-        let axe = std::env::current_exe()
-            .expect("locate test executable")
-            .parent()
-            .expect("locate test binary directory")
-            .with_file_name("axe");
+        let axe = crate::executable::test_axe_binary();
         let (client, _, server) = test_connection_with_store_mode(
             directory.clone(),
             None,

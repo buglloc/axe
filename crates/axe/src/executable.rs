@@ -55,6 +55,20 @@ pub(crate) const RELAY_PROBE_FLAG: &str = "--axe-internal-self-exec-probe";
 pub(crate) const DOCTOR_PROBE_FLAG: &str = "--axe-internal-doctor-probe";
 
 #[cfg(test)]
+pub(crate) fn test_axe_binary() -> PathBuf {
+    // Unit tests lack CARGO_BIN_EXE_axe. Cargo places them under either
+    // <profile>/deps or <profile>/build/<crate>/<hash>/out.
+    std::env::current_exe()
+        .expect("locate test executable")
+        .ancestors()
+        .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
+        .expect("locate Cargo build directory")
+        .with_file_name(env!("CARGO_BIN_NAME"))
+        .canonicalize()
+        .expect("locate built AXE binary")
+}
+
+#[cfg(test)]
 pub(crate) fn test_link_or_copy(source: &Path, destination: &Path) -> io::Result<()> {
     match fs::hard_link(source, destination) {
         Ok(()) => Ok(()),
@@ -1800,12 +1814,7 @@ mod tests {
         fs::remove_file(&path).expect("remove original inode");
         use std::os::unix::fs::symlink;
 
-        let replacement = current_executable()
-            .parent()
-            .and_then(Path::parent)
-            .expect("locate AXE binary")
-            .join("axe");
-        symlink(replacement, &path).expect("replace executable inode");
+        symlink(test_axe_binary(), &path).expect("replace executable inode");
 
         assert_eq!(executable.filesystem_path(), None);
         let status = executable
