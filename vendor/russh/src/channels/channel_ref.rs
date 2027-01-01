@@ -1,23 +1,19 @@
-use tokio::sync::mpsc::Sender;
-
 use super::WindowSizeRef;
-use crate::ChannelMsg;
+use super::queue::QueueSender;
 
 /// A handle to the [`super::Channel`]'s to be able to transmit messages
 /// to it and update it's `window_size`.
 #[derive(Debug)]
 pub struct ChannelRef {
-    pub(super) sender: Sender<ChannelMsg>,
+    pub(super) sender: QueueSender,
     pub(super) window_size: WindowSizeRef,
-    pub(crate) input: Option<crate::server::channel_input::InputSink>,
 }
 
 impl ChannelRef {
-    pub fn new(sender: Sender<ChannelMsg>) -> Self {
+    pub fn new(sender: QueueSender) -> Self {
         Self {
             sender,
             window_size: WindowSizeRef::new(0),
-            input: None,
         }
     }
 
@@ -27,7 +23,7 @@ impl ChannelRef {
 }
 
 impl std::ops::Deref for ChannelRef {
-    type Target = Sender<ChannelMsg>;
+    type Target = QueueSender;
 
     fn deref(&self) -> &Self::Target {
         &self.sender

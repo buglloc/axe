@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "russh"
-version = "0.66.2"
+version = "0.67.1"
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 build = false
 autolib = false
@@ -210,6 +210,10 @@ name = "auth_state_reset"
 path = "tests/auth_state_reset.rs"
 
 [[test]]
+name = "test_accept_errors"
+path = "tests/test_accept_errors.rs"
+
+[[test]]
 name = "test_agent_session_bind"
 path = "tests/test_agent_session_bind.rs"
 
@@ -250,6 +254,10 @@ name = "test_mlkem_nistp_kex"
 path = "tests/test_mlkem_nistp_kex.rs"
 
 [[test]]
+name = "test_read_paced_window"
+path = "tests/test_read_paced_window.rs"
+
+[[test]]
 name = "test_rekey_strict_kex"
 path = "tests/test_rekey_strict_kex.rs"
 
@@ -260,6 +268,10 @@ path = "tests/test_rsa_cert_auth.rs"
 [[test]]
 name = "test_server_cert"
 path = "tests/test_server_cert.rs"
+
+[[test]]
+name = "test_session_request_channel_type"
+path = "tests/test_session_request_channel_type.rs"
 
 [[test]]
 name = "test_window_adjust"
@@ -597,6 +609,9 @@ version = "4"
 
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies.tokio-fd]
 version = "0.3"
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2"
 
 [target."cfg(windows)".dependencies.pageant]
 version = "0.2"

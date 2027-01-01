@@ -501,15 +501,12 @@ async fn run(
         })
         .collect();
 
-    let config = Arc::new(server::Config {
-        inactivity_timeout: Some(Duration::from_secs(3600)),
-        auth_rejection_time: Duration::from_secs(1),
-        channel_input_flow_control: true,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        server_id: russh::SshId::Standard("SSH-2.0-axe".into()),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(3600));
+    config.auth_rejection_time = Duration::from_secs(1);
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.server_id = russh::SshId::Standard("SSH-2.0-axe".into());
+    config.keys.push(host_key);
 
     let listener = tokio::net::TcpListener::bind(&options.listen).await?;
     let local = listener.local_addr()?;
@@ -550,7 +547,7 @@ async fn run(
         connection: None,
     };
 
-    let mut server = factory.run_on_socket(config, &listener);
+    let mut server = factory.run_on_socket(Arc::new(config), &listener);
     let handle = server.handle();
 
     if let Some(notifier) = ready.take() {
@@ -1345,11 +1342,9 @@ impl server::Handler for SshServer {
 
             let channel_states = Arc::downgrade(&self.channels);
             let task = tokio::spawn(async move {
-                let (input, writer) = ssh_channel
-                    .into_windowed_parts()
-                    .expect("sshd channel input");
+                let (mut input, writer) = ssh_channel.split();
                 let closed = input.closed();
-                let stream = tokio::io::join(input, writer.make_writer());
+                let stream = tokio::io::join(input.make_reader(), writer.make_writer());
                 let status = tokio::select! {
                     biased;
                     () = closed => return,
@@ -1658,8 +1653,8 @@ impl SshServer {
         let (mut input, writer) = state
             .unclaimed
             .take()
-            .and_then(Channel::into_windowed_parts)
-            .expect("unstarted sshd session");
+            .expect("unstarted sshd session")
+            .split();
         state.child = Some(cancel);
         #[cfg(unix)]
         {
@@ -1710,7 +1705,7 @@ impl SshServer {
                 };
                 let pump_stdin = async {
                     let mut destination = spawned.input;
-                    let _ = tokio::io::copy(&mut input, &mut destination).await;
+                    let _ = tokio::io::copy(&mut input.make_reader(), &mut destination).await;
                 };
                 let run = async {
                     tokio::pin!(wait);
@@ -2082,7 +2077,7 @@ async fn forward_stream(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     kind: &'static str,
 ) {
-    let (mut input, writer) = channel.into_windowed_parts().expect("sshd channel input");
+    let (mut input, writer) = channel.split();
     let (mut read, mut write) = tokio::io::split(stream);
     let mut output = writer.make_writer();
     let stop_reading = input.closed();
@@ -2101,7 +2096,7 @@ async fn forward_stream(
         // OpenSSH can send DATA, EOF and CLOSE in one burst. Finish the same
         // copy so neither its buffer nor the channel's queued bytes are lost.
         let drain = async {
-            tokio::io::copy(&mut input, &mut write).await?;
+            tokio::io::copy(&mut input.make_reader(), &mut write).await?;
             write.shutdown().await
         };
         tokio::pin!(drain);
@@ -2906,6 +2901,17 @@ mod tests {
         }
     }
 
+    fn test_server_config() -> Arc<server::Config> {
+        let mut config = server::Config::default();
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        config.keys.push(
+            PrivateKey::from_openssh(crate::embedded::INPUTS.ssh_host_key)
+                .expect("parse test host key"),
+        );
+        Arc::new(config)
+    }
+
     async fn test_connection(
         workdir: PathBuf,
         store_dir: Option<PathBuf>,
@@ -2993,16 +2999,7 @@ mod tests {
             .expect("bind test SSH server");
         let address = listener.local_addr().expect("read SSH server address");
 
-        let config = Arc::new(server::Config {
-            channel_input_flow_control: true,
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![
-                PrivateKey::from_openssh(crate::embedded::INPUTS.ssh_host_key)
-                    .expect("parse test host key"),
-            ],
-            ..Default::default()
-        });
+        let config = test_server_config();
 
         let home_dir = if workdir == Path::new(".") {
             workdir.clone()
@@ -3507,16 +3504,7 @@ mod tests {
             .await
             .expect("bind test SSH server");
         let address = listener.local_addr().expect("read SSH server address");
-        let config = Arc::new(server::Config {
-            channel_input_flow_control: true,
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            keys: vec![
-                PrivateKey::from_openssh(crate::embedded::INPUTS.ssh_host_key)
-                    .expect("parse test host key"),
-            ],
-            ..Default::default()
-        });
+        let config = test_server_config();
         let handler = SshServer {
             ca_fingerprints: Arc::new(vec![ca_key.public_key().fingerprint(HashAlg::Sha256)]),
             principals: Arc::from([String::from("axe-user")]),

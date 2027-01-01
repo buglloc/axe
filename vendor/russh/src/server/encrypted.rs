@@ -808,6 +808,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn rekey_pending_cap_admits_every_receive_window_being_filled() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        let window = session.common.config.window_size;
+        let enc = session.common.encrypted.as_mut().unwrap();
+        let channels: Vec<_> = (0..4)
+            .map(|_| {
+                let id = enc.new_channel(window, 32768);
+                enc.channels.get_mut(&id).unwrap().confirmed = true;
+                id
+            })
+            .collect();
+        let key = PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap();
+        Arc::get_mut(&mut session.common.config)
+            .unwrap()
+            .keys
+            .push(key);
+        session.begin_rekey().unwrap();
+
+        let data_packet = |id: ChannelId, len: usize| {
+            let mut buffer = vec![msg::CHANNEL_DATA];
+            id.encode(&mut buffer).unwrap();
+            encode_string(&mut buffer, &vec![0; len]);
+            IncomingSshPacket {
+                buffer,
+                seqn: Wrapping(1),
+            }
+        };
+
+        // The peer has not seen our KEXINIT and spends all four windows
+        for &id in &channels {
+            for _ in 0..window / 1024 {
+                super::super::reply(&mut session, &mut handler, &mut data_packet(id, 1024))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // More than twice the granted windows is refused
+        let mut flood = data_packet(channels[0], 4 * window as usize + 1);
+        assert!(matches!(
+            super::super::reply(&mut session, &mut handler, &mut flood).await,
+            Err(Error::Pending)
+        ));
+    }
+
     fn test_authenticated_session() -> Session {
         let mut session = test_auth_session();
         if let Some(enc) = session.common.encrypted.as_mut() {
@@ -826,7 +873,7 @@ mod tests {
                 session.common.config.window_size,
                 session.common.config.maximum_packet_size,
             );
-        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, _receiver) = crate::channels::queue(1);
         session
             .channels
             .insert(channel, crate::channels::ChannelRef::new(sender));
@@ -901,14 +948,13 @@ mod tests {
         };
         let config = Arc::new(config);
         let (priority_sender, priority_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (reads, reads_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let handle = Handle {
+            reads,
             priority_sender,
             sender,
             channel_buffer_size: config.channel_buffer_size,
-            receive_window: config
-                .channel_input_flow_control
-                .then_some(config.window_size),
         };
 
         Session {
@@ -934,6 +980,9 @@ mod tests {
             sender: handle,
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_limit: 0,
+            reads_receiver,
+            pending_channel_opens: 0,
             channels: std::collections::HashMap::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
@@ -1541,9 +1590,7 @@ impl Session {
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
-                if let Some(chan) = self.channels.get(&channel_num)
-                    && chan.input.is_none()
-                {
+                if let Some(chan) = self.channels.get(&channel_num) {
                     chan.send(ChannelMsg::Close).await.unwrap_or(())
                 }
                 self.channels.remove(&channel_num);
@@ -1556,12 +1603,8 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                if let Some(chan) = self.channels.get_mut(&channel_num) {
-                    if let Some(input) = &mut chan.input {
-                        input.eof();
-                    } else {
-                        chan.send(ChannelMsg::Eof).await.unwrap_or(());
-                    }
+                if let Some(chan) = self.channels.get(&channel_num) {
+                    chan.send(ChannelMsg::Eof).await.unwrap_or(())
                 }
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
@@ -1580,47 +1623,21 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
-                if let Some(input) = self
-                    .channels
-                    .get_mut(&channel_num)
-                    .and_then(|chan| chan.input.as_mut())
-                {
-                    let len = data.len() as u32;
-                    let accepted = self
-                        .common
-                        .encrypted
-                        .as_mut()
-                        .and_then(|enc| enc.channels.get_mut(&channel_num))
-                        .is_some_and(|chan| {
-                            if len > chan.sender_window_size
-                                || len > chan.sender_maximum_packet_size
-                            {
-                                return false;
-                            }
-                            chan.sender_window_size -= len;
-                            true
-                        });
-                    if !accepted {
-                        self.close(channel_num)?;
-                        return handler.channel_close(channel_num, self).await;
-                    }
-                    if let Some(ext) = ext {
-                        handler.extended_data(channel_num, ext, &data, self).await?;
-                        self.release_receive_window(channel_num, len)?;
-                    } else {
-                        input.write(&data).await;
-                    }
-                    return Ok(());
-                }
-
                 let target = self.target_window_size;
+                let read = self
+                    .channels
+                    .get(&channel_num)
+                    .is_some_and(|chan| !chan.is_closed());
 
-                #[allow(clippy::collapsible_if)]
                 if let Some(ref mut enc) = self.common.encrypted {
-                    if enc.adjust_window_size(channel_num, &data, target)? {
-                        let window = handler.adjust_window(channel_num, self.target_window_size);
-                        if window > 0 {
-                            self.target_window_size = window
+                    match enc.data_received(channel_num, &data, target, read)? {
+                        DataReceived::Dropped => return Ok(()),
+                        DataReceived::Accepted => {}
+                        DataReceived::WindowAdjusted => {
+                            let window = handler.adjust_window(channel_num, self.target_window_size);
+                            if window > 0 {
+                                self.target_window_size = window
+                            }
                         }
                     }
                 }
@@ -1735,6 +1752,12 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     // Request for a channel that was never opened (or whose open
                     // was denied): drop it without invoking any handler callback.
+                    return Ok(());
+                }
+                if !self.common.is_session_channel(channel_num) {
+                    // RFC 4254 section 6 defines every request below for session channels only
+                    debug!("rejecting {req_type} request on non-session channel {channel_num:?}");
+                    self.channel_failure(channel_num)?;
                     return Ok(());
                 }
                 match req_type.as_str() {
@@ -2164,10 +2187,24 @@ impl Session {
         let msg = OpenChannelMessage::parse(r)?;
 
         let sender_channel = if let Some(ref mut enc) = self.common.encrypted {
+            // Nothing is allocated or queued for a refused open
+            if enc.channels.len() + self.pending_channel_opens >= self.common.config.max_channels {
+                debug!("channel limit reached, refusing channel open");
+                let reason = ChannelOpenFailure::ResourceShortage;
+                push_packet!(enc.write, {
+                    map_err!(msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write))?;
+                    map_err!(msg.recipient_channel.encode(&mut enc.write))?;
+                    map_err!(reason.code().encode(&mut enc.write))?;
+                    map_err!(reason.description().encode(&mut enc.write))?;
+                    map_err!("en".encode(&mut enc.write))?;
+                });
+                return Ok(());
+            }
             enc.new_channel_id()
         } else {
             unreachable!()
         };
+        self.pending_channel_opens += 1;
         let channel_params = ChannelParams {
             recipient_channel: msg.recipient_channel,
 
@@ -2176,23 +2213,25 @@ impl Session {
 
             recipient_window_size: msg.recipient_window_size,
             sender_window_size: self.common.config.window_size,
+            unread: 0,
             recipient_maximum_packet_size: msg.recipient_maximum_packet_size,
             sender_maximum_packet_size: self.common.config.maximum_packet_size,
             confirmed: true,
             wants_reply: false,
+            session: matches!(msg.typ, ChannelType::Session),
             pending_data: std::collections::VecDeque::new(),
             pending_eof: false,
             pending_close: false,
         };
 
-        let (mut channel, mut channel_ref) = Channel::new(
+        let (channel, channel_ref) = Channel::new(
             sender_channel,
             self.sender.sender.clone(),
             channel_params.recipient_maximum_packet_size,
             channel_params.recipient_window_size,
             self.common.config.channel_buffer_size,
+            self.sender.reads.clone(),
         );
-        channel.read_half.input = self.sender.init_channel_input(&mut channel_ref);
 
         let pending = PendingChannelOpen {
             recipient_channel: msg.recipient_channel,
