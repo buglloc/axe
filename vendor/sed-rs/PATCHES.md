@@ -1,9 +1,9 @@
 # sed-rs patches
 
-Source: the [`sed-rs` 3.0.0 crate](https://crates.io/crates/sed-rs/3.0.0),
-upstream revision `4c88f55e086ba2fd9ecffb20a27d25437f6dc0e0`
+Source: the [`sed-rs` 3.0.1 crate](https://crates.io/crates/sed-rs/3.0.1),
+upstream revision `f4dde5e8486ae6ab73dd8884f9d48b6a71343d9f`
 (`.cargo_vcs_info.json`). Crate SHA-256:
-`a061b7510a1c4d579ca3c41b98f1e82ed9486a34551c4314a48df5458e7fee2b`.
+`19917ac7c69536eccb07231d41a1fb98a81fca80d78bd19aee5e259e0f546f40`.
 
 - Use upstream's lossless script encoding, delimiter parser, address ranges,
   and input and output lifecycle. Keep byte scripts and byte output in the
