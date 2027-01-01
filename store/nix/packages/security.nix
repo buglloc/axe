@@ -97,10 +97,27 @@
         }
       else (packageSetFor target targetPkgs).interactsh
     ).overrideAttrs
-    (old: {
+    (final: old: {
       pname = "interactsh-client";
+      version = "1.4.1";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "projectdiscovery";
+        repo = "interactsh";
+        tag = "v${final.version}";
+        hash = "sha256-26EE10Cox/+Nof0+is4UzE7oaHCb3+9wiNWitAHjnCA=";
+      };
+      vendorHash = "sha256-QwsA04XqjZBrTKoiSI+AJWo0bS6L2WJoD93SMgpOpMU=";
       subPackages = ["cmd/interactsh-client"];
       patches = (old.patches or []) ++ [../patches/interactsh-client-disable-update-check.patch];
+      postConfigure =
+        (old.postConfigure or "")
+        + ''
+          asnmap=vendor/github.com/projectdiscovery/asnmap/libs
+          chmod u+w "$asnmap" "$asnmap/client.go"
+          substituteInPlace "$asnmap/client.go" \
+            --replace-fail 'updateutils "github.com/projectdiscovery/utils/update"' "" \
+            --replace-fail 'params.Decode(updateutils.GetpdtmParams(Version))' ""
+        '';
     });
 
   nucleiTemplates = buildPkgs.nuclei-templates.overrideAttrs (final: old: {

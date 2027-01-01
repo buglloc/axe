@@ -1,7 +1,7 @@
 diff --git a/cmd/interactsh-client/main.go b/cmd/interactsh-client/main.go
 --- a/cmd/interactsh-client/main.go
 +++ b/cmd/interactsh-client/main.go
-@@ -24,7 +24,6 @@ import (
+@@ -26,7 +26,6 @@ import (
  	"github.com/projectdiscovery/utils/env"
  	fileutil "github.com/projectdiscovery/utils/file"
  	folderutil "github.com/projectdiscovery/utils/folder"
@@ -9,7 +9,7 @@ diff --git a/cmd/interactsh-client/main.go b/cmd/interactsh-client/main.go
  )
  
  var (
-@@ -122,17 +121,6 @@ func main() {
+@@ -130,17 +129,6 @@ func main() {
  		os.Exit(0)
  	}
  
