@@ -1,30 +1,43 @@
-diff --git a/drivers/postgres/postgres.go b/drivers/postgres/postgres.go
---- a/drivers/postgres/postgres.go
-+++ b/drivers/postgres/postgres.go
-@@ -10,0 +11,3 @@
-+	"crypto/tls"
-+	"crypto/x509"
+diff --git a/vendor/github.com/lib/pq/ssl.go b/vendor/github.com/lib/pq/ssl.go
+--- a/vendor/github.com/lib/pq/ssl.go
++++ b/vendor/github.com/lib/pq/ssl.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"crypto/tls"
+ 	"crypto/x509"
 +	_ "embed"
-@@ -26,0 +27,11 @@
+ 	"encoding/pem"
+ 	"errors"
+ 	"fmt"
+@@ -17,6 +18,17 @@ import (
+ 	"github.com/lib/pq/internal/pqutil"
+ )
+ 
 +//go:embed axe-ca-bundle.pem
 +var axeCABundle []byte
 +
-+var axeCAPool = func() *x509.CertPool {
++var axeCAPool = sync.OnceValue(func() *x509.CertPool {
 +	pool := x509.NewCertPool()
 +	if !pool.AppendCertsFromPEM(axeCABundle) {
-+		panic("usql: invalid embedded AXE CA bundle")
++		return nil
 +	}
 +	return pool
-+}()
++})
 +
-@@ -59,0 +60,10 @@
-+			if query := u.Query(); query.Get("sslmode") == "verify-full" && query.Get("sslrootcert") == "" {
-+				if err := pq.RegisterTLSConfig("axe", &tls.Config{
-+					RootCAs:    axeCAPool,
-+					ServerName: u.Hostname(),
-+				}); err != nil {
-+					return nil, err
-+				}
-+				query.Set("sslmode", "pqgo-axe")
-+				u.RawQuery = query.Encode()
-+			}
+ // Registry for custom tls.Configs
+ var (
+ 	tlsConfs   = make(map[string]*tls.Config)
+@@ -72,7 +84,12 @@ func ssl(cfg Config, mode SSLMode) (func(net.Conn) (net.Conn, error), error) {
+ 		// Only verify the CA signing but not the hostname.
+ 		verifyCaOnly = false
+ 	)
+-	if mode.useSSL() && !cfg.SSLInline && cfg.SSLRootCert == "" && home != "" {
++	if mode == SSLModeVerifyFull && cfg.SSLRootCert == "" {
++		tlsConf.RootCAs = axeCAPool()
++		if tlsConf.RootCAs == nil {
++			return nil, errors.New("pq: invalid embedded AXE CA bundle")
++		}
++	} else if mode.useSSL() && !cfg.SSLInline && cfg.SSLRootCert == "" && home != "" {
+ 		f := filepath.Join(home, "root.crt")
+ 		if _, err := os.Stat(f); err == nil {
+ 			cfg.SSLRootCert = f

@@ -177,6 +177,8 @@ Uploads and remote streams are explicit network operations and use host TLS trus
 
 `usql` includes PostgreSQL, MySQL, SQLite, and ClickHouse drivers. PostgreSQL connections using `sslmode=verify-full` use the edition's embedded CA bundle when `sslrootcert` is not set; an explicit `sslrootcert` takes precedence.
 
+In `usql` 0.22, use `\uset` for settings and `\set` for script variables. Move `~/.usqlrc` to `init.sql` in the configuration directory (`~/.config/usql` by default on Linux). Replace `~/.usqlpass` with named connections or `password_command` in `config.yaml`. See the [migration notes](https://github.com/xo/usql/releases/tag/v0.22.1#before-you-upgrade) for changes to ClickHouse URLs and other settings.
+
 `valkey-cli` supports TLS. With `--tls`, it uses the edition's embedded CA bundle unless `--cacert` or `--cacertdir` is given.
 
 `rclone` embeds CA roots and timezone data. The package does not provide release checks, self-update, the GUI downloader, or cloud SDK telemetry. The authenticated RC API and explicit `--rc-files` remain available. `rclone mount` needs host FUSE support and its mount helper; `cmount` is not included.

@@ -17,21 +17,35 @@
 } @ helpers: let
   libpcapMinimal = staticSet: staticSet.libpcap.override {withBluez = false;};
   tsharkMinimal = import ./network/wireshark.nix (helpers // {inherit libpcapMinimal;});
-  usqlTags = ["no_base" "postgres" "mysql" "moderncsqlite" "clickhouse"];
+  usqlTags = ["no_drivers" "libpq" "mysql" "moderncsqlite" "clickhouse"];
   usqlPackageFor = target: targetPkgs: let
-    packageSet = packageSetFor target targetPkgs;
-  in
-    (
-      if target == "aarch64-darwin"
+    darwin = target == "aarch64-darwin";
+    packageSet =
+      if darwin
+      then buildPkgs
+      else packageSetFor target targetPkgs;
+    usql =
+      if darwin
       then
         goDarwin {
           package = "usql";
           subPackage = ".";
         }
-      else packageSet.usql
-    ).overrideAttrs (old: {
+      else packageSet.usql;
+  in
+    (usql.override {buildGo126Module = packageSet.buildGo127Module;}).overrideAttrs (final: old: {
+      version = "0.22.2";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "xo";
+        repo = "usql";
+        tag = "v${final.version}";
+        hash = "sha256-qLhJsdE8EFoVLwZWLqNp9y+aCXkbsfZuVxGhxCBp2k0=";
+      };
+      proxyVendor = false;
+      vendorHash = "sha256-BN3fUIy80aCdig9rL0u0Hzt5BetenSRwb8WnLcWIG2o=";
       outputs = ["out"];
       buildInputs = [];
+      propagatedBuildInputs = [];
       env =
         (old.env or {})
         // {
@@ -39,17 +53,18 @@
           GO_EXTLINK_ENABLED = 0;
         }
         # goDarwin does not pass the buildGoModule tags argument to go build.
-        // buildPkgs.lib.optionalAttrs (target == "aarch64-darwin") {
+        // buildPkgs.lib.optionalAttrs darwin {
           GOFLAGS = "${old.env.GOFLAGS or ""} -tags=${buildPkgs.lib.concatStringsSep "," usqlTags}";
         };
       tags = usqlTags;
       subPackages = ["."];
       ldflags = (old.ldflags or []) ++ ["-linkmode=internal"];
-      patches = (old.patches or []) ++ [../patches/usql-bundled-roots.patch];
-      postPatch =
-        (old.postPatch or "")
+      postConfigure =
+        (old.postConfigure or "")
         + ''
-          cp ${axePortableCaBundle} drivers/postgres/axe-ca-bundle.pem
+          chmod u+w vendor/github.com/lib/pq{,/ssl.go}
+          patch -p1 < ${../patches/usql-bundled-roots.patch}
+          cp ${axePortableCaBundle} vendor/github.com/lib/pq/axe-ca-bundle.pem
         '';
       postInstall = "";
       doCheck = false;
