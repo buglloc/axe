@@ -11,12 +11,12 @@
       useUasm = false;
     }).overrideAttrs
     (old: {
-      version = "26.06";
+      version = "26.07";
       src = buildPkgs.fetchFromGitHub {
         owner = "ip7z";
         repo = "7zip";
-        tag = "26.06";
-        hash = "sha256-N9NDcem1+lHEusM23oi/XW1QTNRvCDsMiYZXReYE7k4=";
+        tag = "26.07";
+        hash = "sha256-l+P3HdqSQPkaI6Fw7MEDIlitT93vm0/Tx79gr7SyasE=";
         postFetch = ''
           rm -r $out/CPP/7zip/Compress/Rar*
         '';
@@ -36,10 +36,10 @@
       doInstallCheck = false;
     });
   sevenZipDarwin = let
-    version = "26.06";
+    version = "26.07";
     archive = buildPkgs.fetchurl {
       url = "https://github.com/ip7z/7zip/releases/download/${version}/7z${builtins.replaceStrings ["."] [""] version}-mac.tar.xz";
-      hash = "sha256-tvF5ILQkCUBGHayO9ACYkYgaxE0qXq1iXt4uyEchhd0=";
+      hash = "sha256-wyeMFBxQ1NvTpuiEqI7yWALxtkvb3UnuFSXBgMWM9AA=";
     };
   in
     buildPkgs.runCommand "7zz-${version}-aarch64-darwin"
