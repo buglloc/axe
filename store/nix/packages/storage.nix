@@ -89,7 +89,6 @@
   rsyncDarwin = staticSet:
     staticSet.rsync.overrideAttrs (_: {
       outputs = ["out"];
-      preBuild = "";
       doCheck = false;
       nativeCheckInputs = [];
       doInstallCheck = false;
@@ -187,11 +186,11 @@ in {
         if target == "aarch64-darwin"
         then rsyncDarwin packageSet
         else packageSet.rsync
-      ).overrideAttrs (old: {
-        version = "3.5.2";
+      ).overrideAttrs (final: old: {
+        version = "3.5.3";
         src = buildPkgs.fetchurl {
-          url = "https://download.samba.org/pub/rsync/src/rsync-3.5.2.tar.gz";
-          hash = "sha256-oQ1ZGCUlHgcPdMmN89qtGV3vTtgbSi3hYWkCauoz9sg=";
+          url = "https://download.samba.org/pub/rsync/src/rsync-${final.version}.tar.gz";
+          hash = "sha256-Xnv1gXRuibzrjwfuBzfo5QfOhQKpOTVKJNoUEcTchEY=";
         };
         # Darwin's static set propagates libidn2; configure needs it as a direct input.
         buildInputs =
@@ -200,16 +199,36 @@ in {
         nativeBuildInputs = (old.nativeBuildInputs or []) ++ [packageSet.buildPackages.pkg-config];
         nativeCheckInputs =
           (old.nativeCheckInputs or [])
-          ++ buildPkgs.lib.optional (target != "aarch64-darwin") buildPkgs.glibc.bin;
-        preBuild =
-          (old.preBuild or "")
+          ++ buildPkgs.lib.optionals (target != "aarch64-darwin") [
+            buildPkgs.glibc.bin
+            buildPkgs.gitMinimal
+            buildPkgs.acl
+            buildPkgs.attr
+          ];
+        preBuild = buildPkgs.lib.optionalString (target != "aarch64-darwin") ''
+          substituteInPlace Makefile \
+            --replace-fail 'T_ACL_OBJ = t_acl.o lib/acl.o' 'T_ACL_OBJ = t_acl.o lib/acl.o lib/snprintf.o'
+          patchShebangs testsuite/runtests.py support/rrsync rsync-ssl
+          substituteInPlace \
+            testsuite/tests/daemon/daemon-name-converter-{empty-response,newline}.py \
+            testsuite/tests/rrsync/rrsync-{sender-parent-pin,symlink,receiver-file-arg}.py \
+            --replace-fail '#!/usr/bin/env python3' '#!${buildPkgs.python3}/bin/python3'
+          substituteInPlace testsuite/tests/transfer/rsync-ssl{,-openssl-ip}.py \
+            --replace-fail '#!/usr/bin/env bash' '#!${buildPkgs.stdenv.shell}'
+        '';
+        preCheck =
+          (old.preCheck or "")
           + buildPkgs.lib.optionalString (target != "aarch64-darwin") ''
-            substituteInPlace Makefile \
-              --replace-fail 'T_ACL_OBJ = t_acl.o lib/acl.o' 'T_ACL_OBJ = t_acl.o lib/acl.o lib/snprintf.o'
-            substituteInPlace testsuite/rrsync-receiver-file-arg_test.py \
-              --replace-fail '#!/bin/sh' '#!${buildPkgs.stdenv.shell}'
-            substituteInPlace testsuite/hardlinks-emlink-recovery_test.py \
-              --replace-fail "['cc', '-shared'" "[os.environ.get('CC', 'cc'), '-shared'"
+            # Static binaries cannot load LD_PRELOAD hooks.
+            for test in $(grep -lE "features=.*'(linux_)?interpose'" testsuite/tests/*/*.py); do
+              RSYNC_EXCLUDE+=",$(basename "$test" .py)"
+            done
+            # The Nix sandbox denies setuid chmod and may lack filesystem xattrs.
+            RSYNC_EXCLUDE+=,file-types-symlink-traversal,file-types-version-mix
+            if ! setfattr -n user.test -v yes "$TMPDIR"; then
+              RSYNC_EXCLUDE+=,backup-deleted-directory-attributes,backup-incremental,backup-readonly-xattr,batch-flag-mismatch
+              RSYNC_EXCLUDE+=,devices-fake,fake-super-destination-mode,id-map-range,symlink-exclude-xattr,xattrs-existing
+            fi
           '';
         preConfigure =
           (old.preConfigure or "")
