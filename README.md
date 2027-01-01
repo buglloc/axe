@@ -22,19 +22,19 @@ chmod +x axe
 
 ## Downloads
 
-Release [v0.25.0](https://github.com/buglloc/axe/releases/tag/v0.25.0). Verify the binary's SHA-256 before installation; [SHA256SUMS](https://github.com/buglloc/axe/releases/download/v0.25.0/SHA256SUMS) lists every asset.
+Release [v0.25.1](https://github.com/buglloc/axe/releases/tag/v0.25.1). Verify the binary's SHA-256 before installation; [SHA256SUMS](https://github.com/buglloc/axe/releases/download/v0.25.1/SHA256SUMS) lists every asset.
 
 | Target | Binary | SHA-256 |
 | --- | --- | --- |
-| axe x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/x86_64-linux/axe) | `c6a9cb7ea61295e3133bdf3610487862a68f46d7027c5c7cc77daad8095ea51f` |
-| axe aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-linux/axe) | `b158f1da600c1de21968294d0289467cd22a570208fcbee765e32278ea3b9807` |
-| axe aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-darwin/axe) | `f15f24fc18a3d6fd5110bde78592789af638bf485cabc3666d00277fc6fdc3bc` |
-| axe-relay x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-relay-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/x86_64-linux/axe-relay) | `22bcf277e776aaa45390e8e84f77bac2f97418e8fb8075be0cebf18aca688f77` |
-| axe-relay aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-relay-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-linux/axe-relay) | `153daedd78bd74448544ee660d3ae77bf7297fb0a4b64b56715f0c10fe2be24f` |
-| axe-relay aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/axe-relay-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-darwin/axe-relay) | `b2996ac5ddf12e4f70491d8e09db634c3c09c2ae260ad60870ebe1acfa1b493f` |
-| vzik x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/vzik-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/x86_64-linux/vzik) | `106a6efe0c0ad920ef2ef59f986f67aa32e1b30df49b8f05f71e38df49905588` |
-| vzik aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/vzik-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-linux/vzik) | `890cc7e2f55428542f5e7eb4c4e40f7033fc889f7bab71bb1cd5ad77f31a2d75` |
-| vzik aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.0/vzik-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-darwin/vzik) | `8f474f020b236348478a427165af1366e6dfbd414e1b13b207b2726f9e95f5b9` |
+| axe x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/x86_64-linux/axe) | `a3d2940f8b8c3714b637bc9c7b4df4ecfe13524870c7be7c1d24110e76d3fec1` |
+| axe aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-linux/axe) | `a965a64f7691133f0057edd6cafc29f32ef34b08ab7b64d7390469a0e874f16a` |
+| axe aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-darwin/axe) | `b493c9d11a9272236147d8ce67da15404a50d17c6d13e8e1c536157982ce9d96` |
+| axe-relay x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-relay-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/x86_64-linux/axe-relay) | `ca0072f3cc81bda380ed97ded5109ff1a8d3d9e8fb8f57446bd56fd83f6ea329` |
+| axe-relay aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-relay-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-linux/axe-relay) | `edfda7f4dbed434212261af8df82f09a0abc88d7e5a7e28a64d8cd060b7b172b` |
+| axe-relay aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/axe-relay-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-darwin/axe-relay) | `0128909496e8272216df1159ddd3f91586bbc17228c9da87ff4c0c7ddb6b7df5` |
+| vzik x86_64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/vzik-x86_64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/x86_64-linux/vzik) | `963f7b11a4e9c6a134779bdcc2ef795640014cd488ff8faa1a2bd320cd464da5` |
+| vzik aarch64-linux | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/vzik-aarch64-unknown-linux-musl) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-linux/vzik) | `806fdd526ae8f69f1f75fdfca9946e9df1fe8a44a53fd5452bbd85ff8a31c365` |
+| vzik aarch64-darwin | [GitHub](https://github.com/buglloc/axe/releases/download/v0.25.1/vzik-aarch64-apple-darwin) · [S3](https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.1/aarch64-darwin/vzik) | `8a96a64db2ea2413132bded3754ba43cda051d493474d725ed49f1a6bee083b1` |
 
 ## Using AXE
 

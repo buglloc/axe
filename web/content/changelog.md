@@ -2,6 +2,12 @@
 title = "Changelog"
 +++
 
+## [v0.25.1](https://github.com/buglloc/axe/releases/tag/v0.25.1) — 2027-01-01
+
+### Changes
+
+- Building AXE from source now requires Rust 1.101.0 or later, up from 1.98.0 ([bf92dd9](https://github.com/buglloc/axe/commit/bf92dd942afb843e172dfe0a4a528adc2bc6d5d4)).
+
 ## [v0.25.0](https://github.com/buglloc/axe/releases/tag/v0.25.0) — 2027-01-01
 
 ### Highlights
