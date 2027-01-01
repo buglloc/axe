@@ -1,20 +1,20 @@
 {
   "aarch64-darwin": {
-    "version": "0.24.0",
-    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.24.0/aarch64-darwin/axe",
+    "version": "0.25.0",
+    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-darwin/axe",
     "stable_url": "https://storage.yandexcloud.net/axe-store/axe/stable/aarch64-darwin/axe",
-    "hash": "sha256-6+Dap5Z5LeVtY7wkdTNziOK3Z3/cBWEpjknC8uuhZLM="
+    "hash": "sha256-8V8k/Bij1v1REL3nhZJ4mvY4v0hcq8NmbQAnf8b9w7w="
   },
   "aarch64-linux": {
-    "version": "0.24.0",
-    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.24.0/aarch64-linux/axe",
+    "version": "0.25.0",
+    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/aarch64-linux/axe",
     "stable_url": "https://storage.yandexcloud.net/axe-store/axe/stable/aarch64-linux/axe",
-    "hash": "sha256-BhijktHKP3xoNvtLx+/dwclD7+oikfvN5o+Qx/MrdzY="
+    "hash": "sha256-sVjx2mAMHeIZaClNAolGfNIqVwII/L7nZeMieOo7mAc="
   },
   "x86_64-linux": {
-    "version": "0.24.0",
-    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.24.0/x86_64-linux/axe",
+    "version": "0.25.0",
+    "url": "https://storage.yandexcloud.net/axe-store/axe/releases/v0.25.0/x86_64-linux/axe",
     "stable_url": "https://storage.yandexcloud.net/axe-store/axe/stable/x86_64-linux/axe",
-    "hash": "sha256-DZiXDJgcEVT5o/+Sm8Vl2P2OktU9nTvtmrCoPV4upB8="
+    "hash": "sha256-xqnLfqYSleMTO982EEh4YqaPRtcCfFx8x32q2AlepR8="
   }
 }

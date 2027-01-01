@@ -2,6 +2,30 @@
 title = "Changelog"
 +++
 
+## [v0.25.0](https://github.com/buglloc/axe/releases/tag/v0.25.0) — 2027-01-01
+
+### Highlights
+
+- `tree --gitignore` now respects nested `.gitignore` and `.ignore` files, including rules that restore files excluded by a parent directory ([aeb7d21](https://github.com/buglloc/axe/commit/aeb7d21bced38e4f55b94284805537e614a19623)).
+- `tree` now accepts multiple `-P` and `-I` patterns and can underline direct matches with `--highlight`. These options work on both directory listings and `--fromfile` input ([aeb7d21](https://github.com/buglloc/axe/commit/aeb7d21bced38e4f55b94284805537e614a19623)).
+- The shell now follows Bash evaluation order for compound integer array assignments. Later elements can refer to values assigned earlier in the same declaration ([85f8d10](https://github.com/buglloc/axe/commit/85f8d101d6a316e2cf4a42ae00492e3cf5ae1d99)).
+
+### Changes
+
+- The interactive shell now uses Reedline 0.54.0 ([625ef30](https://github.com/buglloc/axe/commit/625ef3062955565e0663e38efa925552bdb839a8)).
+- AXE Store updates OpenSSH clients to 10.7p2, `rsync` to 3.5.3, `xh` to 0.26.4 and Yandex Cloud CLI to 1.59.0 ([ebe8f32](https://github.com/buglloc/axe/commit/ebe8f3208537e0da06f22e175b8f558d03851a87), [6ba7e9b](https://github.com/buglloc/axe/commit/6ba7e9bd5ecd8d0348e973a0eec6848307687336), [6dc262a](https://github.com/buglloc/axe/commit/6dc262abdface7f555cfd81fbd2f758f3c44c662), [1608d26](https://github.com/buglloc/axe/commit/1608d26e8acffdf63e6728672b7d6264b10a9d2e)).
+- Store updates for Linux include `ip` and `ss` from iproute2 7.4.0, `strace` 7.4, and `objdump` and `readelf` from GNU Binutils 2.47 ([c02f1ad](https://github.com/buglloc/axe/commit/c02f1ad65268d8edb1e8a3080c5aa4863989a923), [9c036fe](https://github.com/buglloc/axe/commit/9c036fe08a898d6104e39d6197e77d953642c1ed), [cedd7ac](https://github.com/buglloc/axe/commit/cedd7acdddd815b0f834c242f3ef287fd32e4110)).
+- Store editors and terminal tools now include Vim 9.2.1646, tmux 3.8b, Zellij 0.46.2 and `fzf` 0.77.0 ([43024a7](https://github.com/buglloc/axe/commit/43024a7b029f22c9768bac626896718b15be8137), [f8125e2](https://github.com/buglloc/axe/commit/f8125e217ce892bb53666d62ff18da6384818c23), [930ee26](https://github.com/buglloc/axe/commit/930ee26e2463c24a8d168a7be8092433b75ef50b), [07658ad](https://github.com/buglloc/axe/commit/07658ad86cc454aaec6033ccc1179680a9dd8ce3)).
+- AXE Store updates 7-Zip to 26.07, `broot` to 1.64.0 and `usql` to 0.22.2 ([615c901](https://github.com/buglloc/axe/commit/615c901c90efd481c17a15178375fa0bca6d18ea), [eb3c3fd](https://github.com/buglloc/axe/commit/eb3c3fd9d30a4a3d21cd6016e49a2a6de60de7b2), [18368f8](https://github.com/buglloc/axe/commit/18368f81602f1988b73bc08def086cc463b61633)).
+- Store security tools now include OSV-Scanner 2.8.1, `interactsh-client` 1.4.1 and Nuclei templates 10.5.5 ([63de06e](https://github.com/buglloc/axe/commit/63de06e1b53761427816db716cac0de7c7893af8), [1e78192](https://github.com/buglloc/axe/commit/1e78192429f2d3c690beb085bc3cfaaee7e62aa6), [841023d](https://github.com/buglloc/axe/commit/841023d5bb6fbc2cf1459482680037e2067bd90c)).
+
+### Fixes
+
+- `mapfile` preserves control bytes such as `0x03` and `0x04` when reading redirected input ([85f8d10](https://github.com/buglloc/axe/commit/85f8d101d6a316e2cf4a42ae00492e3cf5ae1d99)).
+- The shell evaluates default assignments to integer variables only once, so an expression such as `${n:=i++}` increments `i` just once ([85f8d10](https://github.com/buglloc/axe/commit/85f8d101d6a316e2cf4a42ae00492e3cf5ae1d99)).
+- `tree` checks that it can open the input directory before creating or truncating the output file ([aeb7d21](https://github.com/buglloc/axe/commit/aeb7d21bced38e4f55b94284805537e614a19623)).
+- `axe-store` reports XML encoding errors before sending a request to complete an S3 multipart upload ([c6b9a04](https://github.com/buglloc/axe/commit/c6b9a04206e50ecd5de179e099399b75ed28953f)).
+
 ## [v0.24.0](https://github.com/buglloc/axe/releases/tag/v0.24.0) — 2026-12-20
 
 ### Highlights
