@@ -380,7 +380,7 @@ dependencies = [
  "hickory-resolver",
  "inotify",
  "jaq-all",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "libc",
  "linux-raw-sys",
  "lzma-rust2",
@@ -963,7 +963,7 @@ dependencies = [
  "hostname",
  "inherent",
  "itertools 0.15.0",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "libc",
  "nix 0.32.0",
  "normalize-path",
@@ -2077,7 +2077,7 @@ version = "0.6.0"
 dependencies = [
  "diff",
  "itoa",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "regex",
  "same-file",
  "unicode-width 0.2.3",
@@ -2423,7 +2423,7 @@ version = "0.11.0"
 dependencies = [
  "argmax",
  "faccess",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "nix 0.31.4",
  "onig",
  "parse_datetime",
@@ -3576,7 +3576,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f10dc5024c83791391f6496f20dae41e5277bee726b3711c201e6e47add6c885"
 dependencies = [
  "instant-xml-macros",
- "jiff 1.1.1",
+ "jiff 1.2.0",
 ]
 
 [[package]]
@@ -3771,12 +3771,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+checksum = "a0555a5f2ac759c253a55f129e234c771e6fc23d9c904f4ac86b58a6628f1318"
 dependencies = [
- "jiff-core 1.1.1",
- "jiff-static 1.1.1",
+ "jiff-core 1.1.2",
+ "jiff-static 1.2.0",
  "jiff-tzdb-platform 1.0.0",
  "js-sys",
  "log",
@@ -3798,9 +3798,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.1.1"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+checksum = "5696afae4d60b0c721d361e00360451209d2319fcf23867ad0563e6931f04726"
 dependencies = [
  "log",
 ]
@@ -3830,11 +3830,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+checksum = "d9a9558b2642928ea592329a003faa905f360fd458e4abf7d5e9b801c67d300b"
 dependencies = [
- "jiff-core 1.1.1",
+ "jiff-core 1.1.2",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -5486,7 +5486,7 @@ name = "procutils-w"
 version = "0.2.0"
 dependencies = [
  "clap",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "libc",
  "procfs",
  "procutils-common",
@@ -6079,7 +6079,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "gloo-timers",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "log",
  "serde",
  "serde_bytes",
@@ -6249,7 +6249,7 @@ checksum = "737c40a5d3fa93c6c372051d63cf735921ab36aca4c0d8aa05bbdda06f2d2409"
 dependencies = [
  "hmac",
  "instant-xml",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "percent-encoding",
  "sha2 0.11.3",
  "url",
@@ -6522,7 +6522,7 @@ dependencies = [
  "indexmap 1.9.3",
  "indexmap 2.15.0",
  "jiff 0.2.46",
- "jiff 1.1.1",
+ "jiff 1.2.0",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
