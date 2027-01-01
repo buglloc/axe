@@ -180,7 +180,7 @@ version = "^0.5.0"
 version = "1.0.4"
 
 [dependencies.fancy-regex]
-version = "0.21.0"
+version = "0.22.0"
 
 [dependencies.itertools]
 version = "0.16.0"

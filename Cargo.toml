@@ -18,7 +18,7 @@ exclude = ["vendor"]
 # Patched crates are vendored under `paths`; the others are pinned to the same
 # revision through [patch.crates-io].
 repository = "https://github.com/reubeno/brush"
-revision = "35d619faa06a654ba4cc593e7512c812c927a11b"
+revision = "2e8ecff834715c38b39bcce46563bcd4251487f1"
 brush-shell-version = "0.5.0"
 brush-core-version = "0.6.0"
 brush-builtins-version = "0.3.0"
@@ -95,10 +95,10 @@ jaq-std = { path = "vendor/jaq-std" }
 brush-shell = { path = "vendor/brush-shell" }
 brush-core = { path = "vendor/brush-core" }
 brush-builtins = { path = "vendor/brush-builtins" }
-brush-parser = { git = "https://github.com/reubeno/brush", rev = "35d619faa06a654ba4cc593e7512c812c927a11b" }
-brush-interactive = { git = "https://github.com/reubeno/brush", rev = "35d619faa06a654ba4cc593e7512c812c927a11b" }
+brush-parser = { git = "https://github.com/reubeno/brush", rev = "2e8ecff834715c38b39bcce46563bcd4251487f1" }
+brush-interactive = { git = "https://github.com/reubeno/brush", rev = "2e8ecff834715c38b39bcce46563bcd4251487f1" }
 brush-coreutils-builtins = { path = "vendor/brush-coreutils-builtins" }
-brush-winnow-args-adapter = { git = "https://github.com/reubeno/brush", rev = "35d619faa06a654ba4cc593e7512c812c927a11b" }
+brush-winnow-args-adapter = { git = "https://github.com/reubeno/brush", rev = "2e8ecff834715c38b39bcce46563bcd4251487f1" }
 awk-rs = { path = "vendor/awk-rs" }
 diffutils = { path = "vendor/diffutils" }
 findutils = { path = "vendor/findutils" }

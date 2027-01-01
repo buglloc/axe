@@ -1,7 +1,7 @@
 # brush-shell patches
 
 Source: the `brush-shell` 0.5.0 package from the `reubeno/brush` git
-repository, revision `35d619faa06a654ba4cc593e7512c812c927a11b` (path
+repository, revision `2e8ecff834715c38b39bcce46563bcd4251487f1` (path
 `brush-shell`; the same fork revision is recorded in the root
 `[workspace.metadata.brush-fork]`). Everything not listed below is upstream
 source at that revision.

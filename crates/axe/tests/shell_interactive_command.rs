@@ -228,7 +228,7 @@ impl Terminal {
         self.expect(b"\x1b[6n");
         self.send(b"\x1b[1;1R");
         self.expect(b"axe-test> ");
-        self.expect(b"\x1b[?25h\x1b[?2026l");
+        self.expect(b"\x1b[?25h");
     }
 
     fn expect(&mut self, output: &[u8]) {

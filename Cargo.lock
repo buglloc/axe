@@ -936,7 +936,7 @@ dependencies = [
  "brush-parser",
  "brush-winnow-args-adapter",
  "cfg-if",
- "fancy-regex 0.21.0",
+ "fancy-regex 0.22.0",
  "itertools 0.16.0",
  "nix 0.32.0",
  "rlimit 0.12.0",
@@ -963,7 +963,7 @@ dependencies = [
  "ciborium",
  "color-print",
  "command-fds",
- "fancy-regex 0.21.0",
+ "fancy-regex 0.22.0",
  "futures",
  "getrandom 0.4.4",
  "hostname",
@@ -1084,7 +1084,7 @@ dependencies = [
 [[package]]
 name = "brush-interactive"
 version = "0.5.0"
-source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
+source = "git+https://github.com/reubeno/brush?rev=2e8ecff834715c38b39bcce46563bcd4251487f1#2e8ecff834715c38b39bcce46563bcd4251487f1"
 dependencies = [
  "bon",
  "brush-core",
@@ -1101,7 +1101,7 @@ dependencies = [
 [[package]]
 name = "brush-parser"
 version = "0.5.0"
-source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
+source = "git+https://github.com/reubeno/brush?rev=2e8ecff834715c38b39bcce46563bcd4251487f1#2e8ecff834715c38b39bcce46563bcd4251487f1"
 dependencies = [
  "bon",
  "cached",
@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "brush-winnow-args-adapter"
 version = "0.1.0"
-source = "git+https://github.com/reubeno/brush?rev=35d619faa06a654ba4cc593e7512c812c927a11b#35d619faa06a654ba4cc593e7512c812c927a11b"
+source = "git+https://github.com/reubeno/brush?rev=2e8ecff834715c38b39bcce46563bcd4251487f1#2e8ecff834715c38b39bcce46563bcd4251487f1"
 dependencies = [
  "brush-core",
  "winnow-args",
@@ -2347,9 +2347,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -5871,16 +5871,18 @@ dependencies = [
 
 [[package]]
 name = "reedline"
-version = "0.53.0"
+version = "0.54.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b061d8059603bc95c569166a79ca60c01ccc8f8b6065035aed66a3753fdb06c"
+checksum = "8e9f6264605c18ca0419704a2be6557c26d43ee6807753048fe8892307d0e8af"
 dependencies = [
  "crossterm",
  "crossterm_winapi",
  "fd-lock",
+ "libc",
  "nu-ansi-term",
  "rustix",
  "serde",
+ "signal-hook 0.3.18",
  "strip-ansi-escapes",
  "strum",
  "unicode-segmentation",
