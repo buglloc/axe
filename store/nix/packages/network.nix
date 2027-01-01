@@ -108,23 +108,25 @@
       nativeInstallCheckInputs = [];
     });
 
-  ipMinimal = staticSet:
-    buildPkgs.runCommand "ip-${buildPkgs.iproute2.version}"
-    {
-      inherit (buildPkgs.iproute2) version;
-    }
-    ''
-      install -Dm755 ${staticSet.iproute2}/sbin/ip "$out/bin/ip"
-    '';
-
-  ssMinimal = staticSet:
-    buildPkgs.runCommand "ss-${buildPkgs.iproute2.version}"
-    {
-      inherit (buildPkgs.iproute2) version;
-    }
-    ''
-      install -Dm755 ${staticSet.iproute2}/sbin/ss "$out/bin/ss"
-    '';
+  iproute2PackageFor = target: targetPkgs: let
+    staticSet = staticSetFor target targetPkgs;
+  in
+    staticSet.iproute2.overrideAttrs (final: old: {
+      version = "7.4.0";
+      src = buildPkgs.fetchurl {
+        url = "mirror://kernel/linux/utils/net/iproute2/iproute2-${final.version}.tar.xz";
+        hash = "sha256-Su7JLhmX6KAe1n3TZ38kPdjENC+XLoLnzVff2tkuwlA=";
+      };
+      outputs = ["out"];
+      buildInputs = [staticSet.libmnl];
+      buildFlags = old.buildFlags ++ ["SUBDIRS=lib ip misc"];
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 ip/ip misc/ss -t "$out/bin"
+        runHook postInstall
+      '';
+      postInstall = "";
+    });
 
   darwinOpenSshLibraries = [
     "libedit.3.dylib"
@@ -659,7 +661,7 @@ in {
     name = "ip";
     synopsis = "Inspect and configure Linux networking";
     systems = linuxSystems;
-    packageFor = target: targetPkgs: ipMinimal (staticSetFor target targetPkgs);
+    packageFor = iproute2PackageFor;
     rewriteBuildConfigurationPaths = true;
   };
 
@@ -667,7 +669,7 @@ in {
     name = "ss";
     synopsis = "Inspect sockets and network connections";
     systems = linuxSystems;
-    packageFor = target: targetPkgs: ssMinimal (staticSetFor target targetPkgs);
+    packageFor = iproute2PackageFor;
     rewriteBuildConfigurationPaths = true;
   };
 

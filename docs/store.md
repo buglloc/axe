@@ -173,6 +173,8 @@ Uploads and remote streams are explicit network operations and use host TLS trus
 
 `dig` includes CA roots for certificate-verified DNS-over-TLS and HTTPS queries. Use `+tls-ca` to enable verification, or `+tls-ca=FILE` for an explicit CA file.
 
+`ss` 7.4 needs `NETLINK_SOCK_DIAG` to list sockets. If a container blocks this interface, `ss` writes an error to stderr instead of reading socket lists from `/proc/net`. It can still exit with status 0. Check stderr before treating an empty listing as evidence that no sockets are open.
+
 `dumpcap` 5.0 drops the `TCP@host:port` capture input. For an existing TCP capture stream, relay it to a FIFO and pass the FIFO as the capture interface.
 
 `usql` includes PostgreSQL, MySQL, SQLite, and ClickHouse drivers. PostgreSQL connections using `sslmode=verify-full` use the edition's embedded CA bundle when `sslrootcert` is not set; an explicit `sslrootcert` takes precedence.
