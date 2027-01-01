@@ -311,7 +311,15 @@
     (packageSet.xh.override {
       withNativeTls = false;
     }).overrideAttrs
-    (old: {
+    (final: old: {
+      version = "0.26.4";
+      src = buildPkgs.fetchFromGitHub {
+        owner = "ducaale";
+        repo = "xh";
+        tag = "v${final.version}";
+        hash = "sha256-xHoRfhNii+to2JK5Ihs+Uwyz3fXMTj9U+40p5eob/yM=";
+      };
+      cargoHash = "sha256-WO/1tNv1046g/b6RB5vqdLBxpxCyECth7iItsg5hWTk=";
       patches =
         (old.patches or [])
         ++ [
@@ -327,7 +335,11 @@
       # Oniguruma as a static archive for syntect on every target.
       buildInputs = [];
       propagatedBuildInputs = [];
-      env = builtins.removeAttrs (old.env or {}) ["OPENSSL_NO_VENDOR"];
+      env =
+        builtins.removeAttrs (old.env or {}) ["OPENSSL_NO_VENDOR"]
+        // buildPkgs.lib.optionalAttrs packageSet.stdenv.hostPlatform.isLinux {
+          RUSTFLAGS = (old.env.RUSTFLAGS or "") + " -C relocation-model=static";
+        };
       preBuild =
         (old.preBuild or "")
         + ''

@@ -1,7 +1,14 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -99,6 +99,6 @@
+@@ -60,5 +60,5 @@
+ # Enable logging in transitive dependencies.
+ # The rustls version number should be kept in sync with hyper/reqwest.
+-rustls = { version = "0.23.48", optional = true, default-features = false, features = ["logging", "prefer-post-quantum"] }
++rustls = { version = "0.23.48", optional = true, default-features = false, features = ["logging"] }
+ tracing = { version = "0.1.41", default-features = false, features = ["log"] }
+ percent-encoding = "2.3.1"
+@@ -97,6 +97,6 @@
  [features]
  default = ["online-tests", "rustls", "network-interface"]
  native-tls = ["reqwest/native-tls"]
